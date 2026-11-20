@@ -1,0 +1,19 @@
+[package]
+name = "ai-ssh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+gpui-component = "=0.5.1"
+gpui-component-assets = "0.5"
+anyhow.workspace = true
+serde_json.workspace = true
+core-model.workspace = true
+workspace-store.workspace = true
+ssh-transport.workspace = true
+qoder-ai.workspace = true
+rfd = "0.15"
+smol = "2"
+vt100 = "0.15"

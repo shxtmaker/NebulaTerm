@@ -1,0 +1,223 @@
+"""Disposable loopback SSH/SFTP fixture; never invokes a user shell or SSH config."""
+
+import argparse
+import asyncio
+import csv
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+
+import asyncssh
+
+
+USER = "ssh-fixture"
+SEED_BYTES = b"fixture-file\x00\r\n\xff\x80"
+SEED_NAMES = (
+    ".hidden",
+    "two words.txt",
+    "文档-é.txt",
+    "item[ab].txt",
+    "itema.txt",
+    "itemb.txt",
+    "choice{red,blue}.txt",
+    "choicered.txt",
+    "choiceblue.txt",
+)
+
+
+def generate_key(root, name):
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    path = root / name
+    # Exclusive creation: only newly generated fixture keys can be chmod/ACL'd.
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(key.export_private_key("openssh"))
+    if os.name == "nt":
+        identity = subprocess.run(
+            ["whoami.exe", "/user", "/fo", "csv", "/nh"],
+            check=True, capture_output=True, text=True, timeout=10,
+        )
+        sid = next(csv.reader([identity.stdout.strip()]))[1]
+        subprocess.run(
+            ["icacls.exe", str(path), "/inheritance:r", "/grant:r", f"*{sid}:F"],
+            check=True, capture_output=True, timeout=10,
+        )
+    with path.with_suffix(".pub").open("xb") as stream:
+        stream.write(key.export_public_key("openssh"))
+    return key
+
+
+class FixtureSFTP(asyncssh.SFTPServer):
+    async def scandir(self, path):
+        if path.rstrip(b"/").split(b"/")[-1] == b"denied-directory":
+            raise asyncssh.SFTPPermissionDenied("Fixture denies directory listing")
+        # Optional deterministic stall so UI tests can observe a running job.
+        delay = float(os.environ.get("FIXTURE_SLOW_LIST_SECS", "0"))
+        if delay and path.rstrip(b"/") in (b"", b".", b"/"):
+            await asyncio.sleep(delay)
+        async for entry in super().scandir(path):
+            yield entry
+
+
+class FixtureServer(asyncssh.SSHServer):
+    def __init__(self, client_key, echo_port, remote_socket, remote_port):
+        self.client_key = client_key
+        self.echo_port = echo_port
+        self.remote_socket = remote_socket
+        self.remote_port = remote_port
+
+    def begin_auth(self, username):
+        return True
+
+    def public_key_auth_supported(self):
+        return True
+
+    def validate_public_key(self, username, key):
+        return username == USER and key == self.client_key
+
+    def connection_requested(self, dest_host, dest_port, orig_host, orig_port):
+        # No DNS resolution and no connections to unrelated loopback services.
+        return dest_host == "127.0.0.1" and dest_port == self.echo_port
+
+    def server_requested(self, listen_host, listen_port):
+        if listen_host != "127.0.0.1" or listen_port != self.remote_port:
+            return False
+        # Reserve the designated ephemeral port until the actual SSH request.
+        self.remote_socket.close()
+        return True
+
+
+async def shell(process):
+    if process.command is not None:
+        process.stderr.write("FIXTURE-EXEC-REJECTED\n")
+        process.exit(126)
+        return
+    process.stdout.write("\x1b[32mFIXTURE-SHELL-READY\x1b[0m\n")
+    async for line in process.stdin:
+        command = line.strip()
+        if command == "ping":
+            # This response cannot be mistaken for terminal input echo.
+            process.stdout.write("SSH-FIXTURE-PONG-7f3a\n")
+        elif command == "exit":
+            process.stdout.write("FIXTURE-GOODBYE\n")
+            process.exit(0)
+            return
+        else:
+            process.stdout.write("FIXTURE-COMMAND-REJECTED\n")
+    process.exit(0)
+
+
+async def echo(reader, writer):
+    try:
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+    except (ConnectionError, asyncio.CancelledError):
+        pass
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except ConnectionError:
+            pass
+
+
+def publish(ready_file, metadata):
+    temporary = ready_file.with_suffix(".tmp")
+    with temporary.open("x", encoding="utf-8") as stream:
+        json.dump(metadata, stream, indent=2, ensure_ascii=True)
+        stream.write("\n")
+    os.replace(temporary, ready_file)
+
+
+async def serve(root, ready_file, port=0):
+    if not root.is_dir() or ready_file.parent != root or ready_file.exists():
+        raise ValueError("Use a fresh temporary root and a new ready-file within it")
+    # A newly created tree contains no pre-existing links escaping the chroot.
+    files = root / "sftp"
+    files.mkdir()
+    for name in SEED_NAMES:
+        (files / name).write_bytes(SEED_BYTES)
+    (files / "folder [ab] {red,blue}").mkdir()
+    (root / "outside-sentinel.txt").write_bytes(b"OUTSIDE-SFTP-ROOT")
+    server_key = generate_key(root, "server_key")
+    client_key = generate_key(root, "client_key").convert_to_public()
+    changed_key = generate_key(root, "changed_key")
+    remote_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    remote_socket.bind(("127.0.0.1", 0))
+    remote_port = remote_socket.getsockname()[1]
+    echo_server = await asyncio.start_server(echo, "127.0.0.1", 0)
+    echo_port = echo_server.sockets[0].getsockname()[1]
+    listener = None
+
+    async def listen(key, port):
+        # Explicit config=None avoids reading system or user server config.
+        # Other SSHServer forwarding/auth callbacks reject requests by default.
+        return await asyncssh.create_server(
+            lambda: FixtureServer(client_key, echo_port, remote_socket, remote_port),
+            "127.0.0.1", port,
+            config=None,
+            server_host_keys=[key],
+            public_key_auth=True,
+            password_auth=False,
+            kbdint_auth=False,
+            host_based_auth=False,
+            gss_auth=False,
+            gss_kex=False,
+            agent_forwarding=False,
+            x11_forwarding=False,
+            process_factory=shell,
+            sftp_factory=lambda channel: FixtureSFTP(
+                channel, chroot=os.fsencode(files)
+            ),
+            allow_scp=False,
+            login_timeout=15,
+        )
+
+    try:
+        listener = await listen(server_key, port)
+        metadata = {
+            "port": listener.get_port(),
+            "echo_port": echo_port,
+            "remote_port": remote_port,
+            "private_key_path": str(root / "client_key"),
+            "server_public_key": server_key.export_public_key().decode("ascii").strip(),
+            "generation": 0,
+        }
+        publish(ready_file, metadata)
+        print(f"Fixture ready on 127.0.0.1:{metadata['port']}", flush=True)
+        while True:
+            # Only the test parent can request rotation, via its private TEMP.
+            request = root / "rotate.request"
+            if request.exists() and metadata["generation"] == 0:
+                request.unlink()
+                listener.close()
+                await listener.wait_closed()
+                listener = await listen(changed_key, metadata["port"])
+                metadata["generation"] = 1
+                metadata["server_public_key"] = changed_key.export_public_key().decode("ascii").strip()
+                publish(ready_file, metadata)
+                print("Fixture host key rotated on the same SSH port", flush=True)
+            await asyncio.sleep(0.05)
+    finally:
+        if listener is not None:
+            listener.close()
+            await listener.wait_closed()
+        echo_server.close()
+        await echo_server.wait_closed()
+        remote_socket.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", required=True, type=Path)
+    parser.add_argument("--ready-file", required=True, type=Path)
+    parser.add_argument("--port", type=int, default=0)
+    args = parser.parse_args()
+    asyncio.run(serve(args.root.resolve(), args.ready_file.resolve(), args.port))
+
+
+if __name__ == "__main__":
+    main()

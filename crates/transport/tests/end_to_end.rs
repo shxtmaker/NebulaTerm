@@ -1,0 +1,737 @@
+//! Opt-in real native-client tests. All keys, trust files and data live in TEMP.
+//! SSH_FIXTURE_PYTHON may select a venv Python; no PATH/HOME changes are made.
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use core_model::{ForwardKind, Host, PortForward};
+use ssh_transport::{SftpClient, SshOptions, TerminalSession, Tunnel};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+const WAIT: Duration = Duration::from_secs(15);
+const POLL: Duration = Duration::from_millis(25);
+const SEED: &[u8] = b"fixture-file\0\r\n\xff\x80";
+const NAMES: &[&str] = &[
+    ".hidden",
+    "two words.txt",
+    "文档-é.txt",
+    "item[ab].txt",
+    "itema.txt",
+    "itemb.txt",
+    "choice{red,blue}.txt",
+    "choicered.txt",
+    "choiceblue.txt",
+];
+
+enum Event {
+    Phase(&'static str),
+    Done(Result<()>),
+}
+
+struct Fixture {
+    root: TempDir,
+    child: Option<Child>,
+}
+
+impl Fixture {
+    fn start() -> Result<Self> {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .context("Find workspace root")?;
+        let python = std::env::var_os("SSH_FIXTURE_PYTHON")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                workspace.join(if cfg!(windows) {
+                    ".tools/ssh-fixture/Scripts/python.exe"
+                } else {
+                    ".tools/ssh-fixture/bin/python"
+                })
+            });
+        let mut fixture = Self {
+            root: tempfile::Builder::new()
+                .prefix("ssh-transport-fixture-")
+                .tempdir()?,
+            child: None,
+        };
+        let log = File::create(fixture.root.path().join("fixture.log"))?;
+        fixture.child = Some(
+            Command::new(&python)
+                .arg("-I") // ignore user Python site packages and PYTHON* settings
+                .arg("-B")
+                .arg(workspace.join("scripts/ssh_fixture.py"))
+                .arg("--root")
+                .arg(fixture.root.path())
+                .arg("--ready-file")
+                .arg(fixture.root.path().join("ready.json"))
+                .stdin(Stdio::null())
+                .stdout(log.try_clone()?)
+                .stderr(log)
+                .spawn()
+                .with_context(|| {
+                    format!(
+                        "Start fixture Python {} (set SSH_FIXTURE_PYTHON to a venv with scripts/requirements-test.txt installed)",
+                        python.display()
+                    )
+                })?,
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !fixture.root.path().join("ready.json").is_file() {
+            let status = fixture.child.as_mut().unwrap().try_wait()?;
+            ensure!(
+                status.is_none() && Instant::now() < deadline,
+                "Fixture did not become ready; status={status:?}; log:\n{}",
+                fixture.log()
+            );
+            thread::sleep(POLL);
+        }
+        Ok(fixture)
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.root.path().join("fixture.log"))
+            .unwrap_or_else(|error| format!("Cannot read fixture log: {error}"))
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        if let Some(child) = self.child.as_mut() {
+            if child.try_wait()?.is_none() {
+                child.kill().context("Terminate owned fixture Python")?;
+            }
+            child.wait().context("Reap owned fixture Python")?;
+            self.child = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Err(error) = self.stop() {
+            eprintln!("Fixture cleanup failed: {error:#}");
+        }
+        // TempDir removes only this test's generated files, including on panic.
+    }
+}
+
+struct TestContext {
+    root: PathBuf,
+    host: Host,
+    options: SshOptions,
+    echo_port: u16,
+    remote_port: u16,
+    events: Sender<Event>,
+}
+
+impl TestContext {
+    fn phase(&self, phase: &'static str) {
+        let _ = self.events.send(Event::Phase(phase));
+    }
+
+    fn client(&self) -> SftpClient {
+        SftpClient::new(self.host.clone(), self.options.clone())
+    }
+
+    fn trust(&self, public_key_file: &str) -> Result<Vec<u8>> {
+        let key = fs::read_to_string(self.root.join(public_key_file))?;
+        let trust = format!("[127.0.0.1]:{} {}\n", self.host.port, key.trim()).into_bytes();
+        fs::write(self.options.known_hosts_file.as_ref().unwrap(), &trust)?;
+        Ok(trust)
+    }
+
+    fn forward(&self, kind: ForwardKind, port: u16) -> PortForward {
+        PortForward {
+            id: "fixture-forward".into(),
+            name: "Fixture loopback only".into(),
+            host_id: self.host.id.clone(),
+            kind,
+            bind_port: port,
+            target_address: "127.0.0.1".into(),
+            target_port: self.echo_port,
+        }
+    }
+}
+
+// The fixture emits pretty JSON. Read only its decimal scalar lines; paths and
+// public keys are loaded from their fixed TEMP locations, not manually unescaped.
+// This keeps the opt-in test dependency-free beyond the crate's existing deps.
+fn ready_number(root: &Path, name: &str) -> Result<u16> {
+    let text = fs::read_to_string(root.join("ready.json"))?;
+    let prefix = format!("\"{name}\": ");
+    let value = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(&prefix))
+        .with_context(|| format!("Missing {name} in readiness metadata: {text}"))?;
+    value
+        .trim_end_matches(',')
+        .parse()
+        .context("Invalid readiness number")
+}
+
+fn run_case(case: fn(TestContext) -> Result<()>) -> Result<()> {
+    let mut fixture = Fixture::start()?;
+    let root = fixture.root.path().to_owned();
+    let port = ready_number(&root, "port")?;
+    let echo_port = ready_number(&root, "echo_port")?;
+    let remote_port = ready_number(&root, "remote_port")?;
+    ensure!(port != 0 && echo_port != 0 && remote_port != 0);
+    let trust_path = root.join("dedicated known_hosts");
+    fs::write(&trust_path, b"")?;
+    let (tx, rx) = mpsc::channel();
+    let context = TestContext {
+        root: root.clone(),
+        host: Host {
+            id: "fixture-host".into(),
+            label: "Disposable SSH fixture".into(),
+            address: "127.0.0.1".into(),
+            port,
+            username: "ssh-fixture".into(),
+            identity_file: Some(root.join("client_key")),
+            ..Host::default()
+        },
+        options: SshOptions {
+            known_hosts_file: Some(trust_path),
+        },
+        echo_port,
+        remote_port,
+        events: tx.clone(),
+    };
+    // A parent-owned fixture can be killed even if a blocking public API stalls.
+    let worker = thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| case(context)))
+            .unwrap_or_else(|_| Err(anyhow!("End-to-end worker panicked")));
+        let _ = tx.send(Event::Done(result));
+    });
+    let mut phase = "starting test";
+    let result = loop {
+        match rx.recv_timeout(Duration::from_secs(40)) {
+            Ok(Event::Phase(next)) => {
+                phase = next;
+                eprintln!("[SSH fixture {port}] {phase}");
+            }
+            Ok(Event::Done(result)) => break result,
+            Err(error) => break Err(anyhow!("Timed out/disconnected during {phase}: {error}")),
+        }
+    };
+    let stop = fixture.stop(); // disconnect blocked clients before waiting for their RAII cleanup
+    let cleanup_deadline = Instant::now() + Duration::from_secs(10);
+    while !worker.is_finished() && Instant::now() < cleanup_deadline {
+        thread::sleep(POLL);
+    }
+    let finished = worker.is_finished();
+    if finished {
+        let _ = worker.join();
+    }
+    let log = fixture.log();
+    drop(fixture);
+    ensure!(
+        !root.exists(),
+        "Fixture TEMP cleanup failed: {}",
+        root.display()
+    );
+    stop?;
+    result.with_context(|| {
+        format!("Phase: {phase}; worker_finished={finished}; fixture log:\n{log}")
+    })?;
+    ensure!(
+        finished,
+        "Worker did not finish after fixture shutdown: {phase}"
+    );
+    wait_closed(port)?;
+    wait_closed(echo_port)?;
+    Ok(())
+}
+
+fn wait_for(label: &str, mut predicate: impl FnMut() -> Result<bool>) -> Result<()> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if predicate()? {
+            return Ok(());
+        }
+        ensure!(Instant::now() < deadline, "Deadline waiting for {label}");
+        thread::sleep(POLL);
+    }
+}
+
+fn wait_screen(session: &mut TerminalSession, marker: &str) -> Result<()> {
+    wait_for(marker, || Ok(session.screen().contents().contains(marker))).with_context(|| {
+        format!(
+            "Terminal screen={:?}; finished={}",
+            session.screen().contents(),
+            session.is_finished()
+        )
+    })
+}
+
+fn host_key_error<T>(result: Result<T>, changed: bool) -> Result<()> {
+    let error = match result {
+        Ok(_) => bail!("Untrusted host key unexpectedly accepted"),
+        Err(error) => format!("{error:#}"),
+    };
+    let lower = error.to_ascii_lowercase();
+    ensure!(
+        lower.contains("host key verification failed"),
+        "Expected host-key refusal, not an unrelated failure: {error}"
+    );
+    if changed {
+        ensure!(lower.contains("host identification has changed"), "{error}");
+    }
+    Ok(())
+}
+
+fn refused_tunnel(context: &TestContext, changed: bool) -> Result<()> {
+    let forward = context.forward(ForwardKind::Local, unused_port()?);
+    let mut tunnel = Tunnel::start(&context.host, &forward, &context.options)?;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match tunnel.is_running() {
+            Ok(true) => {
+                ensure!(
+                    Instant::now() < deadline,
+                    "Untrusted tunnel did not exit: {}",
+                    tunnel.output()
+                );
+                thread::sleep(POLL);
+            }
+            other => {
+                // Allow the asynchronous stderr reader to drain after child exit.
+                wait_for("tunnel host-key diagnostic", || {
+                    Ok(tunnel
+                        .output()
+                        .to_ascii_lowercase()
+                        .contains("host key verification failed"))
+                })?;
+                let error = anyhow!("{other:?}: {}", tunnel.output());
+                host_key_error::<()>(Err(error), changed)?;
+                break;
+            }
+        }
+    }
+    tunnel.stop()?;
+    wait_closed(forward.bind_port)
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_ssh_trust_and_changed_host_key() -> Result<()> {
+    run_case(|context| {
+        context.phase("empty dedicated known_hosts refuses SFTP and tunnel");
+        host_key_error(context.client().list("/"), false)?;
+        refused_tunnel(&context, false)?;
+        ensure!(fs::read(context.options.known_hosts_file.as_ref().unwrap())?.is_empty());
+
+        context.phase("trusted public-key SFTP handshake");
+        let trusted = context.trust("server_key.pub")?;
+        ensure!(!context.client().list("/")?.is_empty());
+
+        context.phase("fixture rejects a different user and a different generated client key");
+        let mut wrong_user = context.host.clone();
+        wrong_user.username = "not-the-fixture-user".into();
+        let mut wrong_key = context.host.clone();
+        wrong_key.identity_file = Some(context.root.join("server_key"));
+        for host in [wrong_user, wrong_key] {
+            let result = SftpClient::new(host, context.options.clone()).list("/");
+            let error =
+                result.expect_err("Fixture must require its user AND its client public key");
+            ensure!(
+                format!("{error:#}")
+                    .to_ascii_lowercase()
+                    .contains("permission denied"),
+                "{error:#}"
+            );
+        }
+
+        context.phase("rotate actual server host key on the same loopback port");
+        fs::write(context.root.join("rotate.request"), b"rotate")?;
+        wait_for("server key rotation", || {
+            Ok(ready_number(&context.root, "generation")? == 1)
+        })?;
+        host_key_error(context.client().list("/"), true)?;
+        refused_tunnel(&context, true)?;
+        ensure!(fs::read(context.options.known_hosts_file.as_ref().unwrap())? == trusted);
+
+        context.phase("explicitly trust replacement fixture key and reconnect");
+        context.trust("changed_key.pub")?;
+        ensure!(!context.client().list("/")?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_terminal_response_exit_close_and_changed_key() -> Result<()> {
+    run_case(|context| {
+        context.phase("trusted public-key handshake and deterministic terminal response");
+        let trusted = context.trust("server_key.pub")?;
+        let mut session = TerminalSession::ssh(&context.host, &context.options, 30, 120, 100)?;
+        wait_screen(&mut session, "FIXTURE-SHELL-READY")?;
+        ensure!(!session.is_finished());
+        session.write(b"echo not-an-os-shell\r")?;
+        wait_screen(&mut session, "FIXTURE-COMMAND-REJECTED")?;
+        session.write(b"ping\r")?;
+        wait_screen(&mut session, "SSH-FIXTURE-PONG-7f3a")?;
+        session.write(b"exit\r")?;
+        wait_screen(&mut session, "FIXTURE-GOODBYE")?;
+        wait_for("terminal exit", || Ok(session.is_finished()))?;
+        session.close()?;
+        session.close()?;
+        ensure!(session.write(b"ping\r").is_err());
+
+        context.phase("close terminates a live authenticated terminal");
+        let mut session = TerminalSession::ssh(&context.host, &context.options, 30, 120, 100)?;
+        wait_screen(&mut session, "FIXTURE-SHELL-READY")?;
+        session.close()?;
+        ensure!(session.is_finished());
+        ensure!(session.write(b"ping\r").is_err());
+
+        context.phase("terminal refuses the actual replacement server key");
+        fs::write(context.root.join("rotate.request"), b"rotate")?;
+        wait_for("server key rotation", || {
+            Ok(ready_number(&context.root, "generation")? == 1)
+        })?;
+        let mut session = TerminalSession::ssh(&context.host, &context.options, 40, 160, 100)?;
+        wait_screen(&mut session, "REMOTE HOST IDENTIFICATION HAS CHANGED")?;
+        wait_for("changed-key terminal refusal", || Ok(session.is_finished()))?;
+        ensure!(!session.screen().contents().contains("FIXTURE-SHELL-READY"));
+        session.close()?;
+        ensure!(fs::read(context.options.known_hosts_file.as_ref().unwrap())? == trusted);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_sftp_literal_paths_bytes_mutations_and_errors() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+        let client = context.client();
+        context.phase("SFTP listing preserves hidden, spaced, Unicode, bracket and brace names");
+        let entries = client.list("/")?;
+        ensure!(
+            entries.len() == NAMES.len() + 1,
+            "Unexpected listing: {entries:?}"
+        );
+        for name in NAMES {
+            let entry = entries
+                .iter()
+                .find(|entry| entry.name == *name)
+                .with_context(|| format!("Missing literal {name:?}: {entries:?}"))?;
+            ensure!(
+                !entry.is_dir && entry.size == Some(SEED.len() as u64),
+                "{entry:?}"
+            );
+        }
+        ensure!(
+            entries
+                .iter()
+                .any(|entry| entry.name == "folder [ab] {red,blue}" && entry.is_dir)
+        );
+
+        for name in NAMES {
+            context.phase("download literal seed files and compare exact bytes on both sides");
+            let local = context.root.join(format!("download {name}"));
+            client
+                .download(&format!("/{name}"), &local)
+                .with_context(|| format!("Download literal {name:?}"))?;
+            ensure!(fs::read(&local)? == SEED, "Downloaded bytes differ: {name}");
+            ensure!(fs::read(context.root.join("sftp").join(name))? == SEED);
+        }
+
+        context.phase("upload binary data from a literal local glob-like Unicode path");
+        let source = context.root.join("upload [ab] {red,blue} 文档.bin");
+        let neighbor = context.root.join("upload a red 文档.bin");
+        let payload: Vec<u8> = (0..131_072).map(|index| (index % 256) as u8).collect();
+        fs::write(&source, &payload)?;
+        fs::write(&neighbor, b"LOCAL-NEIGHBOR-UNCHANGED")?;
+        let remote = "/uploaded [ab] {red,blue} 文档.bin";
+        client.upload(&source, remote)?;
+        ensure!(fs::read(context.root.join("sftp").join(&remote[1..]))? == payload);
+        let copy = context.root.join("roundtrip.bin");
+        client.download(remote, &copy)?;
+        ensure!(fs::read(copy)? == payload);
+        ensure!(fs::read(neighbor)? == b"LOCAL-NEIGHBOR-UNCHANGED");
+
+        context.phase("mkdir, rename, remove and adjacent glob-like names remain literal");
+        client.mkdir("/new [ab] {red,blue}")?;
+        let renamed = "/new [ab] {red,blue}/renamed 文档.bin";
+        client.rename(remote, renamed)?;
+        ensure!(!context.root.join("sftp").join(&remote[1..]).exists());
+        ensure!(fs::read(context.root.join("sftp").join(&renamed[1..]))? == payload);
+        let renamed_copy = context.root.join("renamed-copy.bin");
+        client.download(renamed, &renamed_copy)?;
+        ensure!(fs::read(renamed_copy)? == payload);
+        ensure!(
+            client.remove("/new [ab] {red,blue}", true).is_err(),
+            "Removed nonempty directory"
+        );
+        client.remove(renamed, false)?;
+        client.rename("/new [ab] {red,blue}", "/renamed directory")?;
+        client.remove("/renamed directory", true)?;
+        client.remove("/item[ab].txt", false)?;
+        client.remove("/choice{red,blue}.txt", false)?;
+        let entries = client.list("/")?;
+        for name in ["itema.txt", "itemb.txt", "choicered.txt", "choiceblue.txt"] {
+            ensure!(
+                entries.iter().any(|entry| entry.name == name),
+                "Neighbor removed: {name}"
+            );
+            ensure!(
+                fs::read(context.root.join("sftp").join(name))? == SEED,
+                "Neighbor modified: {name}"
+            );
+        }
+        for name in ["item[ab].txt", "choice{red,blue}.txt", "renamed directory"] {
+            ensure!(
+                !context.root.join("sftp").join(name).exists(),
+                "Removal failed: {name}"
+            );
+        }
+
+        context.phase("missing remote paths fail rather than silently succeeding");
+        ensure!(client.list("/missing directory").is_err());
+        ensure!(
+            client
+                .download("/missing file", &context.root.join("missing-download"))
+                .is_err()
+        );
+        ensure!(client.rename("/missing file", "/not-created").is_err());
+        ensure!(client.remove("/missing file", false).is_err());
+        ensure!(client.remove("/missing directory", true).is_err());
+        ensure!(client.mkdir("/missing parent/child").is_err());
+        ensure!(client.upload(&source, "/missing parent/upload").is_err());
+        ensure!(!context.root.join("sftp/not-created").exists());
+
+        context.phase("SFTP chroot cannot expose files or generated keys adjacent to its root");
+        let outside_copy = context.root.join("must-not-download");
+        ensure!(
+            client
+                .download("/../outside-sentinel.txt", &outside_copy)
+                .is_err()
+        );
+        ensure!(client.download("/../../client_key", &outside_copy).is_err());
+        ensure!(!outside_copy.exists());
+        ensure!(fs::read(context.root.join("outside-sentinel.txt"))? == b"OUTSIDE-SFTP-ROOT");
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_sftp_lists_literal_bracket_and_brace_directories() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+        let client = context.client();
+        context.phase("list a literal empty bracket/brace directory");
+        ensure!(client.list("/folder [ab] {red,blue}")?.is_empty());
+        context.phase("list a populated literal bracket/brace directory");
+        let local = context.root.join("directory-entry.bin");
+        fs::write(&local, SEED)?;
+        client.upload(&local, "/folder [ab] {red,blue}/entry 文档.bin")?;
+        let entries = client.list("/folder [ab] {red,blue}")?;
+        ensure!(
+            entries.len() == 1 && entries[0].name == "entry 文档.bin",
+            "{entries:?}"
+        );
+        ensure!(!entries[0].is_dir && entries[0].size == Some(SEED.len() as u64));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_sftp_refuses_unreadable_directory() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+        context.phase("readdir permission denial is an error, not an empty directory");
+        fs::create_dir(context.root.join("sftp/denied-directory"))?;
+        let error = context
+            .client()
+            .list("/denied-directory")
+            .expect_err("Unreadable directory must not look empty");
+        let text = format!("{error:#}").to_lowercase();
+        ensure!(
+            text.contains("denied") || text.contains("permission"),
+            "{error:#}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_sftp_recursive_transfer_and_cancel() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+        context.phase("recursive upload and download round-trip");
+        let source = context.root.join("tree-source");
+        fs::create_dir_all(source.join("nested"))?;
+        fs::write(source.join("top.txt"), b"top-level\x00\xff")?;
+        fs::write(source.join("nested/leaf.txt"), b"leaf bytes")?;
+        let client = context.client();
+        client.upload_tree(&source, "/tree-up")?;
+        let entries = client.list("/tree-up/nested")?;
+        ensure!(entries.iter().any(|e| e.name == "leaf.txt" && !e.is_dir));
+        let dest = context.root.join("tree-dest");
+        fs::create_dir(&dest)?;
+        client.download_tree("/tree-up", &dest)?;
+        ensure!(fs::read(dest.join("tree-up/top.txt"))? == b"top-level\x00\xff");
+        ensure!(fs::read(dest.join("tree-up/nested/leaf.txt"))? == b"leaf bytes");
+        context.phase("cancelled transfer stops and leaves no destination");
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let error = client
+            .clone()
+            .cancellable(flag)
+            .upload(&source.join("top.txt"), "/cancelled.txt")
+            .expect_err("pre-cancelled transfer must fail");
+        ensure!(format!("{error:#}").contains("cancelled"), "{error:#}");
+        let entries = client.list("/")?;
+        ensure!(!entries.iter().any(|e| e.name == "cancelled.txt"));
+        Ok(())
+    })
+}
+
+fn address(port: u16) -> SocketAddr {
+    (Ipv4Addr::LOCALHOST, port).into()
+}
+
+fn unused_port() -> Result<u16> {
+    // PortForward requires a nonzero port; there is an unavoidable short
+    // release/rebind race for local listeners, reported as a test failure.
+    Ok(TcpListener::bind(address(0))?.local_addr()?.port())
+}
+
+fn connect(port: u16) -> Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(&address(port), Duration::from_millis(200))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    Ok(stream)
+}
+
+fn socks_request(stream: &mut TcpStream, target: u16) -> Result<()> {
+    stream.write_all(&[5, 1, 0])?;
+    let mut method = [0; 2];
+    stream.read_exact(&mut method)?;
+    ensure!(method == [5, 0], "Unexpected SOCKS5 auth reply: {method:?}");
+    let [high, low] = target.to_be_bytes();
+    stream.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, high, low])?;
+    let mut reply = [0; 4];
+    stream.read_exact(&mut reply)?;
+    ensure!(
+        reply[0..3] == [5, 0, 0],
+        "SOCKS5 CONNECT refused: {reply:?}"
+    );
+    let suffix = match reply[3] {
+        1 => 6,
+        4 => 18,
+        3 => {
+            let mut length = [0];
+            stream.read_exact(&mut length)?;
+            usize::from(length[0]) + 2
+        }
+        other => bail!("Invalid SOCKS5 address type: {other}"),
+    };
+    stream.read_exact(&mut vec![0; suffix])?;
+    Ok(())
+}
+
+fn echo_through(port: u16, socks_target: Option<u16>) -> Result<()> {
+    let mut stream = connect(port)?;
+    if let Some(target) = socks_target {
+        socks_request(&mut stream, target)?;
+    }
+    let payload: Vec<u8> = (0..32_768).map(|index| (index % 251) as u8).collect();
+    stream.write_all(&payload)?;
+    let mut received = vec![0; payload.len()];
+    stream.read_exact(&mut received)?;
+    ensure!(received == payload, "Forwarded echo payload differs");
+    Ok(())
+}
+
+fn wait_closed(port: u16) -> Result<()> {
+    wait_for(&format!("loopback port {port} to close"), || {
+        // Rebinding proves the listener is gone without relying on Windows'
+        // delayed connection-refused reporting. Drop this probe immediately.
+        if TcpListener::bind(address(port)).is_ok() {
+            return Ok(true);
+        }
+        match TcpStream::connect_timeout(&address(port), Duration::from_secs(1)) {
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Ok(false),
+            Err(error) => Err(error).context("Check stopped listener"),
+        }
+    })
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_local_dynamic_and_remote_forwarding_data_and_stop() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+        for kind in [
+            ForwardKind::Local,
+            ForwardKind::Dynamic,
+            ForwardKind::Remote,
+        ] {
+            context.phase(match kind {
+                ForwardKind::Local => "real binary data over local SSH forwarding",
+                ForwardKind::Dynamic => {
+                    "real SOCKS5 negotiation and binary data over dynamic SSH forwarding"
+                }
+                ForwardKind::Remote => "real binary data over remote SSH forwarding",
+            });
+            let port = if kind == ForwardKind::Remote {
+                context.remote_port
+            } else {
+                unused_port()?
+            };
+            let forward = context.forward(kind, port);
+            let mut tunnel = Tunnel::start(&context.host, &forward, &context.options)?;
+            let deadline = Instant::now() + WAIT;
+            let socks = (kind == ForwardKind::Dynamic).then_some(context.echo_port);
+            loop {
+                match echo_through(port, socks) {
+                    Ok(()) => break,
+                    Err(error) => {
+                        ensure!(
+                            tunnel
+                                .is_running()
+                                .with_context(|| format!("{kind:?}: {error:#}"))?
+                                && Instant::now() < deadline,
+                            "{kind:?} data probe failed: {error:#}; tunnel output: {}",
+                            tunnel.output()
+                        );
+                        thread::sleep(POLL);
+                    }
+                }
+            }
+            ensure!(
+                tunnel.is_running()?,
+                "{kind:?} tunnel died after data exchange: {}",
+                tunnel.output()
+            );
+            if kind == ForwardKind::Dynamic {
+                context.phase("SOCKS5 cannot reach a non-designated fixture loopback endpoint");
+                let mut denied = connect(port)?;
+                // This is still solely a fixture-owned endpoint, never a user service.
+                ensure!(
+                    socks_request(&mut denied, context.host.port).is_err(),
+                    "Fixture allowed forwarding to its SSH port"
+                );
+                echo_through(port, socks)?;
+            }
+            context.phase("stop forwarding and verify listener closure, not just process exit");
+            tunnel.stop()?;
+            tunnel.stop()?;
+            ensure!(!tunnel.is_running()?);
+            wait_closed(port).with_context(|| format!("{kind:?}: {}", tunnel.output()))?;
+        }
+        Ok(())
+    })
+}
