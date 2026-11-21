@@ -9,7 +9,9 @@ use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_METADATA_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_MAX_TRANSFER_DURATION: Duration = Duration::from_secs(6 * 60 * 60);
 const MAX_LISTING_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,13 +22,90 @@ pub struct RemoteEntry {
 }
 
 /// Blocking OpenSSH SFTP batch client for key/agent authentication only.
-/// Each operation uses a fresh process, a 15s connect timeout and a 120s total
-/// deadline (including transfers). Use on a UI worker thread. No shell is used.
+/// Each operation uses a fresh process and a 15s connect timeout; metadata
+/// calls use `metadata_timeout` while transfers monitor I/O progress with
+/// `stall_timeout` and `max_transfer_duration`. Use on a UI worker thread. No shell is used.
 #[derive(Debug, Clone)]
 pub struct SftpClient {
     host: Host,
     options: crate::SshOptions,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    metadata_timeout: Duration,
+    stall_timeout: Duration,
+    max_transfer_duration: Duration,
+}
+
+enum RunPolicy<'a> {
+    Metadata {
+        timeout: Duration,
+    },
+    Transfer {
+        stall_timeout: Duration,
+        max_duration: Duration,
+        watch_file: Option<&'a Path>,
+    },
+}
+
+struct TransferProgress<'a> {
+    last_progress: Instant,
+    last_io: u64,
+    last_pipe: u64,
+    last_file_size: u64,
+    watch_file: Option<&'a Path>,
+}
+
+impl<'a> TransferProgress<'a> {
+    fn new(
+        now: Instant,
+        child: &OwnedChild,
+        stdout: &Capture,
+        stderr: &Capture,
+        watch_file: Option<&'a Path>,
+    ) -> Self {
+        Self {
+            last_progress: now,
+            last_io: child.io_bytes().unwrap_or(0),
+            last_pipe: stdout.total_bytes().saturating_add(stderr.total_bytes()),
+            last_file_size: watch_file
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map_or(0, |meta| meta.len()),
+            watch_file,
+        }
+    }
+
+    /// 轮询进程 I/O、输出字节及临时文件长度，任一增长即刷新最近进展时间戳。
+    fn elapsed_without_progress(
+        &mut self,
+        child: &OwnedChild,
+        stdout: &Capture,
+        stderr: &Capture,
+    ) -> Duration {
+        let mut progressed = false;
+        if let Some(io) = child.io_bytes() {
+            if io > self.last_io {
+                self.last_io = io;
+                progressed = true;
+            }
+        }
+        let pipe = stdout.total_bytes().saturating_add(stderr.total_bytes());
+        if pipe > self.last_pipe {
+            self.last_pipe = pipe;
+            progressed = true;
+        }
+        if let Some(path) = self.watch_file {
+            if let Ok(meta) = std::fs::metadata(path) {
+                let len = meta.len();
+                if len > self.last_file_size {
+                    self.last_file_size = len;
+                    progressed = true;
+                }
+            }
+        }
+        if progressed {
+            self.last_progress = Instant::now();
+        }
+        self.last_progress.elapsed()
+    }
 }
 
 impl SftpClient {
@@ -35,6 +114,9 @@ impl SftpClient {
             host,
             options,
             cancel: None,
+            metadata_timeout: DEFAULT_METADATA_TIMEOUT,
+            stall_timeout: DEFAULT_STALL_TIMEOUT,
+            max_transfer_duration: DEFAULT_MAX_TRANSFER_DURATION,
         }
     }
 
@@ -45,65 +127,148 @@ impl SftpClient {
         self
     }
 
+    /// 分别配置元数据超时、无进展停滞超时及长传输最大总时长。
+    pub fn with_timeouts(
+        mut self,
+        metadata_timeout: Duration,
+        stall_timeout: Duration,
+        max_transfer_duration: Duration,
+    ) -> Self {
+        self.metadata_timeout = metadata_timeout;
+        self.stall_timeout = stall_timeout;
+        self.max_transfer_duration = max_transfer_duration;
+        self
+    }
+
     /// Lists one directory, including hidden entries, excluding . and ...
     /// Numeric OpenSSH long listings are parsed, never arbitrary shell output.
     /// Symlinks are not followed to infer is_dir. Ambiguous escaped/control or
     /// truncated names and non-UTF-8 output are rejected, not guessed.
     pub fn list(&self, remote: &str) -> Result<Vec<RemoteEntry>> {
         let cd = format!("cd {}", remote_operand(remote, false)?);
-        let bytes = self.run(&[cd, "ls -lan".into()])?;
+        let bytes = self.run_metadata(&[cd, "ls -lan".into()])?;
         parse_listing(std::str::from_utf8(&bytes).context("SFTP listing is not UTF-8")?)
     }
 
     /// Transfers one literal file; does not recursively download directories.
-    /// Existing destination files may be overwritten by native sftp.
+    /// 先写入目标同目录的 `.part` 临时文件，仅在传输成功后原子替换目标文件。
     pub fn download(&self, remote: &str, local: &Path) -> Result<()> {
-        self.run(&[format!(
-            "get {} {}",
-            remote_operand(remote, true)?,
-            local_operand(local, false)?
-        )])?;
+        let remote = remote_operand(remote, true)?;
+        ensure!(!local.as_os_str().is_empty(), "Local path must not be empty");
+        ensure!(
+            !local.to_string_lossy().ends_with(['/', '\\']),
+            "Download destination must be a file path, not a directory"
+        );
+        let dest = std::path::absolute(local).context("Resolve local SFTP path")?;
+        ensure!(
+            !dest.is_dir(),
+            "Download destination is a directory: {}",
+            dest.display()
+        );
+        let parent = dest
+            .parent()
+            .context("Download destination has no parent directory")?;
+        ensure!(
+            parent.is_dir(),
+            "Download destination parent directory does not exist: {}",
+            parent.display()
+        );
+        if self.is_cancelled() {
+            bail!("SFTP operation cancelled");
+        }
+        // 立即转为 TempPath 以关闭 Rust 侧文件句柄，避免原生 Windows sftp.exe 写入时发生句柄争用。
+        let temp_path = tempfile::Builder::new()
+            .prefix(".qshell-download-")
+            .suffix(".part")
+            .tempfile_in(parent)
+            .context("Create temporary download file")?
+            .into_temp_path();
+        let local_target = local_operand(&temp_path, false)?;
+        if let Err(error) =
+            self.run_transfer(&[format!("get {remote} {local_target}")], Some(temp_path.as_ref()))
+        {
+            let _ = temp_path.close();
+            return Err(error);
+        }
+        // 在原子替换目标前再次检查取消状态，避免子进程刚退出 0 时覆盖目标文件。
+        if self.is_cancelled() {
+            let _ = temp_path.close();
+            bail!("SFTP operation cancelled");
+        }
+        temp_path.persist(&dest).map_err(|err| {
+            let error = err.error;
+            let _ = err.path.close();
+            anyhow::Error::new(error).context("Replace downloaded destination file")
+        })?;
         Ok(())
     }
 
     pub fn upload(&self, local: &Path, remote: &str) -> Result<()> {
-        self.run(&[format!(
-            "put {} {}",
-            local_operand(local, true)?,
-            remote_operand(remote, false)?
-        )])?;
+        self.run_transfer(
+            &[format!(
+                "put {} {}",
+                local_operand(local, true)?,
+                remote_operand(remote, false)?
+            )],
+            None,
+        )?;
         Ok(())
     }
 
     /// Recursively uploads a local directory; the remote target must not exist
     /// yet or native sftp nests the source inside it.
     pub fn upload_tree(&self, local: &Path, remote: &str) -> Result<()> {
-        self.run(&[format!(
-            "put -r {} {}",
-            local_operand(local, true)?,
-            remote_operand(remote, false)?
-        )])?;
+        self.run_transfer(
+            &[format!(
+                "put -r {} {}",
+                local_operand(local, true)?,
+                remote_operand(remote, false)?
+            )],
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// 递归上传本地目录至远端父目录 `<remote_parent>/<dir_name>`；
+    /// 通过先 `cd` 到父目录再 `put -r <dir> "."`，避免重复上传时产生同名嵌套目录。
+    pub fn upload_dir_into(&self, local: &Path, remote_parent: &str) -> Result<()> {
+        ensure!(
+            local.is_dir(),
+            "Local upload source is not a directory: {}",
+            local.display()
+        );
+        ensure!(
+            local.file_name().is_some(),
+            "Local upload directory must have a directory name: {}",
+            local.display()
+        );
+        let cd = format!("cd {}", remote_operand(remote_parent, false)?);
+        let put = format!("put -r {} \".\"", local_operand(local, true)?);
+        self.run_transfer(&[cd, put], None)?;
         Ok(())
     }
 
     /// Recursively downloads a remote directory into an existing local folder.
     pub fn download_tree(&self, remote: &str, local: &Path) -> Result<()> {
-        self.run(&[format!(
-            "get -r {} {}",
-            remote_operand(remote, true)?,
-            local_operand(local, false)?
-        )])?;
+        self.run_transfer(
+            &[format!(
+                "get -r {} {}",
+                remote_operand(remote, true)?,
+                local_operand(local, false)?
+            )],
+            None,
+        )?;
         Ok(())
     }
 
     /// Creates one directory, not missing parents.
     pub fn mkdir(&self, path: &str) -> Result<()> {
-        self.run(&[format!("mkdir {}", remote_operand(path, false)?)])?;
+        self.run_metadata(&[format!("mkdir {}", remote_operand(path, false)?)])?;
         Ok(())
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
-        self.run(&[format!(
+        self.run_metadata(&[format!(
             "rename {} {}",
             remote_operand(from, false)?,
             remote_operand(to, false)?
@@ -114,11 +279,40 @@ impl SftpClient {
     /// Directory removal is nonrecursive and requires an empty directory.
     pub fn remove(&self, path: &str, is_dir: bool) -> Result<()> {
         let command = if is_dir { "rmdir" } else { "rm" };
-        self.run(&[format!("{command} {}", remote_operand(path, !is_dir)?)])?;
+        self.run_metadata(&[format!("{command} {}", remote_operand(path, !is_dir)?)])?;
         Ok(())
     }
 
-    fn run(&self, commands: &[String]) -> Result<Vec<u8>> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn run_metadata(&self, commands: &[String]) -> Result<Vec<u8>> {
+        self.run_with_policy(
+            commands,
+            RunPolicy::Metadata {
+                timeout: self.metadata_timeout,
+            },
+        )
+    }
+
+    fn run_transfer(&self, commands: &[String], watch_file: Option<&Path>) -> Result<Vec<u8>> {
+        self.run_with_policy(
+            commands,
+            RunPolicy::Transfer {
+                stall_timeout: self.stall_timeout,
+                max_duration: self.max_transfer_duration,
+                watch_file,
+            },
+        )
+    }
+
+    fn run_with_policy(&self, commands: &[String], policy: RunPolicy<'_>) -> Result<Vec<u8>> {
+        if self.is_cancelled() {
+            bail!("SFTP operation cancelled");
+        }
         let mut batch = String::new();
         for command in commands {
             // OpenSSH has an 8192-byte parser buffer and may expand quoted
@@ -128,8 +322,8 @@ impl SftpClient {
             batch.push_str(command);
             batch.push('\n');
         }
-        let policy = jump_policy(&self.host, Mode::Sftp, &self.options)?;
-        let mut args = connection_args(&self.host, Mode::Sftp, policy.as_deref())?;
+        let _policy = jump_policy(&self.host, Mode::Sftp, &self.options)?;
+        let mut args = connection_args(&self.host, Mode::Sftp, _policy.as_deref())?;
         self.options.apply(&mut args)?;
         let mut command = batch_command("sftp");
         command
@@ -137,8 +331,7 @@ impl SftpClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let deadline = Instant::now() + OPERATION_TIMEOUT;
-        // Declared after policy: the child is killed before its config is removed.
+        // Declared after _policy: the child is killed before its config is removed.
         let mut child = OwnedChild::spawn(&mut command)
             .context("Start SFTP; OpenSSH sftp must be installed")?;
         let mut stdout = Capture::start(
@@ -167,12 +360,15 @@ impl SftpClient {
                 stdin.flush()
             })
             .context("Start SFTP input writer")?;
+        let start = Instant::now();
+        let mut progress = match &policy {
+            RunPolicy::Transfer { watch_file, .. } => {
+                Some(TransferProgress::new(start, &child, &stdout, &stderr, *watch_file))
+            }
+            RunPolicy::Metadata { .. } => None,
+        };
         let status = loop {
-            if self
-                .cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-            {
+            if self.is_cancelled() {
                 child.stop().context("Stop cancelled SFTP process")?;
                 bail!("SFTP operation cancelled");
             }
@@ -188,13 +384,48 @@ impl SftpClient {
                 child.stop()?;
                 bail!("SFTP output exceeded 16 MiB: {}", stderr.text());
             }
-            if Instant::now() >= deadline {
-                child.stop().context("Stop timed-out SFTP process")?;
-                bail!(
-                    "SFTP operation timed out after {} seconds: {}",
-                    OPERATION_TIMEOUT.as_secs(),
-                    stderr.text()
-                );
+            match (&policy, &mut progress) {
+                (RunPolicy::Metadata { timeout }, _) => {
+                    if start.elapsed() >= *timeout {
+                        child.stop().context("Stop timed-out SFTP process")?;
+                        bail!(
+                            "SFTP operation timed out after {:?}: {}",
+                            timeout,
+                            stderr.text()
+                        );
+                    }
+                }
+                (
+                    RunPolicy::Transfer {
+                        stall_timeout,
+                        max_duration,
+                        ..
+                    },
+                    Some(tracker),
+                ) => {
+                    if tracker.elapsed_without_progress(&child, &stdout, &stderr) >= *stall_timeout
+                    {
+                        child.stop().context("Stop stalled SFTP process")?;
+                        bail!(
+                            "SFTP transfer stalled after {:?} without progress (elapsed={:?}, io={}, pipe={}, file={}): {}",
+                            stall_timeout,
+                            start.elapsed(),
+                            tracker.last_io,
+                            tracker.last_pipe,
+                            tracker.last_file_size,
+                            stderr.text()
+                        );
+                    }
+                    if start.elapsed() >= *max_duration {
+                        child.stop().context("Stop timed-out SFTP process")?;
+                        bail!(
+                            "SFTP transfer timed out after {:?}: {}",
+                            max_duration,
+                            stderr.text()
+                        );
+                    }
+                }
+                (RunPolicy::Transfer { .. }, None) => unreachable!(),
             }
             // Polling only our owned subprocess, never scanning network ports.
             thread::sleep(Duration::from_millis(20));
@@ -520,5 +751,50 @@ mod tests {
         let line = "-rw-r--r-- ? 0 0 1 Jan 1 12:00 file\n";
         assert!(parse_listing(&line.repeat(2)).is_err());
         assert!(parse_listing("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn download_and_upload_dir_into_validate_local_paths_before_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("existing.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let host = Host {
+            address: "127.0.0.1".into(),
+            ..Host::default()
+        };
+        let client = SftpClient::new(host, crate::SshOptions::default()).with_timeouts(
+            Duration::from_millis(800),
+            Duration::from_millis(1500),
+            Duration::from_secs(20),
+        );
+        assert_eq!(client.metadata_timeout, Duration::from_millis(800));
+        assert_eq!(client.stall_timeout, Duration::from_millis(1500));
+        assert_eq!(client.max_transfer_duration, Duration::from_secs(20));
+
+        assert!(client.download("/remote.bin", Path::new("")).is_err());
+        assert!(client.download("/remote.bin", dir.path()).is_err());
+        assert!(
+            client
+                .download("/remote.bin", &dir.path().join("missing-parent/out.bin"))
+                .is_err()
+        );
+        assert!(
+            client
+                .download("/remote.bin", &dir.path().join("trailing/"))
+                .is_err()
+        );
+        assert!(client.upload_dir_into(&file, "/").is_err());
+        assert!(client.upload_dir_into(Path::new("."), "/").is_err());
+
+        let parts: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".qshell-download-")
+            })
+            .collect();
+        assert!(parts.is_empty());
     }
 }

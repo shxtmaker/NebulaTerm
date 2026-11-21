@@ -6,6 +6,7 @@ import csv
 import json
 import os
 from pathlib import Path
+import posixpath
 import socket
 import subprocess
 
@@ -50,6 +51,55 @@ def generate_key(root, name):
 
 
 class FixtureSFTP(asyncssh.SFTPServer):
+    def __init__(self, chan, chroot=None):
+        super().__init__(chan, chroot=chroot)
+        self._file_modes = {}
+
+    def _register_file(self, path, file_obj):
+        name = posixpath.basename(path.replace(b"\\", b"/"))
+        if name.startswith(b"slow-"):
+            size = os.fstat(file_obj.fileno()).st_size
+            # 按文件大小拆分为约 32 个分片，每片短暂异步让出，确保总耗时 >2 秒且持续产生进度。
+            chunk = max(4096, min(65536, (size + 31) // 32))
+            self._file_modes[id(file_obj)] = ("slow", chunk, size)
+        elif name.startswith(b"stall-"):
+            size = os.fstat(file_obj.fileno()).st_size
+            chunk = min(4096, max(1, size // 2)) if size > 0 else 0
+            self._file_modes[id(file_obj)] = ("stall", chunk, size)
+
+    def open(self, path, pflags, attrs):
+        file_obj = super().open(path, pflags, attrs)
+        self._register_file(path, file_obj)
+        return file_obj
+
+    def open56(self, path, desired_access, flags, attrs):
+        file_obj = super().open56(path, desired_access, flags, attrs)
+        self._register_file(path, file_obj)
+        return file_obj
+
+    def close(self, file_obj):
+        self._file_modes.pop(id(file_obj), None)
+        return super().close(file_obj)
+
+    async def read(self, file_obj, offset, size):
+        mode = self._file_modes.get(id(file_obj))
+        if mode is not None:
+            kind, chunk, total_size = mode
+            if kind == "slow":
+                if offset < total_size:
+                    await asyncio.sleep(0.08)
+                return super().read(file_obj, offset, min(size, chunk))
+            if kind == "stall":
+                if offset == 0 and chunk > 0:
+                    return super().read(file_obj, offset, min(size, chunk))
+                # 返回首个分片后阻塞等待通道关闭，用于复现无进度停滞场景。
+                try:
+                    await asyncio.wait_for(self.channel.wait_closed(), timeout=60.0)
+                except asyncio.TimeoutError:
+                    pass
+                raise asyncssh.SFTPFailure("Fixture stalled read timed out")
+        return super().read(file_obj, offset, size)
+
     async def scandir(self, path):
         if path.rstrip(b"/").split(b"/")[-1] == b"denied-directory":
             raise asyncssh.SFTPPermissionDenied("Fixture denies directory listing")

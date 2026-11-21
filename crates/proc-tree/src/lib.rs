@@ -66,6 +66,52 @@ impl TreeChild {
             .context("Could not query owned process")
     }
 
+    /// 查询进程树累计读写字节数；Windows 下优先聚合整个 Job 内所有子孙进程的 I/O 计数。
+    pub fn io_bytes(&self) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            if let Some(bytes) = self.job.as_ref().and_then(windows_job::Job::io_bytes) {
+                return Some(bytes);
+            }
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::Threading::{GetProcessIoCounters, IO_COUNTERS};
+
+            // SAFETY: IO_COUNTERS 仅包含整数字段，零初始化有效。
+            let mut counters: IO_COUNTERS = unsafe { std::mem::zeroed() };
+            // SAFETY: self.child 在整个生命周期内持有有效进程句柄。
+            let ok = unsafe {
+                GetProcessIoCounters(self.child.as_raw_handle().cast(), &mut counters)
+            };
+            if ok != 0 {
+                Some(
+                    counters
+                        .ReadTransferCount
+                        .saturating_add(counters.WriteTransferCount),
+                )
+            } else {
+                None
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let text = std::fs::read_to_string(format!("/proc/{}/io", self.child.id())).ok()?;
+            let mut rchar = None;
+            let mut wchar = None;
+            for line in text.lines() {
+                if let Some(value) = line.strip_prefix("rchar:") {
+                    rchar = value.trim().parse::<u64>().ok();
+                } else if let Some(value) = line.strip_prefix("wchar:") {
+                    wchar = value.trim().parse::<u64>().ok();
+                }
+            }
+            Some(rchar?.saturating_add(wchar?))
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            None
+        }
+    }
+
     /// Idempotent. Terminates the whole owned tree and reaps the leader.
     pub fn kill_tree(&mut self) -> Result<()> {
         if self.cleaned {
@@ -116,8 +162,9 @@ mod windows_job {
         Foundation::{CloseHandle, HANDLE},
         System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject,
+            JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicAndIoAccountingInformation, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
     };
 
@@ -164,6 +211,31 @@ mod windows_job {
                     .context("Could not terminate process tree");
             }
             Ok(())
+        }
+
+        pub(super) fn io_bytes(&self) -> Option<u64> {
+            // SAFETY: JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION 仅含整型字段，零初始化有效。
+            let mut info: JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION =
+                unsafe { std::mem::zeroed() };
+            // SAFETY: self.0 为有效 Job 句柄，指针及长度匹配目标缓冲区。
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAndIoAccountingInformation,
+                    (&mut info as *mut JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                Some(
+                    info.IoInfo
+                        .ReadTransferCount
+                        .saturating_add(info.IoInfo.WriteTransferCount),
+                )
+            } else {
+                None
+            }
         }
     }
 
@@ -313,6 +385,8 @@ mod tests {
         let bytes = eof_within(stdout, Duration::from_secs(5));
         assert!(String::from_utf8_lossy(&bytes).contains(MARKER));
         exited(&mut child);
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(child.io_bytes().is_some_and(|total| total > 0));
         assert!(child.try_wait().unwrap().unwrap().success());
         child.kill_tree().unwrap();
         child.kill_tree().unwrap();
