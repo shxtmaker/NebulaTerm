@@ -66,6 +66,49 @@ impl TreeChild {
             .context("Could not query owned process")
     }
 
+    /// 查询主进程累计读写字节数，用于在传输监控中判断进程是否仍在推进。
+    pub fn io_bytes(&self) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::Threading::{GetProcessIoCounters, IO_COUNTERS};
+
+            // SAFETY: IO_COUNTERS 仅包含整数字段，零初始化有效。
+            let mut counters: IO_COUNTERS = unsafe { std::mem::zeroed() };
+            // SAFETY: self.child 在整个生命周期内持有有效进程句柄。
+            let ok = unsafe {
+                GetProcessIoCounters(self.child.as_raw_handle().cast(), &mut counters)
+            };
+            if ok != 0 {
+                Some(
+                    counters
+                        .ReadTransferCount
+                        .saturating_add(counters.WriteTransferCount),
+                )
+            } else {
+                None
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let text = std::fs::read_to_string(format!("/proc/{}/io", self.child.id())).ok()?;
+            let mut rchar = None;
+            let mut wchar = None;
+            for line in text.lines() {
+                if let Some(value) = line.strip_prefix("rchar:") {
+                    rchar = value.trim().parse::<u64>().ok();
+                } else if let Some(value) = line.strip_prefix("wchar:") {
+                    wchar = value.trim().parse::<u64>().ok();
+                }
+            }
+            Some(rchar?.saturating_add(wchar?))
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            None
+        }
+    }
+
     /// Idempotent. Terminates the whole owned tree and reaps the leader.
     pub fn kill_tree(&mut self) -> Result<()> {
         if self.cleaned {
@@ -313,6 +356,8 @@ mod tests {
         let bytes = eof_within(stdout, Duration::from_secs(5));
         assert!(String::from_utf8_lossy(&bytes).contains(MARKER));
         exited(&mut child);
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(child.io_bytes().is_some_and(|total| total > 0));
         assert!(child.try_wait().unwrap().unwrap().success());
         child.kill_tree().unwrap();
         child.kill_tree().unwrap();

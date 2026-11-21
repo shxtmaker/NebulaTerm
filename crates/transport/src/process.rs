@@ -49,11 +49,16 @@ impl OwnedChild {
     pub(crate) fn stop(&mut self) -> Result<()> {
         self.tree.kill_tree()
     }
+
+    pub(crate) fn io_bytes(&self) -> Option<u64> {
+        self.tree.io_bytes()
+    }
 }
 
 #[derive(Default)]
 struct Captured {
     bytes: Vec<u8>,
+    total: u64,
     truncated: bool,
     error: Option<String>,
 }
@@ -77,6 +82,7 @@ impl Capture {
                         Ok(0) => break,
                         Ok(count) => {
                             let mut data = lock(&shared);
+                            data.total = data.total.saturating_add(count as u64);
                             data.bytes.extend_from_slice(&buffer[..count]);
                             if data.bytes.len() > limit {
                                 let excess = data.bytes.len() - limit;
@@ -105,6 +111,10 @@ impl Capture {
 
     pub(crate) fn truncated(&self) -> bool {
         lock(&self.data).truncated
+    }
+
+    pub(crate) fn total_bytes(&self) -> u64 {
+        lock(&self.data).total
     }
 
     pub(crate) fn text(&self) -> String {
@@ -150,6 +160,7 @@ mod tests {
         }
         assert!(capture.text().ends_with("6789"));
         assert!(capture.truncated());
+        assert_eq!(capture.total_bytes(), 10);
         assert!(capture.finish().is_err());
     }
 }

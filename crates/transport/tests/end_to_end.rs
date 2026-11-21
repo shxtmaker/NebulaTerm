@@ -9,7 +9,11 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Sender};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Sender},
+};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -592,6 +596,163 @@ fn real_sftp_recursive_transfer_and_cancel() -> Result<()> {
         ensure!(format!("{error:#}").contains("cancelled"), "{error:#}");
         let entries = client.list("/")?;
         ensure!(!entries.iter().any(|e| e.name == "cancelled.txt"));
+        Ok(())
+    })
+}
+
+fn partial_download_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut parts = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".qshell-download-") && name.ends_with(".part") {
+            parts.push(entry.path());
+        }
+    }
+    Ok(parts)
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_sftp_cancelled_overwrite_download_preserves_target_and_cleans_temp() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+        let size = 2 * 1024 * 1024;
+        let old_bytes: Vec<u8> = (0..size).map(|i| ((i * 3 + 5) % 251) as u8).collect();
+        let new_bytes: Vec<u8> = (0..size).map(|i| ((i * 7 + 13) % 251) as u8).collect();
+        fs::write(context.root.join("sftp/slow-overwrite.bin"), &new_bytes)?;
+        let local_target = context.root.join("existing-target.bin");
+        fs::write(&local_target, &old_bytes)?;
+
+        context.phase("cancel mid-transfer overwrite download while .part file is growing");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let client = context.client().cancellable(Arc::clone(&cancel));
+        let target_clone = local_target.clone();
+        let worker = thread::spawn(move || client.download("/slow-overwrite.bin", &target_clone));
+
+        wait_for("partial download file to grow", || {
+            for part in partial_download_files(&context.root)? {
+                if fs::metadata(&part).is_ok_and(|meta| meta.len() > 0) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })?;
+        ensure!(fs::read(&local_target)? == old_bytes);
+        cancel.store(true, Ordering::Release);
+
+        let error = worker
+            .join()
+            .map_err(|_| anyhow!("download worker panicked"))?
+            .expect_err("cancelled overwrite download must fail");
+        ensure!(format!("{error:#}").contains("cancelled"), "{error:#}");
+        ensure!(
+            fs::read(&local_target)? == old_bytes,
+            "existing 2 MiB file was modified on cancel"
+        );
+        ensure!(
+            partial_download_files(&context.root)?.is_empty(),
+            "leftover .part file after cancel"
+        );
+
+        context.phase("subsequent full download atomically replaces existing 2 MiB target");
+        context.client().download("/slow-overwrite.bin", &local_target)?;
+        ensure!(fs::read(&local_target)? == new_bytes);
+        ensure!(
+            partial_download_files(&context.root)?.is_empty(),
+            "leftover .part file after successful download"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_sftp_upload_dir_into_updates_without_nesting() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+        let client = context.client();
+        let docs = context.root.join("Docs");
+        fs::create_dir_all(docs.join("sub"))?;
+        fs::write(docs.join("sample.txt"), b"version-1\n")?;
+        fs::write(docs.join("sub/nested.txt"), b"nested-v1")?;
+
+        context.phase("first upload_dir_into creates /Docs without nesting");
+        client.upload_dir_into(&docs, "/")?;
+        ensure!(fs::read(context.root.join("sftp/Docs/sample.txt"))? == b"version-1\n");
+        ensure!(fs::read(context.root.join("sftp/Docs/sub/nested.txt"))? == b"nested-v1");
+        ensure!(!context.root.join("sftp/Docs/Docs").exists());
+
+        context.phase("repeat upload_dir_into overwrites /Docs in place without /Docs/Docs");
+        fs::write(docs.join("sample.txt"), b"version-2\n")?;
+        fs::write(docs.join("added.txt"), b"added-v2")?;
+        client.upload_dir_into(&docs, "/")?;
+        ensure!(fs::read(context.root.join("sftp/Docs/sample.txt"))? == b"version-2\n");
+        ensure!(fs::read(context.root.join("sftp/Docs/added.txt"))? == b"added-v2");
+        ensure!(fs::read(context.root.join("sftp/Docs/sub/nested.txt"))? == b"nested-v1");
+        ensure!(!context.root.join("sftp/Docs/Docs").exists());
+        let entries = client.list("/Docs")?;
+        ensure!(!entries.iter().any(|entry| entry.name == "Docs"));
+        ensure!(entries.iter().any(|entry| entry.name == "sample.txt"));
+
+        context.phase("repeat upload_dir_into into a spaced non-root directory avoids nesting");
+        client.mkdir("/parent dir")?;
+        client.upload_dir_into(&docs, "/parent dir")?;
+        client.upload_dir_into(&docs, "/parent dir")?;
+        ensure!(fs::read(context.root.join("sftp/parent dir/Docs/sample.txt"))? == b"version-2\n");
+        ensure!(!context.root.join("sftp/parent dir/Docs/Docs").exists());
+        ensure!(client.upload_dir_into(&docs, "/missing-parent").is_err());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_sftp_progress_stall_and_metadata_timeouts() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+        let client = context.client().with_timeouts(
+            Duration::from_millis(800),
+            Duration::from_millis(1500),
+            Duration::from_secs(20),
+        );
+
+        context.phase("slow progressing download (>2s) succeeds past 800ms metadata limit");
+        let slow_bytes: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(context.root.join("sftp/slow-progress.bin"), &slow_bytes)?;
+        let slow_dest = context.root.join("slow-progress-out.bin");
+        let slow_start = Instant::now();
+        client.download("/slow-progress.bin", &slow_dest)?;
+        let slow_elapsed = slow_start.elapsed();
+        ensure!(
+            slow_elapsed >= Duration::from_secs(2),
+            "expected slow transfer >2s, finished in {slow_elapsed:?}"
+        );
+        ensure!(fs::read(&slow_dest)? == slow_bytes);
+        ensure!(partial_download_files(&context.root)?.is_empty());
+
+        context.phase("stalled download triggers stall timeout (~1.5s) and cleans up .part");
+        let stall_bytes: Vec<u8> = (0..131_072).map(|i| (i % 251) as u8).collect();
+        fs::write(context.root.join("sftp/stall-hang.bin"), &stall_bytes)?;
+        let stall_dest = context.root.join("stall-target.bin");
+        fs::write(&stall_dest, b"STALL-ORIGINAL")?;
+        let stall_start = Instant::now();
+        let error = client
+            .download("/stall-hang.bin", &stall_dest)
+            .expect_err("stalled transfer must time out");
+        let stall_elapsed = stall_start.elapsed();
+        let message = format!("{error:#}");
+        ensure!(message.contains("stalled"), "{message}");
+        ensure!(
+            stall_elapsed >= Duration::from_millis(1200) && stall_elapsed < Duration::from_secs(6),
+            "unexpected stall duration {stall_elapsed:?}: {message}"
+        );
+        ensure!(fs::read(&stall_dest)? == b"STALL-ORIGINAL");
+        ensure!(partial_download_files(&context.root)?.is_empty());
+
+        context.phase("fixture remains healthy after stalled child tree cleanup");
+        ensure!(!client.list("/")?.is_empty());
         Ok(())
     })
 }
