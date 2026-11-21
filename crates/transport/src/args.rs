@@ -173,7 +173,9 @@ pub(crate) fn connection_args(
         host.port.to_string().into(),
     ]);
     // User is an option argument, never shell text or part of a remote command.
-    option(&mut args, format!("User={}", host.username));
+    if !host.username.is_empty() {
+        option(&mut args, format!("User={}", host.username));
+    }
     if let Some(identity) = &host.identity_file {
         // Resolve relative keys before portable-pty changes to the user's home.
         let identity = if let Ok(relative) = identity.strip_prefix("~") {
@@ -522,5 +524,27 @@ mod tests {
         let args = connection_args(&host, Mode::Sftp, Some(&*file)).unwrap();
         assert_eq!(args[0], "-F");
         assert_eq!(args[1], file.as_os_str());
+    }
+
+    #[test]
+    fn empty_username_omits_user_option_and_explicit_username_sets_it() {
+        let unspecified = host();
+        assert!(unspecified.username.is_empty());
+        for mode in [Mode::Terminal, Mode::Tunnel, Mode::Sftp] {
+            let args = connection_args(&unspecified, mode, None).unwrap();
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg.to_string_lossy().starts_with("User=")),
+                "Empty username should omit User= option"
+            );
+        }
+
+        let explicit = Host {
+            username: "deploy".into(),
+            ..host()
+        };
+        let args = connection_args(&explicit, Mode::Terminal, None).unwrap();
+        assert!(args.windows(2).any(|pair| pair == ["-o", "User=deploy"]));
     }
 }

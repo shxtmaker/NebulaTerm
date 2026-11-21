@@ -162,10 +162,12 @@ fn failed_save_rolls_back_workspace_and_trigger_side_effects() -> Result<()> {
         END;",
     )?;
     assert!(store.save(&WorkspaceData::default()).is_err());
+    assert_eq!(store.revision.get(), 2);
     assert_eq!(store.load()?, original);
     assert_eq!(store.audit_events(10)?, vec![original_audit]);
     store.connection.execute_batch("DROP TRIGGER fail_save")?;
     store.save(&WorkspaceData::default())?;
+    assert_eq!(store.revision.get(), 3);
     assert_eq!(store.load()?, WorkspaceData::default());
     Ok(())
 }
@@ -289,7 +291,7 @@ fn unsupported_schema_version_is_left_unchanged() -> Result<()> {
     let connection = Connection::open(&file.0)?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     assert_eq!(version, 99);
-    assert_eq!(read_workspace(&connection)?, workspace());
+    assert_eq!(read_workspace(&connection)?.1, workspace());
     Ok(())
 }
 
@@ -406,7 +408,7 @@ fn wildcard_global_and_match_directives_never_leak() {
         let expected_user = if host.label == "before-match" {
             "direct"
         } else {
-            "root"
+            ""
         };
         assert_eq!(host.username, expected_user);
     }
@@ -505,7 +507,7 @@ fn invalid_aliases_and_malformed_headers_do_not_create_or_inherit_hosts() {
     assert_eq!(hosts[0].label, "good");
     assert_eq!(hosts[0].username, "deploy");
     assert_eq!(hosts[1].label, "fresh");
-    assert_eq!(hosts[1].username, "root");
+    assert_eq!(hosts[1].username, "");
     assert_eq!(hosts[1].port, 22);
 }
 
@@ -534,4 +536,324 @@ fn empty_or_pattern_only_config_imports_nothing() {
     ] {
         assert!(import_ssh_config(text).is_empty());
     }
+}
+
+fn sample_host(id: &str, label: &str, address: &str) -> Host {
+    Host {
+        id: id.into(),
+        label: label.into(),
+        address: address.into(),
+        ..Host::default()
+    }
+}
+
+#[test]
+fn concurrent_save_conflict_preserves_remote_and_merges_on_reload() -> Result<()> {
+    let file = TestDatabase::new();
+    let mut store1 = Store::open(&file.0)?;
+    let mut store2 = Store::open(&file.0)?;
+    let base1 = store1.load()?;
+    let base2 = store2.load()?;
+    assert_eq!(base1, WorkspaceData::default());
+    assert_eq!(base1, base2);
+
+    let host_a = sample_host("host-a", "Alpha", "alpha.example");
+    let host_b = sample_host("host-b", "Beta", "beta.example");
+
+    let mut local1 = base1;
+    local1.hosts.push(host_a.clone());
+    local1.groups.push("Personal".into());
+    store1.save(&local1)?;
+    assert_eq!(store1.revision.get(), 2);
+
+    let mut local2 = base2.clone();
+    local2.hosts.push(host_b.clone());
+    local2.groups.push("Personal".into());
+    let err = store2
+        .save(&local2)
+        .expect_err("Stale instance must fail with SaveConflict");
+    assert!(is_save_conflict(&err));
+    assert_eq!(
+        err.downcast_ref::<SaveConflict>(),
+        Some(&SaveConflict {
+            expected: 1,
+            actual: 2
+        })
+    );
+    assert!(!is_save_conflict(&anyhow::Error::msg("non-conflict")));
+    assert!(is_save_conflict(
+        &anyhow::anyhow!(SaveConflict {
+            expected: 1,
+            actual: 2
+        })
+        .context("wrapped")
+    ));
+    assert_eq!(store2.revision.get(), 1);
+    assert_eq!(store1.load()?, local1);
+
+    let remote = store2.load()?;
+    assert_eq!(store2.revision.get(), 2);
+    assert_eq!(remote, local1);
+
+    let merged = merge_workspace(&base2, &local2, &remote)?;
+    assert_eq!(merged.hosts, vec![host_a.clone(), host_b.clone()]);
+    assert_eq!(merged.groups, vec!["Personal"]);
+    store2.save(&merged)?;
+    assert_eq!(store2.revision.get(), 3);
+
+    let reopened = Store::open(&file.0)?;
+    assert_eq!(reopened.revision.get(), 3);
+    assert_eq!(reopened.load()?, merged);
+    Ok(())
+}
+
+#[test]
+fn merge_workspace_combines_disjoint_and_identical_changes() -> Result<()> {
+    let host1 = sample_host("h1", "One", "one.example");
+    let host2 = sample_host("h2", "Two", "two.example");
+    let snippet1 = Snippet {
+        id: "s1".into(),
+        name: "S1".into(),
+        command: "uname -a".into(),
+        group: "Work".into(),
+    };
+    let key1 = KeyReference {
+        id: "k1".into(),
+        name: "K1".into(),
+        private_key_path: PathBuf::from("keys/k1"),
+    };
+    let forward1 = PortForward {
+        id: "f1".into(),
+        name: "F1".into(),
+        host_id: "h1".into(),
+        kind: ForwardKind::Local,
+        bind_port: 8000,
+        target_address: "127.0.0.1".into(),
+        target_port: 80,
+    };
+
+    let base = WorkspaceData {
+        hosts: vec![host1.clone(), host2.clone()],
+        snippets: vec![snippet1.clone()],
+        keys: vec![key1.clone()],
+        forwards: vec![forward1.clone()],
+        groups: vec!["Personal".into(), "Work".into(), "Unused".into()],
+        preferences: Preferences::default(),
+    };
+
+    let mut local = base.clone();
+    local.hosts[0].label = "One edited locally".into();
+    local.hosts.remove(1); // 删除 host2
+    local.hosts.push(Host {
+        group: "Ops".into(),
+        ..sample_host("h3", "Three", "three.example")
+    });
+    local.snippets[0].command = "id".into(); // 与 remote 相同修改
+    local.keys.push(KeyReference {
+        id: "k2".into(),
+        name: "K2".into(),
+        private_key_path: PathBuf::from("keys/k2"),
+    });
+    local.groups.retain(|g| g != "Unused");
+    local.groups.push("Ops".into());
+    local.preferences.terminal_font_size = 16.0;
+    local.preferences.language = "zh-CN".into(); // 与 remote 相同修改
+
+    let mut remote = base.clone();
+    remote.hosts.push(sample_host("h4", "Four", "four.example"));
+    remote.snippets[0].command = "id".into(); // 与 local 相同修改
+    remote.forwards[0].bind_port = 9000;
+    remote.keys.clear(); // 删除 key1
+    remote.groups.push("Staging".into());
+    remote.preferences.terminal_scrollback = 20_000;
+    remote.preferences.language = "zh-CN".into(); // 与 local 相同修改
+
+    let merged = merge_workspace(&base, &local, &remote)?;
+    assert_eq!(merged.hosts.len(), 3);
+    assert_eq!(merged.hosts[0].label, "One edited locally");
+    assert_eq!(merged.hosts[1].id, "h4");
+    assert_eq!(merged.hosts[2].id, "h3");
+    assert_eq!(merged.snippets[0].command, "id");
+    assert_eq!(merged.keys.len(), 1);
+    assert_eq!(merged.keys[0].id, "k2");
+    assert_eq!(merged.forwards[0].bind_port, 9000);
+    assert_eq!(merged.groups, vec!["Personal", "Work", "Staging", "Ops"]);
+    assert_eq!(merged.preferences.terminal_font_size, 16.0);
+    assert_eq!(merged.preferences.terminal_scrollback, 20_000);
+    assert_eq!(merged.preferences.language, "zh-CN");
+
+    // 一端删空分组但另一端在该分组新增主机时，分组仍应保留。
+    let mut local_del_group = base.clone();
+    local_del_group.snippets.clear();
+    local_del_group.groups.retain(|g| g != "Work");
+    let mut remote_add_in_work = base.clone();
+    remote_add_in_work.hosts.push(Host {
+        group: "Work".into(),
+        ..sample_host("h5", "Work host", "work.example")
+    });
+    let merged_groups = merge_workspace(&base, &local_del_group, &remote_add_in_work)?;
+    assert!(merged_groups.groups.contains(&"Work".to_owned()));
+    Ok(())
+}
+
+#[test]
+fn merge_workspace_rejects_conflicts_and_dangling_forwards() {
+    let host1 = sample_host("h1", "One", "one.example");
+    let base = WorkspaceData {
+        hosts: vec![host1.clone()],
+        groups: vec!["Personal".into()],
+        ..WorkspaceData::default()
+    };
+
+    // 1. 同一主机双方做了不同修改
+    let mut local_edit = base.clone();
+    local_edit.hosts[0].label = "Local".into();
+    let mut remote_edit = base.clone();
+    remote_edit.hosts[0].label = "Remote".into();
+    assert!(merge_workspace(&base, &local_edit, &remote_edit).is_err());
+
+    // 2. 编辑与删除冲突（本地改、远端删；本地删、远端改）
+    let mut deleted = base.clone();
+    deleted.hosts.clear();
+    assert!(merge_workspace(&base, &local_edit, &deleted).is_err());
+    assert!(merge_workspace(&base, &deleted, &remote_edit).is_err());
+
+    // 3. 同一 ID 新增了不同内容
+    let mut local_add = base.clone();
+    local_add
+        .hosts
+        .push(sample_host("h2", "Local2", "a.example"));
+    let mut remote_add = base.clone();
+    remote_add
+        .hosts
+        .push(sample_host("h2", "Remote2", "b.example"));
+    assert!(merge_workspace(&base, &local_add, &remote_add).is_err());
+
+    // 4. 偏好设置同一字段冲突
+    let mut local_pref = base.clone();
+    local_pref.preferences.terminal_font_size = 15.0;
+    let mut remote_pref = base.clone();
+    remote_pref.preferences.terminal_font_size = 18.0;
+    assert!(merge_workspace(&base, &local_pref, &remote_pref).is_err());
+
+    // 5. 悬空端口转发（远端删除主机 h1，本地新增指向 h1 的转发）
+    let mut local_forward = base.clone();
+    local_forward.forwards.push(PortForward {
+        id: "f1".into(),
+        name: "Dangling".into(),
+        host_id: "h1".into(),
+        kind: ForwardKind::Local,
+        bind_port: 8080,
+        target_address: "127.0.0.1".into(),
+        target_port: 80,
+    });
+    assert!(merge_workspace(&base, &local_forward, &deleted).is_err());
+
+    // 6. 同一切片内存在重复 ID 或非有限字体大小
+    let mut dup = base.clone();
+    dup.hosts.push(host1);
+    assert!(merge_workspace(&base, &dup, &base).is_err());
+
+    let mut nan_pref = base.clone();
+    nan_pref.preferences.terminal_font_size = f32::NAN;
+    assert!(merge_workspace(&base, &nan_pref, &base).is_err());
+}
+
+#[test]
+fn v1_schema_migrates_to_v2_preserving_data_and_rejecting_corrupt_v1() -> Result<()> {
+    // 1. 正常 v1 数据库迁移至 v2，并保留工作区与审计记录
+    let file = TestDatabase::new();
+    let expected = workspace();
+    let event = audit("v1-event");
+    {
+        let conn = Connection::open(&file.0)?;
+        conn.execute_batch(
+            "CREATE TABLE workspace (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                data TEXT NOT NULL
+            );
+            CREATE TABLE audit_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                timestamp TEXT NOT NULL,
+                host_id TEXT,
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                outcome TEXT NOT NULL
+            );
+            PRAGMA user_version = 1;",
+        )?;
+        conn.execute(
+            "INSERT INTO workspace (id, data) VALUES (1, ?1)",
+            [serde_json::to_string(&expected)?],
+        )?;
+        conn.execute(
+            "INSERT INTO audit_events (id, timestamp, host_id, action, detail, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                event.id,
+                event.timestamp,
+                event.host_id,
+                event.action,
+                event.detail,
+                event.outcome
+            ],
+        )?;
+    }
+
+    let mut store = Store::open(&file.0)?;
+    assert_eq!(store.revision.get(), 1);
+    assert_eq!(store.load()?, expected);
+    assert_eq!(store.audit_events(10)?, vec![event.clone()]);
+    let version: i64 = store
+        .connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    assert_eq!(version, SCHEMA_VERSION);
+    let mut updated = expected;
+    updated.preferences.terminal_scrollback = 30_000;
+    store.save(&updated)?;
+    assert_eq!(store.revision.get(), 2);
+    assert_eq!(store.load()?, updated);
+
+    // 2. 损坏的 v1 数据库不得被静默修改表结构或重置数据
+    for setup in [
+        "CREATE TABLE audit_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, timestamp TEXT NOT NULL, host_id TEXT, action TEXT NOT NULL, detail TEXT NOT NULL, outcome TEXT NOT NULL); PRAGMA user_version = 1;",
+        "CREATE TABLE workspace (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL); CREATE TABLE audit_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, timestamp TEXT NOT NULL, host_id TEXT, action TEXT NOT NULL, detail TEXT NOT NULL, outcome TEXT NOT NULL); PRAGMA user_version = 1;",
+        "CREATE TABLE workspace (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL); INSERT INTO workspace (id, data) VALUES (1, '{corrupt'); CREATE TABLE audit_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, timestamp TEXT NOT NULL, host_id TEXT, action TEXT NOT NULL, detail TEXT NOT NULL, outcome TEXT NOT NULL); PRAGMA user_version = 1;",
+        "CREATE TABLE workspace (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL); INSERT INTO workspace (id, data) VALUES (1, '{}'); PRAGMA user_version = 1;",
+    ] {
+        let bad = TestDatabase::new();
+        {
+            let conn = Connection::open(&bad.0)?;
+            conn.execute_batch(setup)?;
+        }
+        assert!(Store::open(&bad.0).is_err());
+        let conn = Connection::open(&bad.0)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(version, 1);
+        let has_revision_col: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('workspace') WHERE name = 'revision'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(has_revision_col, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn ssh_import_omitting_user_preserves_empty_username_and_counts_unspecified() -> Result<()> {
+    let preview = WorkspaceImport::parse(
+        "Host minimal\n    HostName 10.0.0.5\n\nHost explicit\n    HostName 10.0.0.6\n    User deploy\n\nHost explicit-root\n    HostName 10.0.0.7\n    User root\n",
+    )?;
+    assert_eq!(preview.counts().hosts, 3);
+    assert_eq!(preview.unspecified_user_hosts(), 1);
+    let merged = preview.merge_into(&WorkspaceData::default());
+    assert_eq!(merged.hosts[0].username, "");
+    assert_eq!(merged.hosts[0].destination(), "10.0.0.5");
+    assert_eq!(merged.hosts[1].username, "deploy");
+    assert_eq!(merged.hosts[1].destination(), "deploy@10.0.0.6");
+    assert_eq!(merged.hosts[2].username, "root");
+    assert_eq!(merged.hosts[2].destination(), "root@10.0.0.7");
+    Ok(())
 }

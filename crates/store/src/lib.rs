@@ -1,7 +1,13 @@
 use anyhow::{Context, Result, bail, ensure};
-use core_model::{AuditEvent, WorkspaceData};
+use core_model::{AuditEvent, Host, Preferences, Snippet, WorkspaceData};
 use rusqlite::{Connection, TransactionBehavior, params};
-use std::{path::Path, time::Duration};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    fmt,
+    path::Path,
+    time::Duration,
+};
 
 mod import;
 mod ssh_config;
@@ -9,10 +15,37 @@ mod ssh_config;
 pub use import::{ImportCounts, WorkspaceImport};
 pub use ssh_config::import_ssh_config;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+/// 保存工作区时检测到并发修改冲突。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveConflict {
+    pub expected: i64,
+    pub actual: i64,
+}
+
+impl fmt::Display for SaveConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Workspace was modified by another instance (expected revision {}, actual {})",
+            self.expected, self.actual
+        )
+    }
+}
+
+impl std::error::Error for SaveConflict {}
+
+/// 判断错误链中是否包含 [`SaveConflict`]。
+pub fn is_save_conflict(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<SaveConflict>().is_some())
+}
 
 pub struct Store {
     connection: Connection,
+    revision: Cell<i64>,
 }
 
 impl Store {
@@ -58,6 +91,7 @@ impl Store {
                     .execute_batch(
                         "CREATE TABLE workspace (
                             id INTEGER PRIMARY KEY CHECK (id = 1),
+                            revision INTEGER NOT NULL DEFAULT 1,
                             data TEXT NOT NULL
                         );
                         CREATE TABLE audit_events (
@@ -72,9 +106,22 @@ impl Store {
                     )
                     .context("Create workspace schema")?;
                 transaction.execute(
-                    "INSERT INTO workspace (id, data) VALUES (1, ?1)",
+                    "INSERT INTO workspace (id, revision, data) VALUES (1, 1, ?1)",
                     [serde_json::to_string(&WorkspaceData::default())?],
                 )?;
+                transaction
+                    .pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .context("Set database schema version")?;
+            }
+            1 => {
+                // 先校验 v1 的 workspace 行与 audit_events 表结构，再执行迁移，避免损坏库被静默重置。
+                read_workspace_v1(&transaction)?;
+                validate_audit_schema(&transaction)?;
+                transaction
+                    .execute_batch(
+                        "ALTER TABLE workspace ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;",
+                    )
+                    .context("Migrate workspace schema to version 2")?;
                 transaction
                     .pragma_update(None, "user_version", SCHEMA_VERSION)
                     .context("Set database schema version")?;
@@ -84,19 +131,19 @@ impl Store {
         }
 
         // Never recreate missing tables or replace malformed workspace JSON with defaults.
-        read_workspace(&transaction)?;
-        transaction
-            .prepare(
-                "SELECT sequence, id, timestamp, host_id, action, detail, outcome
-                 FROM audit_events LIMIT 0",
-            )
-            .context("Validate audit schema")?;
+        let (revision, _) = read_workspace(&transaction)?;
+        validate_audit_schema(&transaction)?;
         transaction.commit().context("Commit schema transaction")?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            revision: Cell::new(revision),
+        })
     }
 
     pub fn load(&self) -> Result<WorkspaceData> {
-        read_workspace(&self.connection)
+        let (revision, workspace) = read_workspace(&self.connection)?;
+        self.revision.set(revision);
+        Ok(workspace)
     }
 
     pub fn save(&mut self, workspace: &WorkspaceData) -> Result<()> {
@@ -111,15 +158,35 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("Begin workspace transaction")?;
-        read_workspace(&transaction).context("Check existing workspace before saving")?;
+        let (current_revision, _) =
+            read_workspace(&transaction).context("Check existing workspace before saving")?;
+        let expected_revision = self.revision.get();
+        if current_revision != expected_revision {
+            return Err(SaveConflict {
+                expected: expected_revision,
+                actual: current_revision,
+            }
+            .into());
+        }
+        let next_revision = current_revision
+            .checked_add(1)
+            .context("Workspace revision overflow")?;
         let changed = transaction
-            .execute("UPDATE workspace SET data = ?1 WHERE id = 1", [data])
+            .execute(
+                "UPDATE workspace SET data = ?1, revision = ?2 WHERE id = 1 AND revision = ?3",
+                params![data, next_revision, expected_revision],
+            )
             .context("Save workspace")?;
         ensure!(
             changed == 1,
             "Workspace row is missing; refusing to reset it"
         );
-        transaction.commit().context("Commit workspace transaction")
+        transaction
+            .commit()
+            .context("Commit workspace transaction")?;
+        // 仅在事务成功提交后更新内存中的 revision，防止触发器回滚导致状态失步。
+        self.revision.set(next_revision);
+        Ok(())
     }
 
     pub fn append_audit(&self, event: &AuditEvent) -> Result<()> {
@@ -171,13 +238,263 @@ impl Store {
     }
 }
 
-fn read_workspace(connection: &Connection) -> Result<WorkspaceData> {
+/// 对工作区数据执行确定性三方合并（`base`、`local`、`remote`）。
+pub fn merge_workspace(
+    base: &WorkspaceData,
+    local: &WorkspaceData,
+    remote: &WorkspaceData,
+) -> Result<WorkspaceData> {
+    let hosts = merge_records("host", &base.hosts, &local.hosts, &remote.hosts, |item| {
+        &item.id
+    })?;
+    let snippets = merge_records(
+        "snippet",
+        &base.snippets,
+        &local.snippets,
+        &remote.snippets,
+        |item| &item.id,
+    )?;
+    let keys = merge_records("key", &base.keys, &local.keys, &remote.keys, |item| {
+        &item.id
+    })?;
+    let forwards = merge_records(
+        "forward",
+        &base.forwards,
+        &local.forwards,
+        &remote.forwards,
+        |item| &item.id,
+    )?;
+
+    let host_ids: HashSet<&str> = hosts.iter().map(|host| host.id.as_str()).collect();
+    for forward in &forwards {
+        ensure!(
+            host_ids.contains(forward.host_id.as_str()),
+            "Merge conflict on forward '{}': references missing host '{}'",
+            forward.name,
+            forward.host_id
+        );
+    }
+
+    let groups = merge_groups(
+        &base.groups,
+        &local.groups,
+        &remote.groups,
+        &hosts,
+        &snippets,
+    );
+    let preferences =
+        merge_preferences(&base.preferences, &local.preferences, &remote.preferences)?;
+
+    Ok(WorkspaceData {
+        hosts,
+        snippets,
+        keys,
+        forwards,
+        groups,
+        preferences,
+    })
+}
+
+fn index_by_id<'a, T>(
+    kind: &str,
+    side: &str,
+    items: &'a [T],
+    id_of: &impl Fn(&T) -> &str,
+) -> Result<HashMap<&'a str, &'a T>> {
+    let mut map = HashMap::with_capacity(items.len());
+    for item in items {
+        let id = id_of(item);
+        ensure!(
+            map.insert(id, item).is_none(),
+            "Duplicate {kind} ID '{id}' in {side} workspace"
+        );
+    }
+    Ok(map)
+}
+
+fn merge_records<T: Clone + PartialEq>(
+    kind: &str,
+    base: &[T],
+    local: &[T],
+    remote: &[T],
+    id_of: impl Fn(&T) -> &str,
+) -> Result<Vec<T>> {
+    let base_map = index_by_id(kind, "base", base, &id_of)?;
+    let local_map = index_by_id(kind, "local", local, &id_of)?;
+    let remote_map = index_by_id(kind, "remote", remote, &id_of)?;
+
+    let mut merged = Vec::new();
+    for item in remote {
+        let id = id_of(item);
+        match (base_map.get(id).copied(), local_map.get(id).copied()) {
+            (None, None) => merged.push(item.clone()),
+            (None, Some(local_item)) => {
+                ensure!(
+                    local_item == item,
+                    "Merge conflict on {kind} '{id}': added differently in local and remote"
+                );
+                merged.push(item.clone());
+            }
+            (Some(base_item), None) => {
+                ensure!(
+                    item == base_item,
+                    "Merge conflict on {kind} '{id}': modified remotely and deleted locally"
+                );
+            }
+            (Some(base_item), Some(local_item)) => {
+                if local_item == item || local_item == base_item {
+                    merged.push(item.clone());
+                } else if item == base_item {
+                    merged.push(local_item.clone());
+                } else {
+                    bail!("Merge conflict on {kind} '{id}': modified in both local and remote");
+                }
+            }
+        }
+    }
+
+    for item in local {
+        let id = id_of(item);
+        if remote_map.contains_key(id) {
+            continue;
+        }
+        match base_map.get(id).copied() {
+            None => merged.push(item.clone()),
+            Some(base_item) => {
+                ensure!(
+                    item == base_item,
+                    "Merge conflict on {kind} '{id}': modified locally and deleted remotely"
+                );
+            }
+        }
+    }
+
+    Ok(merged)
+}
+
+fn merge_groups(
+    base: &[String],
+    local: &[String],
+    remote: &[String],
+    hosts: &[Host],
+    snippets: &[Snippet],
+) -> Vec<String> {
+    let base_set: HashSet<&str> = base.iter().map(String::as_str).collect();
+    let local_set: HashSet<&str> = local.iter().map(String::as_str).collect();
+    let remote_set: HashSet<&str> = remote.iter().map(String::as_str).collect();
+
+    let mut merged = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |group: &str| {
+        if !group.is_empty() && seen.insert(group.to_owned()) {
+            merged.push(group.to_owned());
+        }
+    };
+
+    for group in remote {
+        if !base_set.contains(group.as_str()) || local_set.contains(group.as_str()) {
+            push_unique(group);
+        }
+    }
+    for group in local {
+        if !base_set.contains(group.as_str()) && !remote_set.contains(group.as_str()) {
+            push_unique(group);
+        }
+    }
+    // 保留合并后主机和命令片段仍引用的分组，避免一端删空分组时出现孤立引用。
+    for group in hosts
+        .iter()
+        .map(|host| host.group.as_str())
+        .chain(snippets.iter().map(|snippet| snippet.group.as_str()))
+    {
+        push_unique(group);
+    }
+    merged
+}
+
+fn merge_preferences(
+    base: &Preferences,
+    local: &Preferences,
+    remote: &Preferences,
+) -> Result<Preferences> {
+    ensure!(
+        base.terminal_font_size.is_finite()
+            && local.terminal_font_size.is_finite()
+            && remote.terminal_font_size.is_finite(),
+        "Terminal font size must be finite"
+    );
+    Ok(Preferences {
+        terminal_font_size: merge_preference(
+            "terminal_font_size",
+            &base.terminal_font_size,
+            &local.terminal_font_size,
+            &remote.terminal_font_size,
+        )?,
+        terminal_scrollback: merge_preference(
+            "terminal_scrollback",
+            &base.terminal_scrollback,
+            &local.terminal_scrollback,
+            &remote.terminal_scrollback,
+        )?,
+        qoder_executable: merge_preference(
+            "qoder_executable",
+            &base.qoder_executable,
+            &local.qoder_executable,
+            &remote.qoder_executable,
+        )?,
+        language: merge_preference(
+            "language",
+            &base.language,
+            &local.language,
+            &remote.language,
+        )?,
+    })
+}
+
+fn merge_preference<T: Clone + PartialEq>(
+    field: &str,
+    base: &T,
+    local: &T,
+    remote: &T,
+) -> Result<T> {
+    if local == remote || local == base {
+        Ok(remote.clone())
+    } else if remote == base {
+        Ok(local.clone())
+    } else {
+        bail!("Merge conflict on preference '{field}'")
+    }
+}
+
+fn validate_audit_schema(connection: &Connection) -> Result<()> {
+    connection
+        .prepare(
+            "SELECT sequence, id, timestamp, host_id, action, detail, outcome
+             FROM audit_events LIMIT 0",
+        )
+        .context("Validate audit schema")?;
+    Ok(())
+}
+
+fn read_workspace_v1(connection: &Connection) -> Result<WorkspaceData> {
     let data: String = connection
         .query_row("SELECT data FROM workspace WHERE id = 1", [], |row| {
             row.get(0)
         })
         .context("Read workspace row")?;
     serde_json::from_str(&data).context("Corrupt workspace JSON")
+}
+
+fn read_workspace(connection: &Connection) -> Result<(i64, WorkspaceData)> {
+    let (revision, data): (i64, String) = connection
+        .query_row(
+            "SELECT revision, data FROM workspace WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .context("Read workspace row")?;
+    let workspace = serde_json::from_str(&data).context("Corrupt workspace JSON")?;
+    Ok((revision, workspace))
 }
 
 #[cfg(test)]

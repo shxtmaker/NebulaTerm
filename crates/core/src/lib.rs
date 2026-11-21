@@ -32,7 +32,7 @@ impl Default for Host {
             label: String::new(),
             address: String::new(),
             port: 22,
-            username: "root".into(),
+            username: String::new(),
             group: "Personal".into(),
             tags: Vec::new(),
             identity_file: None,
@@ -51,12 +51,12 @@ impl Host {
         if self.port == 0 {
             return Err(ValidationError("Port must be between 1 and 65535".into()));
         }
-        if self.username.is_empty()
-            || self.username.starts_with('-')
-            || !self
-                .username
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._-\\".contains(c))
+        if !self.username.is_empty()
+            && (self.username.starts_with('-')
+                || !self
+                    .username
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-\\".contains(c)))
         {
             return Err(ValidationError("Invalid SSH username".into()));
         }
@@ -101,7 +101,11 @@ impl Host {
         } else {
             self.address.clone()
         };
-        format!("{}@{}", self.username, address)
+        if self.username.is_empty() {
+            address
+        } else {
+            format!("{}@{address}", self.username)
+        }
     }
 }
 
@@ -306,9 +310,37 @@ mod tests {
             tags: vec!["Production".into()],
             ..host()
         };
+        assert!(host.username.is_empty());
         assert!(host.validate().is_ok());
-        assert_eq!(host.destination(), "root@[::1]");
+        assert_eq!(host.destination(), "[::1]");
         assert!(host.matches("production"));
+
+        let explicit = Host {
+            username: "deploy".into(),
+            ..host
+        };
+        assert!(explicit.validate().is_ok());
+        assert_eq!(explicit.destination(), "deploy@[::1]");
+    }
+
+    #[test]
+    fn empty_username_is_valid_and_invalid_usernames_are_rejected() {
+        let default_host = host();
+        assert!(default_host.username.is_empty());
+        assert!(default_host.validate().is_ok());
+        assert_eq!(default_host.destination(), "example.test");
+
+        for username in ["-root", "a b", "user@host", "x\ny"] {
+            assert!(
+                Host {
+                    username: username.into(),
+                    ..host()
+                }
+                .validate()
+                .is_err(),
+                "{username}"
+            );
+        }
     }
 
     #[test]

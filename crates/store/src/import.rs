@@ -146,6 +146,14 @@ impl WorkspaceImport {
         }
     }
 
+    pub fn unspecified_user_hosts(&self) -> usize {
+        self.records
+            .hosts
+            .iter()
+            .filter(|host| host.username.is_empty())
+            .count()
+    }
+
     pub fn merge_into(&self, current: &WorkspaceData) -> WorkspaceData {
         let mut merged = current.clone();
         let mut host_ids = HashMap::new();
@@ -242,6 +250,7 @@ mod tests {
         )?;
         assert_eq!(preview.counts().hosts, 1);
         assert_eq!(preview.counts().groups, 1);
+        assert_eq!(preview.unspecified_user_hosts(), 0);
         let first = preview.merge_into(&WorkspaceData::default());
         let second = preview.merge_into(&first);
         assert_ne!(first.hosts[0].id, second.hosts[1].id);
