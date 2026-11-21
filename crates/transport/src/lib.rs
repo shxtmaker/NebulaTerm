@@ -9,7 +9,7 @@ mod tunnel;
 
 pub use args::SshOptions;
 pub use sftp::{RemoteEntry, SftpClient};
-pub use terminal::TerminalSession;
+pub use terminal::{TerminalSession, TerminalViewport, ViewportCell};
 pub use tunnel::Tunnel;
 // Consumers can use the exact Screen/Cell/Color types used by this crate.
 pub use vt100;
