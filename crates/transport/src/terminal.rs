@@ -4,19 +4,218 @@ use anyhow::{Context, Result, ensure};
 use core_model::Host;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{ErrorKind, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use tempfile::TempPath;
 
 /// A real OS pseudo-terminal (ConPTY on Windows), not a line-oriented pipe.
-/// The UI sends terminal input bytes and renders the cloned vt100 screen.
+/// The UI sends terminal input bytes and renders the visible terminal viewport.
 type TerminalWriter = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+
+/// 单个可见终端 cell 的轻量渲染快照。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewportCell {
+    pub contents: String,
+    pub fgcolor: vt100::Color,
+    pub bgcolor: vt100::Color,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub inverse: bool,
+    pub is_wide: bool,
+    pub is_wide_continuation: bool,
+}
+
+impl ViewportCell {
+    fn from_vt100(cell: &vt100::Cell) -> Self {
+        Self {
+            // 空白 cell 避免预分配字符串缓冲，减少可见网格快照的堆分配开销。
+            contents: if cell.has_contents() {
+                cell.contents()
+            } else {
+                String::new()
+            },
+            fgcolor: cell.fgcolor(),
+            bgcolor: cell.bgcolor(),
+            bold: cell.bold(),
+            italic: cell.italic(),
+            underline: cell.underline(),
+            inverse: cell.inverse(),
+            is_wide: cell.is_wide(),
+            is_wide_continuation: cell.is_wide_continuation(),
+        }
+    }
+
+    pub fn contents(&self) -> &str {
+        &self.contents
+    }
+
+    pub fn fgcolor(&self) -> vt100::Color {
+        self.fgcolor
+    }
+
+    pub fn bgcolor(&self) -> vt100::Color {
+        self.bgcolor
+    }
+
+    pub fn bold(&self) -> bool {
+        self.bold
+    }
+
+    pub fn italic(&self) -> bool {
+        self.italic
+    }
+
+    pub fn underline(&self) -> bool {
+        self.underline
+    }
+
+    pub fn inverse(&self) -> bool {
+        self.inverse
+    }
+
+    pub fn is_wide(&self) -> bool {
+        self.is_wide
+    }
+
+    pub fn is_wide_continuation(&self) -> bool {
+        self.is_wide_continuation
+    }
+}
+
+/// 仅包含当前可见区域 cell 与交互状态的终端视口快照，不克隆回滚历史。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalViewport {
+    pub generation: u64,
+    rows: u16,
+    cols: u16,
+    cursor: (u16, u16),
+    hide_cursor: bool,
+    scrollback: usize,
+    application_cursor: bool,
+    bracketed_paste: bool,
+    cells: Vec<ViewportCell>,
+}
+
+impl TerminalViewport {
+    /// 仅从 `vt100::Screen` 提取 `0..rows` × `0..cols` 的可见 cell，不克隆回滚历史。
+    pub fn from_screen(screen: &vt100::Screen, generation: u64) -> Self {
+        let (rows, cols) = screen.size();
+        let mut cells = Vec::with_capacity(usize::from(rows) * usize::from(cols));
+        for row in 0..rows {
+            for col in 0..cols {
+                let cell = screen
+                    .cell(row, col)
+                    .map(ViewportCell::from_vt100)
+                    .unwrap_or_default();
+                cells.push(cell);
+            }
+        }
+        Self {
+            generation,
+            rows,
+            cols,
+            cursor: screen.cursor_position(),
+            hide_cursor: screen.hide_cursor(),
+            scrollback: screen.scrollback(),
+            application_cursor: screen.application_cursor(),
+            bracketed_paste: screen.bracketed_paste(),
+            cells,
+        }
+    }
+
+    /// 从 `vt100::Parser` 当前可见屏幕构建 `TerminalViewport`。
+    pub fn from_parser(parser: &vt100::Parser, generation: u64) -> Self {
+        Self::from_screen(parser.screen(), generation)
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        (self.rows, self.cols)
+    }
+
+    pub fn cell(&self, row: u16, col: u16) -> Option<&ViewportCell> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
+        let index = usize::from(row) * usize::from(self.cols) + usize::from(col);
+        self.cells.get(index)
+    }
+
+    pub fn cell_count(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn cursor_position(&self) -> (u16, u16) {
+        self.cursor
+    }
+
+    pub fn hide_cursor(&self) -> bool {
+        self.hide_cursor
+    }
+
+    pub fn scrollback(&self) -> usize {
+        self.scrollback
+    }
+
+    pub fn application_cursor(&self) -> bool {
+        self.application_cursor
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste
+    }
+
+    /// 无分配比较两个视口的尺寸与可见 cell 文本，用于选区失效检测。
+    pub fn same_visible_text(&self, other: &Self) -> bool {
+        self.rows == other.rows
+            && self.cols == other.cols
+            && self.cells.len() == other.cells.len()
+            && self
+                .cells
+                .iter()
+                .zip(&other.cells)
+                .all(|(left, right)| left.contents == right.contents)
+    }
+
+    /// 提取当前可见区域按行规范化后的纯文本（去除行尾空白和末尾空行）。
+    pub fn visible_text(&self) -> String {
+        let mut text = String::new();
+        for row in 0..self.rows {
+            if row > 0 {
+                text.push('\n');
+            }
+            let start = usize::from(row) * usize::from(self.cols);
+            let end = start + usize::from(self.cols);
+            let row_cells = &self.cells[start..end];
+            let last_non_empty = row_cells
+                .iter()
+                .rposition(|cell| !cell.contents.is_empty())
+                .map_or(0, |index| index + 1);
+            for cell in &row_cells[..last_non_empty] {
+                if cell.is_wide_continuation {
+                    continue;
+                }
+                if cell.contents.is_empty() {
+                    text.push(' ');
+                } else {
+                    text.push_str(&cell.contents);
+                }
+            }
+        }
+        while text.ends_with('\n') {
+            text.pop();
+        }
+        text
+    }
+}
 
 pub struct TerminalSession {
     child: Option<Box<dyn Child + Send + Sync>>,
     writer: TerminalWriter,
     master: Option<Box<dyn MasterPty + Send>>,
     parser: Arc<Mutex<vt100::Parser>>,
+    generation: Arc<AtomicU64>,
     reader: Option<JoinHandle<()>>,
     policy: Option<TempPath>,
 }
@@ -78,12 +277,14 @@ impl TerminalSession {
             writer: Arc::new(Mutex::new(Some(writer))),
             master: Some(pair.master),
             parser,
+            generation: Arc::new(AtomicU64::new(1)),
             reader: None,
             policy,
         };
         // Construct the owner before starting the thread so a spawn failure
         // still runs Drop and kills/reaps the already-started child.
         let shared = Arc::clone(&session.parser);
+        let generation = Arc::clone(&session.generation);
         let writer = Arc::clone(&session.writer);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         session.reader = Some(
@@ -97,8 +298,9 @@ impl TerminalSession {
                         match reader.read(&mut bytes) {
                             Ok(0) => break,
                             Ok(count) => {
-                                let (replies, cursor_query) = process_output(
-                                    &mut lock(&shared),
+                                let (replies, cursor_query) = apply_output(
+                                    &shared,
+                                    &generation,
                                     &mut queries,
                                     &bytes[..count],
                                 );
@@ -154,8 +356,56 @@ impl TerminalSession {
             .context("Terminal is closed")?
             .resize(size)
             .context("Resize PTY")?;
-        lock(&self.parser).set_size(rows, cols);
+        self.resize_parser(rows, cols);
         Ok(())
+    }
+
+    fn resize_parser(&self, rows: u16, cols: u16) {
+        let mut parser = lock(&self.parser);
+        parser.set_size(rows, cols);
+        // 在持有 parser 锁期间递增代际号，确保视口快照与代际号线性一致。
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// 返回当前终端输出/视口代际号（从 1 开始）。
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// 短暂加锁并仅提取当前可见区域 `0..rows` × `0..cols`，不克隆回滚历史。
+    pub fn viewport(&self) -> TerminalViewport {
+        let parser = lock(&self.parser);
+        let generation = self.generation();
+        TerminalViewport::from_screen(parser.screen(), generation)
+    }
+
+    /// 若代际号未变化则立即返回 `None`（不加锁 `parser`），否则返回最新可见视口。
+    pub fn viewport_if_changed(&self, last_generation: u64) -> Option<TerminalViewport> {
+        if self.generation() == last_generation {
+            return None;
+        }
+        Some(self.viewport())
+    }
+
+    /// 返回当前可见屏幕纯文本内容，不克隆 `vt100::Screen`。
+    pub fn contents(&self) -> String {
+        lock(&self.parser).screen().contents()
+    }
+
+    /// 返回当前可见屏幕上指定起止单元格范围内的纯文本内容。
+    pub fn selection_contents(&self, start: (u16, u16), end: (u16, u16)) -> String {
+        let parser = lock(&self.parser);
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        if rows == 0 || cols == 0 {
+            return String::new();
+        }
+        // 对越界坐标做安全钳制，避免并发缩容时 `vt100::Screen::contents_between` 发生下溢。
+        let start_row = start.0.min(rows - 1);
+        let start_col = start.1.min(cols);
+        let end_row = end.0.min(rows - 1);
+        let end_col = end.1.min(cols);
+        screen.contents_between(start_row, start_col, end_row, end_col)
     }
 
     pub fn screen(&self) -> vt100::Screen {
@@ -164,13 +414,25 @@ impl TerminalSession {
 
     pub fn scroll(&mut self, delta: isize) -> usize {
         let mut parser = lock(&self.parser);
-        let offset = parser.screen().scrollback().saturating_add_signed(delta);
+        let before = parser.screen().scrollback();
+        let offset = before.saturating_add_signed(delta);
         parser.set_scrollback(offset);
-        parser.screen().scrollback()
+        let after = parser.screen().scrollback();
+        if after != before {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+        after
     }
 
     pub fn scroll_to_bottom(&mut self) {
-        lock(&self.parser).set_scrollback(0);
+        let mut parser = lock(&self.parser);
+        let before = parser.screen().scrollback();
+        if before != 0 {
+            parser.set_scrollback(0);
+            if parser.screen().scrollback() != before {
+                self.generation.fetch_add(1, Ordering::Release);
+            }
+        }
     }
 
     /// A child exit is distinct from reader EOF. A failed status query is not
@@ -296,6 +558,21 @@ impl vte::Perform for Reply<'_> {
     }
 }
 
+fn apply_output(
+    parser: &Mutex<vt100::Parser>,
+    generation: &AtomicU64,
+    queries: &mut Queries,
+    bytes: &[u8],
+) -> (Vec<u8>, bool) {
+    let mut parser = lock(parser);
+    let result = process_output(&mut parser, queries, bytes);
+    if !bytes.is_empty() {
+        // 仅在处理了非空输出块之后才递增代际号。
+        generation.fetch_add(1, Ordering::Release);
+    }
+    result
+}
+
 fn process_output(
     parser: &mut vt100::Parser,
     queries: &mut Queries,
@@ -320,7 +597,20 @@ fn process_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    fn test_session(rows: u16, cols: u16, scrollback: usize) -> TerminalSession {
+        TerminalSession {
+            child: None,
+            writer: Arc::new(Mutex::new(None)),
+            master: None,
+            parser: Arc::new(Mutex::new(vt100::Parser::new(rows, cols, scrollback))),
+            generation: Arc::new(AtomicU64::new(1)),
+            reader: None,
+            policy: None,
+        }
+    }
 
     #[test]
     fn cursor_queries_follow_vt_sequences_across_chunks() {
@@ -367,12 +657,153 @@ mod tests {
         assert_eq!(parser.screen().contents(), "new");
     }
 
+    #[test]
+    fn viewport_extracts_only_visible_cells_without_scrollback_history() {
+        let mut parser = vt100::Parser::new(32, 110, 10_000);
+        for index in 0..10_050 {
+            parser.process(format!("line-{index:05}\r\n").as_bytes());
+        }
+        // 确认 10,000 行回滚缓冲已填满。
+        parser.set_scrollback(usize::MAX);
+        assert_eq!(parser.screen().scrollback(), 10_000);
+        parser.set_scrollback(0);
+
+        let viewport = TerminalViewport::from_screen(parser.screen(), 7);
+        assert_eq!(viewport.generation, 7);
+        assert_eq!(viewport.size(), (32, 110));
+        assert_eq!(viewport.cell_count(), 32 * 110);
+        assert_eq!(viewport.scrollback(), 0);
+        assert!(viewport.cell(31, 109).is_some());
+        assert!(viewport.cell(32, 0).is_none());
+        let visible = viewport.visible_text();
+        assert!(visible.contains("line-10049"));
+        assert!(!visible.contains("line-00000"));
+
+        // 向上滚动到视口行数范围内验证滚动后的视口快照同样只提取 32 * 110 单元格（规避 vt100 0.15.2 在 offset > rows 时的上游减法下溢）。
+        parser.set_scrollback(32);
+        let scrolled = TerminalViewport::from_screen(parser.screen(), 8);
+        assert_eq!(scrolled.size(), (32, 110));
+        assert_eq!(scrolled.cell_count(), 32 * 110);
+        assert_eq!(scrolled.scrollback(), 32);
+        let history_text = scrolled.visible_text();
+        assert!(!history_text.contains("line-10049"));
+        assert!(!scrolled.same_visible_text(&viewport));
+    }
+
+    #[test]
+    fn viewport_if_changed_tracks_output_resize_and_scroll_generations() {
+        let mut session = test_session(12, 24, 10);
+        assert_eq!(session.generation(), 1);
+        let initial = session.viewport();
+        assert_eq!(initial.generation, 1);
+        assert!(session.viewport_if_changed(initial.generation).is_none());
+
+        // 空输出块不应递增代际号；非空输出块应递增代际号。
+        let mut queries = Queries::default();
+        apply_output(&session.parser, &session.generation, &mut queries, b"");
+        assert!(session.viewport_if_changed(initial.generation).is_none());
+
+        for index in 0..30 {
+            let line = format!("row-{index:02}\r\n");
+            apply_output(
+                &session.parser,
+                &session.generation,
+                &mut queries,
+                line.as_bytes(),
+            );
+        }
+        let after_output = session
+            .viewport_if_changed(initial.generation)
+            .expect("output must bump generation");
+        assert!(after_output.generation > initial.generation);
+        assert!(after_output.visible_text().contains("row-29"));
+        assert!(session.viewport_if_changed(after_output.generation).is_none());
+
+        // resize 应递增代际号并返回新尺寸视口。
+        session.resize_parser(14, 28);
+        let after_resize = session
+            .viewport_if_changed(after_output.generation)
+            .expect("resize must bump generation");
+        assert_eq!(after_resize.size(), (14, 28));
+        assert_eq!(after_resize.cell_count(), 14 * 28);
+        assert!(session.viewport_if_changed(after_resize.generation).is_none());
+
+        // 已在底部时向下滚动或 scroll_to_bottom 不应产生无效代际号变化。
+        assert_eq!(session.scroll(-3), 0);
+        assert!(session.viewport_if_changed(after_resize.generation).is_none());
+        session.scroll_to_bottom();
+        assert!(session.viewport_if_changed(after_resize.generation).is_none());
+
+        // 向上滚动改变 scrollback 后应触发更新；到顶后继续上滚不触发。
+        assert_eq!(session.scroll(5), 5);
+        let after_scroll = session
+            .viewport_if_changed(after_resize.generation)
+            .expect("scroll change must bump generation");
+        assert_eq!(after_scroll.scrollback(), 5);
+        assert!(session.viewport_if_changed(after_scroll.generation).is_none());
+
+        let max_scroll = session.scroll(10_000);
+        assert_eq!(max_scroll, 10);
+        let at_top = session
+            .viewport_if_changed(after_scroll.generation)
+            .expect("scroll to top must bump generation");
+        assert_eq!(session.scroll(10), max_scroll);
+        assert!(session.viewport_if_changed(at_top.generation).is_none());
+
+        // scroll_to_bottom 从非零回滚位置返回底部时应触发更新。
+        session.scroll_to_bottom();
+        let back_bottom = session
+            .viewport_if_changed(at_top.generation)
+            .expect("scroll_to_bottom from nonzero scrollback must bump generation");
+        assert_eq!(back_bottom.scrollback(), 0);
+    }
+
+    #[test]
+    fn viewport_if_changed_skips_parser_lock_when_generation_unchanged() {
+        let session = test_session(4, 16, 10);
+        let parser = Arc::clone(&session.parser);
+        let generation = session.generation();
+        let _held = lock(&parser);
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let result = session.viewport_if_changed(generation);
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("viewport_if_changed must not lock parser when generation matches");
+        assert!(result.is_none());
+        drop(_held);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn contents_and_selection_contents_match_screen_without_cloning() {
+        let session = test_session(3, 12, 0);
+        let mut queries = Queries::default();
+        apply_output(
+            &session.parser,
+            &session.generation,
+            &mut queries,
+            "ab界cd\r\nsecond".as_bytes(),
+        );
+        assert_eq!(session.contents(), "ab界cd\nsecond");
+        assert_eq!(session.selection_contents((0, 1), (0, 4)), "b界");
+        assert_eq!(session.selection_contents((0, 2), (0, 4)), "界");
+        assert_eq!(session.selection_contents((0, 4), (1, 3)), "cd\nsec");
+        // 越界坐标应安全钳制而不发生算术下溢 panic。
+        assert_eq!(session.selection_contents((0, 999), (1, 999)), "\nsecond");
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     #[ignore = "requires a local interactive PTY/ConPTY; run explicitly with --ignored"]
     fn local_pty_input_resize_and_cleanup() {
         let mut session = TerminalSession::local(24, 80, 100).unwrap();
+        let initial_gen = session.generation();
         session.resize(30, 100).unwrap();
+        assert!(session.generation() > initial_gen);
+        assert_eq!(session.viewport().size(), (30, 100));
         assert_eq!(session.screen().size(), (30, 100));
         #[cfg(unix)]
         session
@@ -381,16 +812,17 @@ mod tests {
         #[cfg(windows)]
         session.write(b"echo PTY-^O^K\r").unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !session.screen().contents().contains("PTY-OK") {
+        while !session.contents().contains("PTY-OK") {
             assert!(
                 Instant::now() < deadline,
                 "No local shell output: {:?}; child_finished={}; reader_finished={}",
-                session.screen().contents(),
+                session.contents(),
                 session.is_finished(),
                 session.reader.as_ref().is_some_and(JoinHandle::is_finished)
             );
             thread::sleep(Duration::from_millis(20));
         }
+        assert!(session.screen().contents().contains("PTY-OK"));
         session.close().unwrap();
         session.close().unwrap();
         assert!(session.is_finished());

@@ -1,7 +1,7 @@
 use crate::theme;
 use anyhow::{Result, bail};
 use gpui::{prelude::*, *};
-use ssh_transport::TerminalSession;
+use ssh_transport::{TerminalSession, TerminalViewport, ViewportCell};
 use std::{ops::Range, time::Duration};
 
 const FONT: &str = "Consolas";
@@ -14,7 +14,8 @@ pub struct TerminalView {
     session: TerminalSession,
     focus: FocusHandle,
     font_size: Pixels,
-    screen: vt100::Screen,
+    viewport: TerminalViewport,
+    visible: bool,
     finished: bool,
     error: Option<String>,
     notice: Option<String>,
@@ -43,23 +44,17 @@ impl TerminalView {
             cx.set_global(TerminalKeyBindings);
         }
         let finished = session.is_finished();
-        let screen = session.screen();
+        let viewport = session.viewport();
         let refresh = cx.spawn(async move |this, cx| {
             loop {
                 smol::Timer::after(Duration::from_millis(40)).await;
                 if this
                     .update(cx, |this, cx| {
-                        this.finished = this.session.is_finished();
-                        let screen = this.session.screen();
-                        // Do not silently copy different output under an old highlight.
-                        if this.selection.is_some() && screen.contents() != this.screen.contents() {
-                            this.selection = None;
-                            this.selecting = false;
+                        // 标签页处于后台隐藏状态时跳过轮询与快照提取，避免空闲开销。
+                        if !this.visible {
+                            return;
                         }
-                        this.screen = screen;
-                        // Keep reading after child exit: the PTY reader can still be
-                        // draining its final output. The task ends with the view.
-                        cx.notify();
+                        this.refresh_from_session(cx);
                     })
                     .is_err()
                 {
@@ -75,7 +70,8 @@ impl TerminalView {
             } else {
                 14.
             }),
-            screen,
+            viewport,
+            visible: true,
             finished,
             error: None,
             notice: None,
@@ -88,6 +84,50 @@ impl TerminalView {
             ime_selection: 0..0,
             ime_line: None,
             _refresh: refresh,
+        }
+    }
+
+    /// 切换终端视图可见性；隐藏时后台刷新不做任何工作，恢复可见时按需同步并通知重绘。
+    #[allow(dead_code)]
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if visible {
+            self.refresh_from_session(cx);
+        }
+    }
+
+    fn refresh_from_session(&mut self, cx: &mut Context<Self>) {
+        let now_finished = self.session.is_finished();
+        let next = self.session.viewport_if_changed(self.viewport.generation);
+        if now_finished == self.finished && next.is_none() {
+            return;
+        }
+        self.finished = now_finished;
+        if let Some(viewport) = next {
+            self.apply_viewport(viewport);
+        }
+        // Keep reading after child exit: the PTY reader can still be
+        // draining its final output. The task ends with the view.
+        cx.notify();
+    }
+
+    fn apply_viewport(&mut self, viewport: TerminalViewport) {
+        // Do not silently copy different output under an old highlight.
+        if (self.selection.is_some() || self.selecting)
+            && !viewport.same_visible_text(&self.viewport)
+        {
+            self.selection = None;
+            self.selecting = false;
+        }
+        self.viewport = viewport;
+    }
+
+    fn sync_viewport(&mut self) {
+        if let Some(viewport) = self.session.viewport_if_changed(self.viewport.generation) {
+            self.apply_viewport(viewport);
         }
     }
 
@@ -112,7 +152,7 @@ impl TerminalView {
     }
 
     pub fn text_snapshot(&self) -> String {
-        self.session.screen().contents()
+        self.session.contents()
     }
 
     fn send_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
@@ -128,7 +168,8 @@ impl TerminalView {
             cx.notify();
             return;
         };
-        match text_input_bytes(&text, self.session.screen().bracketed_paste()) {
+        self.sync_viewport();
+        match text_input_bytes(&text, self.viewport.bracketed_paste()) {
             Ok(bytes) if !bytes.is_empty() => self.send_input(&bytes, cx),
             Ok(_) => {}
             Err(error) => {
@@ -139,6 +180,7 @@ impl TerminalView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_viewport();
         let key = &event.keystroke;
         if key.modifiers.control
             && key.modifiers.shift
@@ -148,7 +190,7 @@ impl TerminalView {
             if key.key.eq_ignore_ascii_case("c") {
                 let text = self
                     .selection
-                    .map(|selection| selection_text(&self.screen, selection))
+                    .map(|selection| selection_text(&self.session, &self.viewport, selection))
                     .unwrap_or_else(|| self.text_snapshot());
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.notice = Some(
@@ -175,7 +217,7 @@ impl TerminalView {
         if !self.preedit.is_empty() {
             return;
         }
-        if let Some(bytes) = key_bytes(key, self.session.screen().application_cursor()) {
+        if let Some(bytes) = key_bytes(key, self.viewport.application_cursor()) {
             self.send_input(&bytes, cx);
             cx.stop_propagation();
             window.prevent_default();
@@ -205,14 +247,14 @@ impl TerminalView {
         self.last_resize = Some(dimensions);
         self.selection = None;
         match self.session.resize(dimensions.0, dimensions.1) {
-            Ok(()) => self.screen = self.session.screen(),
+            Ok(()) => self.viewport = self.session.viewport(),
             Err(error) => self.error = Some(format!("Terminal resize failed: {error:#}")),
         }
     }
 
     fn cell_at(&self, position: Point<Pixels>) -> Option<CellPosition> {
         let bounds = self.bounds?;
-        let (rows, cols) = self.screen.size();
+        let (rows, cols) = self.viewport.size();
         let row = ((position.y - bounds.top()) / self.cell_size.height)
             .floor()
             .max(0.) as u16;
@@ -227,7 +269,7 @@ impl TerminalView {
 
     fn cursor_bounds(&self) -> Option<Bounds<Pixels>> {
         let bounds = self.bounds?;
-        let (row, col) = visible_cursor(&self.screen);
+        let (row, col) = visible_cursor(&self.viewport);
         Some(Bounds::new(
             bounds.origin
                 + point(
@@ -271,10 +313,13 @@ impl TerminalView {
             .round() as isize;
         if lines != 0 {
             self.session.scroll(lines);
-            self.screen = self.session.screen();
-            self.selection = None;
+            if let Some(viewport) = self.session.viewport_if_changed(self.viewport.generation) {
+                self.viewport = viewport;
+                self.selection = None;
+                self.selecting = false;
+                cx.notify();
+            }
             cx.stop_propagation();
-            cx.notify();
         }
     }
 
@@ -289,15 +334,15 @@ impl TerminalView {
 
     fn paint_grid(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.focus.is_focused(window);
-        let cursor = visible_cursor(&self.screen);
-        let selection = self.selection.map(|s| selection_range(&self.screen, s));
-        let (rows, cols) = self.screen.size();
+        let cursor = visible_cursor(&self.viewport);
+        let selection = self.selection.map(|s| selection_range(&self.viewport, s));
+        let (rows, cols) = self.viewport.size();
         let mut paint_error = None;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             window.paint_quad(fill(bounds, theme::background()));
             for row in 0..rows {
                 for col in 0..cols {
-                    let Some(cell) = self.screen.cell(row, col) else {
+                    let Some(cell) = self.viewport.cell(row, col) else {
                         continue;
                     };
                     if cell.is_wide_continuation() {
@@ -321,9 +366,9 @@ impl TerminalView {
                         foreground = theme::background();
                     }
                     let is_cursor = cursor == (row, col)
-                        && !self.screen.hide_cursor()
+                        && !self.viewport.hide_cursor()
                         && !self.finished
-                        && self.screen.scrollback() == 0;
+                        && self.viewport.scrollback() == 0;
                     if is_cursor && focused {
                         foreground = theme::background();
                         background = theme::text();
@@ -338,9 +383,9 @@ impl TerminalView {
                         if cell.italic() {
                             cell_font.style = FontStyle::Italic;
                         }
-                        let run = text_run(&text, cell_font, foreground, false);
+                        let run = text_run(text, cell_font, foreground, false);
                         let line = window.text_system().shape_line(
-                            text.into(),
+                            text.to_owned().into(),
                             self.font_size,
                             &[run],
                             None,
@@ -429,6 +474,10 @@ impl Drop for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.session.generation() != self.viewport.generation {
+            let next = self.session.viewport();
+            self.apply_viewport(next);
+        }
         let layout_view = cx.entity();
         let paint_view = cx.entity();
         let (status, status_color) = if let Some(error) = &self.error {
@@ -654,14 +703,14 @@ fn grid_dimensions(bounds: Size<Pixels>, cell: Size<Pixels>) -> Option<(u16, u16
     Some((rows, cols))
 }
 
-fn visible_cursor(screen: &vt100::Screen) -> CellPosition {
-    let (rows, cols) = screen.size();
-    let (row, col) = screen.cursor_position();
+fn visible_cursor(viewport: &TerminalViewport) -> CellPosition {
+    let (rows, cols) = viewport.size();
+    let (row, col) = viewport.cursor_position();
     let row = row.min(rows.saturating_sub(1));
     let mut col = col.min(cols.saturating_sub(1));
-    if screen
+    if viewport
         .cell(row, col)
-        .is_some_and(|cell| cell.is_wide_continuation())
+        .is_some_and(ViewportCell::is_wide_continuation)
     {
         col = col.saturating_sub(1);
     }
@@ -669,29 +718,36 @@ fn visible_cursor(screen: &vt100::Screen) -> CellPosition {
 }
 
 fn selection_range(
-    screen: &vt100::Screen,
+    viewport: &TerminalViewport,
     (a, b): (CellPosition, CellPosition),
 ) -> (CellPosition, CellPosition) {
     let (mut start, mut end) = if a <= b { (a, b) } else { (b, a) };
-    if screen
+    if viewport
         .cell(start.0, start.1)
-        .is_some_and(|cell| cell.is_wide_continuation())
+        .is_some_and(ViewportCell::is_wide_continuation)
     {
         start.1 = start.1.saturating_sub(1);
     }
     end.1 = (end.1
-        + if screen.cell(end.0, end.1).is_some_and(|cell| cell.is_wide()) {
+        + if viewport
+            .cell(end.0, end.1)
+            .is_some_and(ViewportCell::is_wide)
+        {
             2
         } else {
             1
         })
-    .min(screen.size().1);
+    .min(viewport.size().1);
     (start, end)
 }
 
-fn selection_text(screen: &vt100::Screen, selection: (CellPosition, CellPosition)) -> String {
-    let (start, end) = selection_range(screen, selection);
-    screen.contents_between(start.0, start.1, end.0, end.1)
+fn selection_text(
+    session: &TerminalSession,
+    viewport: &TerminalViewport,
+    selection: (CellPosition, CellPosition),
+) -> String {
+    let (start, end) = selection_range(viewport, selection);
+    session.selection_contents(start, end)
 }
 
 fn text_run(text: &str, font: Font, color: Hsla, underline: bool) -> TextRun {
@@ -709,7 +765,7 @@ fn text_run(text: &str, font: Font, color: Hsla, underline: bool) -> TextRun {
     }
 }
 
-fn cell_colors(cell: &vt100::Cell) -> (Hsla, Hsla) {
+fn cell_colors(cell: &ViewportCell) -> (Hsla, Hsla) {
     let foreground = ansi_color(cell.fgcolor(), theme::text());
     let background = ansi_color(cell.bgcolor(), theme::background());
     if cell.inverse() {
@@ -1026,25 +1082,40 @@ mod tests {
         assert_eq!(indexed_rgb(255), 0xeeeeee);
         let mut parser = vt100::Parser::new(4, 12, 0);
         parser.process(b"\x1b[1;4;38;2;10;20;30;48;5;196mX\x1b[3;5H\x1b[?25l\x1b[?1h\x1b[?2004h");
-        let screen = parser.screen();
-        let cell = screen.cell(0, 0).unwrap();
+        let viewport = TerminalViewport::from_parser(&parser, 1);
+        let cell = viewport.cell(0, 0).unwrap();
         assert!(cell.bold() && cell.underline());
         assert_eq!(
             cell_colors(cell),
             (rgb(0x0a141e).into(), rgb(0xff0000).into())
         );
-        assert_eq!(visible_cursor(screen), (2, 4));
-        assert!(screen.hide_cursor() && screen.application_cursor() && screen.bracketed_paste());
+        assert_eq!(visible_cursor(&viewport), (2, 4));
+        assert!(
+            viewport.hide_cursor()
+                && viewport.application_cursor()
+                && viewport.bracketed_paste()
+        );
     }
 
     #[test]
     fn selection_is_direction_independent_and_includes_wide_cells() {
         let mut parser = vt100::Parser::new(3, 12, 0);
         parser.process("ab界cd\r\nsecond".as_bytes());
-        assert_eq!(selection_text(parser.screen(), ((0, 1), (0, 3))), "b界");
-        assert_eq!(selection_text(parser.screen(), ((0, 3), (0, 1))), "b界");
-        assert_eq!(selection_text(parser.screen(), ((0, 3), (0, 3))), "界");
-        assert_eq!(selection_text(parser.screen(), ((0, 4), (1, 2))), "cd\nsec");
+        let viewport = TerminalViewport::from_parser(&parser, 1);
+        assert_eq!(selection_range(&viewport, ((0, 1), (0, 3))), ((0, 1), (0, 4)));
+        assert_eq!(selection_range(&viewport, ((0, 3), (0, 1))), ((0, 1), (0, 4)));
+        assert_eq!(selection_range(&viewport, ((0, 2), (0, 2))), ((0, 2), (0, 4)));
+        assert_eq!(selection_range(&viewport, ((0, 3), (0, 3))), ((0, 2), (0, 4)));
+        assert_eq!(selection_range(&viewport, ((0, 4), (1, 2))), ((0, 4), (1, 3)));
+
+        // 仅光标或样式变化不应破坏可见文本一致性，内容变更时应使选区失效。
+        parser.process(b"\x1b[2;1H");
+        let cursor_moved = TerminalViewport::from_parser(&parser, 2);
+        assert!(viewport.same_visible_text(&cursor_moved));
+
+        parser.process(b"Z");
+        let text_changed = TerminalViewport::from_parser(&parser, 3);
+        assert!(!viewport.same_visible_text(&text_changed));
     }
 
     #[test]
