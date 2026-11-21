@@ -66,10 +66,13 @@ impl TreeChild {
             .context("Could not query owned process")
     }
 
-    /// 查询主进程累计读写字节数，用于在传输监控中判断进程是否仍在推进。
+    /// 查询进程树累计读写字节数；Windows 下优先聚合整个 Job 内所有子孙进程的 I/O 计数。
     pub fn io_bytes(&self) -> Option<u64> {
         #[cfg(windows)]
         {
+            if let Some(bytes) = self.job.as_ref().and_then(windows_job::Job::io_bytes) {
+                return Some(bytes);
+            }
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::System::Threading::{GetProcessIoCounters, IO_COUNTERS};
 
@@ -159,8 +162,9 @@ mod windows_job {
         Foundation::{CloseHandle, HANDLE},
         System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject,
+            JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicAndIoAccountingInformation, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
     };
 
@@ -207,6 +211,31 @@ mod windows_job {
                     .context("Could not terminate process tree");
             }
             Ok(())
+        }
+
+        pub(super) fn io_bytes(&self) -> Option<u64> {
+            // SAFETY: JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION 仅含整型字段，零初始化有效。
+            let mut info: JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION =
+                unsafe { std::mem::zeroed() };
+            // SAFETY: self.0 为有效 Job 句柄，指针及长度匹配目标缓冲区。
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAndIoAccountingInformation,
+                    (&mut info as *mut JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                Some(
+                    info.IoInfo
+                        .ReadTransferCount
+                        .saturating_add(info.IoInfo.WriteTransferCount),
+                )
+            } else {
+                None
+            }
         }
     }
 

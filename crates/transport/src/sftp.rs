@@ -190,6 +190,11 @@ impl SftpClient {
             let _ = temp_path.close();
             return Err(error);
         }
+        // 在原子替换目标前再次检查取消状态，避免子进程刚退出 0 时覆盖目标文件。
+        if self.is_cancelled() {
+            let _ = temp_path.close();
+            bail!("SFTP operation cancelled");
+        }
         temp_path.persist(&dest).map_err(|err| {
             let error = err.error;
             let _ = err.path.close();
@@ -402,8 +407,12 @@ impl SftpClient {
                     {
                         child.stop().context("Stop stalled SFTP process")?;
                         bail!(
-                            "SFTP transfer stalled after {:?} without progress: {}",
+                            "SFTP transfer stalled after {:?} without progress (elapsed={:?}, io={}, pipe={}, file={}): {}",
                             stall_timeout,
+                            start.elapsed(),
+                            tracker.last_io,
+                            tracker.last_pipe,
+                            tracker.last_file_size,
                             stderr.text()
                         );
                     }

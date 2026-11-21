@@ -712,6 +712,8 @@ fn real_sftp_upload_dir_into_updates_without_nesting() -> Result<()> {
 fn real_sftp_progress_stall_and_metadata_timeouts() -> Result<()> {
     run_case(|context| {
         context.trust("server_key.pub")?;
+        // 预热当前测试夹具的首个 SSH/SFTP 会话，避免 10 并发冷启动握手抖动影响 1.5s 停滞阈值判定。
+        ensure!(!context.client().list("/")?.is_empty());
         let client = context.client().with_timeouts(
             Duration::from_millis(800),
             Duration::from_millis(1500),
@@ -752,7 +754,7 @@ fn real_sftp_progress_stall_and_metadata_timeouts() -> Result<()> {
         ensure!(partial_download_files(&context.root)?.is_empty());
 
         context.phase("fixture remains healthy after stalled child tree cleanup");
-        ensure!(!client.list("/")?.is_empty());
+        ensure!(!context.client().list("/")?.is_empty());
         Ok(())
     })
 }
