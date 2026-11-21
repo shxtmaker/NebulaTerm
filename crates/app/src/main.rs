@@ -37,10 +37,8 @@ fn run() -> anyhow::Result<()> {
     std::fs::create_dir_all(&data_dir)?;
     let store = Store::open(data_dir.join("workspace.db"))?;
     let mut data = store.load()?;
-    let bundled_cli = std::env::current_dir()?.join(".tools/qoder/qodercli.exe");
-    if data.preferences.qoder_executable == PathBuf::from("qodercli") && bundled_cli.is_file() {
-        data.preferences.qoder_executable = bundled_cli;
-    }
+    data.preferences.qoder_executable =
+        qoder_ai::resolve_controlled_qoder_cli(&data.preferences.qoder_executable, &data_dir);
     Application::new()
         .with_assets(gpui_component_assets::Assets)
         .run(move |cx: &mut App| {

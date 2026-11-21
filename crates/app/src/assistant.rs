@@ -2,7 +2,11 @@ use crate::{shell::Workspace, theme, widgets::*};
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
 use qoder_ai::{AiEvent, AiJob, AiRequest, QoderClient};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver},
+};
 
 pub struct AssistantState {
     pub question: Entity<InputState>,
@@ -15,7 +19,7 @@ pub struct AssistantState {
     launch: Option<Receiver<anyhow::Result<AiJob>>>,
     probe: Option<Receiver<anyhow::Result<String>>>,
     approved_request: Option<(String, String)>,
-    cancel_requested: bool,
+    launch_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl AssistantState {
@@ -25,12 +29,48 @@ impl AssistantState {
             context: cx.new(|cx| InputState::new(window, cx).multi_line(true).rows(5).placeholder("Paste logs or attach the active terminal output. Review and remove sensitive information before sending.")),
             command: input("", "Paste a reviewed command here", window, cx),
             response: String::new(), status: "Advisory mode · No tools · Approval required".into(), reviewing: false,
-            job: None, launch: None, probe: None, approved_request: None, cancel_requested: false,
+            job: None, launch: None, probe: None, approved_request: None, launch_cancel: None,
         }
     }
 
     fn busy(&self) -> bool {
         self.job.is_some() || self.launch.is_some()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchResolution<J> {
+    Started(J),
+    CancelledDuringStartup,
+    CancellationFailed(String),
+    Failed(String),
+}
+
+/// 统一判定启动阶段返回结果与取消标记，确保启动期取消不会误报为常规启动失败。
+fn resolve_launch_outcome<J>(
+    result: anyhow::Result<J>,
+    cancelled: bool,
+    cancel_job: impl FnOnce(&mut J) -> anyhow::Result<()>,
+) -> LaunchResolution<J> {
+    match result {
+        Ok(mut job) => {
+            if cancelled {
+                match cancel_job(&mut job) {
+                    Ok(()) => LaunchResolution::CancelledDuringStartup,
+                    Err(error) => LaunchResolution::CancellationFailed(format!("{error:#}")),
+                }
+            } else {
+                LaunchResolution::Started(job)
+            }
+        }
+        Err(error) => {
+            let message = format!("{error:#}");
+            if cancelled || message.to_ascii_lowercase().contains("cancelled") {
+                LaunchResolution::CancelledDuringStartup
+            } else {
+                LaunchResolution::Failed(message)
+            }
+        }
     }
 }
 
@@ -56,20 +96,27 @@ impl Workspace {
             .and_then(|rx| rx.try_recv().ok())
         {
             self.assistant.launch = None;
-            match result {
-                Ok(mut job) => {
-                    if self.assistant.cancel_requested {
-                        self.assistant.status = match job.cancel() {
-                            Ok(()) => "Analysis cancelled during startup.".into(),
-                            Err(error) => format!("Cancellation failed: {error}"),
-                        };
-                    } else {
-                        self.assistant.job = Some(job);
-                        self.assistant.status = "Qoder is analyzing the approved context...".into();
-                    }
+            let cancelled = self
+                .assistant
+                .launch_cancel
+                .take()
+                .is_some_and(|flag| flag.load(Ordering::Acquire));
+            match resolve_launch_outcome(result, cancelled, |job| job.cancel()) {
+                LaunchResolution::Started(job) => {
+                    self.assistant.job = Some(job);
+                    self.assistant.status = "Qoder is analyzing the approved context...".into();
                 }
-                Err(error) => {
-                    self.assistant.status = format!("Could not start Qoder: {error:#}");
+                LaunchResolution::CancelledDuringStartup => {
+                    self.assistant.status =
+                        "Analysis cancelled during startup. No prompt was submitted.".into();
+                    self.record(None, "ai.start", "approved request", "cancelled");
+                }
+                LaunchResolution::CancellationFailed(error) => {
+                    self.assistant.status = format!("Cancellation failed: {error}");
+                    self.record(None, "ai.start", "approved request", "cancelled");
+                }
+                LaunchResolution::Failed(error) => {
+                    self.assistant.status = format!("Could not start Qoder: {error}");
                     self.record(None, "ai.start", "approved request", "failed");
                 }
             }
@@ -171,8 +218,9 @@ impl Workspace {
             self.data_dir.join("ai"),
         );
         let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
         self.assistant.launch = Some(rx);
-        self.assistant.cancel_requested = false;
+        self.assistant.launch_cancel = Some(cancel.clone());
         self.assistant.reviewing = false;
         self.assistant.response.clear();
         self.assistant.status = "Starting an isolated advisory session...".into();
@@ -183,7 +231,7 @@ impl Workspace {
             "starting",
         );
         std::thread::spawn(move || {
-            let _ = tx.send(client.start(AiRequest { question, context }));
+            let _ = tx.send(client.start_cancellable(AiRequest { question, context }, cancel));
         });
         cx.notify();
     }
@@ -223,7 +271,12 @@ impl Workspace {
                     if let Some(mut job) = this.assistant.job.take() {
                         match job.cancel() { Ok(()) => this.assistant.status = "Analysis cancelled. No terminal action was authorized.".into(), Err(error) => this.assistant.status = format!("Cancellation failed: {error}") }
                     }
-                    if this.assistant.launch.is_some() { this.assistant.cancel_requested = true; this.assistant.status = "Cancellation requested; the starting process will be stopped.".into(); }
+                    if this.assistant.launch.is_some() {
+                        if let Some(cancel) = &this.assistant.launch_cancel {
+                            cancel.store(true, Ordering::Release);
+                        }
+                        this.assistant.status = "Cancellation requested; stopping startup...".into();
+                    }
                     cx.notify();
                 }))))
                 .when(!self.assistant.response.is_empty(), |body| body.child(div().flex().flex_col().gap_3().border_t_1().border_color(theme::border()).pt_4()
@@ -233,6 +286,47 @@ impl Workspace {
                 .child(div().border_t_1().border_color(theme::border()).pt_5().flex().flex_col().gap_3()
                     .child(field("REVIEWED COMMAND", &self.assistant.command))
                     .child(div().text_xs().text_color(theme::muted()).child("Copy a suggestion here only after reviewing it. The next dialog shows the exact target and command. AI never runs commands itself."))
-                    .child(button("ai-review-command", "Review target & command").on_click(cx.listener(|this, _, _, cx| this.request_command(this.assistant.command.read(cx).value().to_string(), cx))))))
+                    .child(button("ai-review-command", "Review target & command").on_click(cx.listener(|this, _, _, cx| this.request_command(this.assistant.command.read(cx).value().to_string(), None, cx))))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LaunchResolution, resolve_launch_outcome};
+    use std::prelude::v1::test;
+
+    #[test]
+    fn startup_cancellation_maps_both_error_and_late_job_to_cancelled() {
+        let from_err = resolve_launch_outcome::<u32>(
+            Err(anyhow::anyhow!("Qoder request cancelled")),
+            true,
+            |_| Ok(()),
+        );
+        assert_eq!(from_err, LaunchResolution::CancelledDuringStartup);
+
+        let from_err_text_only = resolve_launch_outcome::<u32>(
+            Err(anyhow::anyhow!("Qoder request cancelled")),
+            false,
+            |_| Ok(()),
+        );
+        assert_eq!(from_err_text_only, LaunchResolution::CancelledDuringStartup);
+
+        let mut cancel_invoked = false;
+        let from_late_ok = resolve_launch_outcome(Ok(42), true, |_| {
+            cancel_invoked = true;
+            Ok(())
+        });
+        assert!(cancel_invoked);
+        assert_eq!(from_late_ok, LaunchResolution::CancelledDuringStartup);
+
+        let started = resolve_launch_outcome(Ok(42), false, |_| Ok(()));
+        assert_eq!(started, LaunchResolution::Started(42));
+
+        let failed = resolve_launch_outcome::<u32>(
+            Err(anyhow::anyhow!("probe timed out")),
+            false,
+            |_| Ok(()),
+        );
+        assert_eq!(failed, LaunchResolution::Failed("probe timed out".into()));
     }
 }

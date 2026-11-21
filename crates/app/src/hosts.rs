@@ -26,7 +26,7 @@ impl HostEditor {
             label: input(&host.label, "Production web server", window, cx),
             address: input(&host.address, "Hostname or IP address", window, cx),
             port: input(&host.port.to_string(), "22", window, cx),
-            username: input(&host.username, "root", window, cx),
+            username: input(&host.username, "Default OS user (optional)", window, cx),
             group: input(&host.group, "Personal", window, cx),
             tags: input(&host.tags.join(", "), "production, linux", window, cx),
             identity: input(
@@ -78,6 +78,15 @@ impl HostEditor {
     }
 }
 
+/// 生成主机卡片副标题；省略用户名时避免显示误导性的 `@host`。
+fn host_subtitle(host: &Host) -> String {
+    if host.username.is_empty() {
+        format!("default user · {}", host.address)
+    } else {
+        host.destination()
+    }
+}
+
 impl Workspace {
     fn open_host_editor(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
         self.host_editor = Some(HostEditor::new(host, window, cx));
@@ -101,6 +110,7 @@ impl Workspace {
                 }
                 if self.persist(cx) {
                     self.host_editor = None;
+                    self.sync_sftp_host_config();
                     self.message("Host saved in your local vault.", false, cx);
                     if connect {
                         self.connect(Some(host), window, cx);
@@ -230,7 +240,7 @@ impl Workspace {
                                     .text_xs()
                                     .text_color(theme::muted())
                                     .truncate()
-                                    .child(format!("{}@{}", host.username, host.address)),
+                                    .child(host_subtitle(&host)),
                             ),
                     )
                     .child(
@@ -245,12 +255,15 @@ impl Workspace {
                             .cursor_pointer()
                             .child(if host.favorite { "★" } else { "☆" })
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                let previous = this.data.clone();
                                 if let Some(host) =
                                     this.data.hosts.iter_mut().find(|host| host.id == id)
                                 {
                                     host.favorite = !host.favorite;
                                 }
-                                this.persist(cx);
+                                if !this.persist(cx) {
+                                    this.data = previous;
+                                }
                             })),
                     ),
             )
@@ -389,5 +402,30 @@ impl Workspace {
                         .child(button("empty-local", "Open a local terminal").on_click(cx.listener(|this, _, window, cx| this.connect(None, window, cx))))))
                     .child(div().flex().flex_wrap().gap_4().children(hosts.into_iter().enumerate().map(|(i, host)| self.host_card(host, i, cx))))))
             .when_some(self.host_editor.as_ref(), |body, editor| body.child(self.render_host_editor(editor, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_subtitle;
+    use core_model::Host;
+    use std::prelude::v1::test;
+
+    #[test]
+    fn host_subtitle_avoids_at_host_when_username_is_empty() {
+        let host = Host {
+            label: "Bastion".into(),
+            address: "bastion.example.test".into(),
+            ..Host::default()
+        };
+        assert_eq!(host_subtitle(&host), "default user · bastion.example.test");
+        assert!(!host_subtitle(&host).starts_with('@'));
+
+        let explicit = Host {
+            username: "ops".into(),
+            address: "::1".into(),
+            ..host
+        };
+        assert_eq!(host_subtitle(&explicit), "ops@[::1]");
     }
 }

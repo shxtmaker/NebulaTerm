@@ -920,6 +920,7 @@ impl Workspace {
             .children(self.data.snippets.iter().enumerate().map(|(index, snippet)| {
                 let edit_id = snippet.id.clone();
                 let delete_id = snippet.id.clone();
+                let snippet_id = snippet.id.clone();
                 let name = snippet.name.clone();
                 let copy = snippet.command.clone();
                 let send = snippet.command.clone();
@@ -938,7 +939,7 @@ impl Workspace {
                         .child(button(("delete-snippet", index), "Remove").text_color(theme::red()).on_click(cx.listener(move |this, _, _, cx| this.request_library_delete(Page::Snippets, delete_id.clone(), name.clone(), cx))))
                         .child(primary(("send-snippet", index), "Review & send").on_click(cx.listener(move |this, _, _, cx| {
                             match validate_snippet("Snippet", &send) {
-                                Ok(()) => this.request_command(send.clone(), cx),
+                                Ok(()) => this.request_command(send.clone(), Some(snippet_id.clone()), cx),
                                 Err(error) => this.message(error.to_string(), true, cx),
                             }
                         }))))
@@ -1012,7 +1013,7 @@ impl Workspace {
             }))
     }
 
-    fn render_library_settings(&self, cx: &mut Context<Self>) -> Div {
+    fn render_library_settings(&self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
         // PowerShell literal quoting: paths are data, never interpolated shell syntax.
         let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
         let directory =
@@ -1035,8 +1036,62 @@ impl Workspace {
                 .child(hint("Ctrl+Shift+T · New local terminal     Ctrl+Tab · Next terminal     Ctrl+Shift+W · Close terminal"))
                 .child(hint("Terminal: Ctrl+Shift+C · Copy selection or screen     Ctrl+Shift+V · Paste single-line text     Mouse wheel · Scroll history")))
             .child(card().child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("AI maintenance"))
-                .child(field("TRUSTED NATIVE QODER CLI EXECUTABLE", &self.setting_cli))
-                .child(hint("Enter an executable name on PATH or an absolute path, without arguments. Saving does not launch the CLI or connect to a server."))
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(field("TRUSTED NATIVE QODER CLI EXECUTABLE", &self.setting_cli)),
+                        )
+                        .child(
+                            button("choose-qoder-cli", "Choose executable...")
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let field = this.setting_cli.downgrade();
+                                    let selected = pick_path(
+                                        cx,
+                                        "Select trusted Qoder CLI executable",
+                                        false,
+                                    );
+                                    cx.spawn_in(window, async move |this, cx| {
+                                        match selected.await {
+                                            Ok(Some(path)) => {
+                                                let path =
+                                                    std::path::absolute(&path).unwrap_or(path);
+                                                let _ = field.update_in(
+                                                    cx,
+                                                    |state, window, cx| {
+                                                        state.set_value(
+                                                            path.to_string_lossy().into_owned(),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    },
+                                                );
+                                            }
+                                            Ok(None) => {}
+                                            Err(error) => {
+                                                let _ = this.update(cx, |this, cx| {
+                                                    this.message(
+                                                        format!(
+                                                            "Could not choose Qoder CLI executable: {error:#}"
+                                                        ),
+                                                        true,
+                                                        cx,
+                                                    )
+                                                });
+                                            }
+                                        }
+                                    })
+                                    .detach();
+                                })),
+                        ),
+                )
+                .child(hint("Only an explicit absolute path, the verified controlled directory under app data, or a trusted bare command on PATH (never the current working directory) is used, without arguments. Saving does not launch the CLI or connect to a server."))
                 .child(hint("Separate AI login · run this in PowerShell after saving the executable setting:"))
                 .child(div().bg(theme::background()).p_3().rounded_md().font_family("Consolas").child(login))
                 .child(button("copy-ai-login", "Copy isolated login command").on_click(cx.listener(move |this, _, _, cx| {
@@ -1053,16 +1108,13 @@ impl Workspace {
                 }))))
             .child(div().flex().gap_3().justify_end()
                 .child(button("reset-settings-form", "Discard changes").on_click(cx.listener(|this, _, window, cx| {
-                    let preferences = &this.data.preferences;
-                    this.setting_cli.update(cx, |state, cx| state.set_value(preferences.qoder_executable.to_string_lossy().into_owned(), window, cx));
-                    this.setting_font.update(cx, |state, cx| state.set_value(preferences.terminal_font_size.to_string(), window, cx));
-                    this.setting_scrollback.update(cx, |state, cx| state.set_value(preferences.terminal_scrollback.to_string(), window, cx));
+                    this.sync_settings_inputs(window, cx);
                     cx.notify();
                 })))
                 .child(primary("save-library-settings", "Save preferences").on_click(cx.listener(|this, _, _, cx| this.save_library_settings(cx)))))
     }
 
-    pub fn render_library(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub fn render_library(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let (title, subtitle, create) = match self.page {
             Page::Keys => (
                 "Keychain",
@@ -1094,7 +1146,7 @@ impl Workspace {
             Page::Snippets => self.render_library_snippets(cx),
             Page::Forwards => self.render_library_forwards(&states, cx),
             Page::Activity => self.render_library_activity(cx),
-            Page::Settings => self.render_library_settings(cx),
+            Page::Settings => self.render_library_settings(window, cx),
             _ => div(),
         };
         div()
