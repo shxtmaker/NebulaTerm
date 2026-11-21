@@ -36,7 +36,18 @@ pub(crate) struct Process {
 }
 
 impl Process {
-    pub(crate) fn spawn(mut command: Command, input: Option<Vec<u8>>) -> Result<Self> {
+    pub(crate) fn spawn(command: Command, input: Option<Vec<u8>>) -> Result<Self> {
+        Self::spawn_cancellable(command, input, None)
+    }
+
+    pub(crate) fn spawn_cancellable(
+        mut command: Command,
+        input: Option<Vec<u8>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
+        if is_cancelled(cancel.as_deref()) {
+            bail!("Qoder request cancelled");
+        }
         command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -55,6 +66,10 @@ impl Process {
             stop: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
         };
+        if is_cancelled(cancel.as_deref()) {
+            process.cleanup()?;
+            bail!("Qoder request cancelled");
+        }
         let stdout = process
             .owned
             .child_mut()
@@ -81,10 +96,8 @@ impl Process {
                 thread::Builder::new()
                     .name("qoder-stdin".into())
                     .spawn(move || {
-                        let result = stdin.write_all(&input).and_then(|_| stdin.flush());
+                        let result = write_prompt(&mut stdin, &input, &stop, cancel.as_deref());
                         drop(stdin); // EOF is required for `-p` to consume the prompt.
-                        let result =
-                            result.map_err(|error| format!("Could not send Qoder prompt: {error}"));
                         send(&sender, &stop, IoEvent::InputDone(result));
                     })
                     .context("Could not start Qoder stdin writer")?,
@@ -160,6 +173,36 @@ impl Drop for Process {
     }
 }
 
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn write_prompt(
+    writer: &mut impl Write,
+    input: &[u8],
+    stop: &AtomicBool,
+    cancel: Option<&AtomicBool>,
+) -> std::result::Result<(), String> {
+    let aborted = || stop.load(Ordering::Acquire) || is_cancelled(cancel);
+    if aborted() {
+        return Err("Qoder prompt cancelled before transmission".to_owned());
+    }
+    for chunk in input.chunks(CHUNK) {
+        if aborted() {
+            return Err("Qoder prompt cancelled during transmission".to_owned());
+        }
+        writer
+            .write_all(chunk)
+            .map_err(|error| format!("Could not send Qoder prompt: {error}"))?;
+    }
+    if aborted() {
+        return Err("Qoder prompt cancelled before flush".to_owned());
+    }
+    writer
+        .flush()
+        .map_err(|error| format!("Could not send Qoder prompt: {error}"))
+}
+
 fn send(sender: &SyncSender<IoEvent>, stop: &AtomicBool, mut event: IoEvent) -> bool {
     while !stop.load(Ordering::Acquire) {
         match sender.try_send(event) {
@@ -173,9 +216,26 @@ fn send(sender: &SyncSender<IoEvent>, stop: &AtomicBool, mut event: IoEvent) -> 
 }
 
 /// Bounded capture for --version / --help only, never a prompt.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn capture(command: Command, timeout: Duration) -> Result<String> {
+    capture_cancellable(command, timeout, None)
+}
+
+/// Bounded capture for --version / --help with cooperative cancellation.
+pub(crate) fn capture_cancellable(
+    command: Command,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<String> {
     const MAX_PROBE_BYTES: usize = 512 * 1024;
+    if is_cancelled(cancel) {
+        bail!("Qoder request cancelled");
+    }
     let mut process = Process::spawn(command, None)?;
+    if is_cancelled(cancel) {
+        process.cleanup()?;
+        bail!("Qoder request cancelled");
+    }
     let deadline = Instant::now() + timeout;
     let mut exit = None;
     let mut exited_at = None;
@@ -184,6 +244,10 @@ pub(crate) fn capture(command: Command, timeout: Duration) -> Result<String> {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     loop {
+        if is_cancelled(cancel) {
+            process.cleanup()?;
+            bail!("Qoder request cancelled");
+        }
         ensure!(Instant::now() < deadline, "Qoder probe timed out");
         if exit.is_none() {
             exit = process.try_wait()?;
@@ -223,6 +287,10 @@ pub(crate) fn capture(command: Command, timeout: Duration) -> Result<String> {
                 bail!("Qoder probe readers stopped unexpectedly")
             }
         }
+    }
+    if is_cancelled(cancel) {
+        process.cleanup()?;
+        bail!("Qoder request cancelled");
     }
     process.cleanup()?;
     let stdout = String::from_utf8(stdout).context("Qoder probe stdout is not UTF-8")?;
@@ -305,5 +373,65 @@ pub(crate) mod tests {
         process.cleanup().unwrap();
         assert!(process.try_wait().unwrap().is_some());
         process.cleanup().unwrap();
+    }
+
+    #[test]
+    fn capture_cancellable_aborts_before_timeout_and_cleans_up() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            trigger.store(true, Ordering::Release);
+        });
+        let start = Instant::now();
+        let error = capture_cancellable(fixture("wait"), Duration::from_secs(10), Some(&cancel))
+            .unwrap_err()
+            .to_string();
+        handle.join().unwrap();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn spawn_cancellable_and_write_prompt_abort_without_sending_bytes() {
+        let pre_cancel = Arc::new(AtomicBool::new(true));
+        let error = Process::spawn_cancellable(
+            fixture("wait"),
+            Some(b"secret prompt".to_vec()),
+            Some(pre_cancel),
+        )
+        .err()
+        .expect("pre-cancelled spawn must fail")
+        .to_string();
+        assert!(error.contains("cancelled"), "{error}");
+
+        let stop = AtomicBool::new(false);
+        let cancel = AtomicBool::new(true);
+        let mut sink = Vec::new();
+        assert!(write_prompt(&mut sink, b"secret prompt", &stop, Some(&cancel)).is_err());
+        assert!(sink.is_empty());
+
+        struct CancelAfterFirstWrite<'a> {
+            written: Vec<u8>,
+            cancel: &'a AtomicBool,
+        }
+        impl Write for CancelAfterFirstWrite<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.written.extend_from_slice(buf);
+                self.cancel.store(true, Ordering::Release);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mid_cancel = AtomicBool::new(false);
+        let payload = vec![b'a'; CHUNK * 3];
+        let mut writer = CancelAfterFirstWrite {
+            written: Vec::new(),
+            cancel: &mid_cancel,
+        };
+        assert!(write_prompt(&mut writer, &payload, &stop, Some(&mid_cancel)).is_err());
+        assert_eq!(writer.written.len(), CHUNK);
     }
 }

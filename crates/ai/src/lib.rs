@@ -21,7 +21,9 @@ mod process;
 mod prompt;
 mod protocol;
 
-pub use client::{AiJob, QoderClient};
+pub use client::{
+    AiJob, PINNED_QODER_ARCHIVE_SHA256, QoderClient, resolve_controlled_qoder_cli, sha256_file,
+};
 pub use prompt::{assemble_prompt, redact_context};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
