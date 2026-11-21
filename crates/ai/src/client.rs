@@ -2,19 +2,26 @@ use crate::process::{self, DRAIN_TIMEOUT, IoEvent, POLL, Process, Stream};
 use crate::protocol::{MAX_OUTPUT_BYTES, Protocol};
 use crate::{AiEvent, AiRequest, assemble_prompt, redact_context};
 use anyhow::{Context, Result, bail, ensure};
+use serde_json::Value;
 use std::{
+    ffi::OsStr,
     fs,
-    path::{Path, PathBuf},
+    io::Read,
+    path::{Component, Path, PathBuf},
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+pub const PINNED_QODER_ARCHIVE_SHA256: &str =
+    "1c9f12cf0c57d44d87d8bc60a2a34dfc439fefb4b5884fe509c91f3e0ed0f121";
+
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const JOB_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
@@ -67,7 +74,7 @@ impl QoderClient {
     /// Creates only the dedicated config/work directories, not credential files.
     pub fn probe(&self) -> Result<String> {
         let directories = self.prepare()?;
-        self.probe_in(&directories)
+        self.probe_in(&directories, None)
     }
 
     /// Re-probes the CLI, then starts a diagnosis. Prompt data is sent through stdin
@@ -77,6 +84,12 @@ impl QoderClient {
     /// Review redacted input first. Separate login is performed manually using
     /// `qodercli --config-dir <isolation_root/config> login`; credentials are not copied.
     pub fn start(&self, request: AiRequest) -> Result<AiJob> {
+        self.start_cancellable(request, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Re-probes the CLI and starts a diagnosis while respecting a shared cancellation flag
+    /// across probes, process launch, stdin prompt submission, and job supervision.
+    pub fn start_cancellable(&self, request: AiRequest, cancel: Arc<AtomicBool>) -> Result<AiJob> {
         ensure!(
             !request.question.trim().is_empty(),
             "An AI question is required"
@@ -90,38 +103,67 @@ impl QoderClient {
             prompt.len() <= MAX_REQUEST_BYTES,
             "Assembled AI prompt exceeds 256 KiB input limit"
         );
+        ensure!(!cancel.load(Ordering::Acquire), "Qoder request cancelled");
         let directories = self.prepare()?;
-        self.probe_in(&directories)?;
-        let process = Process::spawn(
-            self.inference_command(&directories)?,
-            Some(prompt.into_bytes()),
-        )?;
-        AiJob::spawn(process)
+        ensure!(!cancel.load(Ordering::Acquire), "Qoder request cancelled");
+        self.probe_in(&directories, Some(cancel.as_ref()))?;
+        ensure!(!cancel.load(Ordering::Acquire), "Qoder request cancelled");
+        let mut command = self.spawn_command(&directories)?;
+        command.args(["-p", "--output-format", "stream-json"]);
+        let process =
+            Process::spawn_cancellable(command, Some(prompt.into_bytes()), Some(cancel.clone()))?;
+        AiJob::spawn_with_cancel(process, cancel)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn inference_command(&self, directories: &Directories) -> Result<Command> {
         let mut command = self.command(directories)?;
         command.args(["-p", "--output-format", "stream-json"]);
         Ok(command)
     }
 
-    fn probe_in(&self, directories: &Directories) -> Result<String> {
-        let mut version = self.command(directories)?;
+    fn probe_in(&self, directories: &Directories, cancel: Option<&AtomicBool>) -> Result<String> {
+        if is_cancelled(cancel) {
+            bail!("Qoder request cancelled");
+        }
+        let mut version = self.spawn_command(directories)?;
         version.arg("--version");
-        let version =
-            process::capture(version, PROBE_TIMEOUT).context("Qoder --version probe failed")?;
+        let version = match process::capture_cancellable(version, PROBE_TIMEOUT, cancel) {
+            Ok(output) => output,
+            Err(error) if is_cancelled(cancel) => return Err(error),
+            Err(error) => return Err(error).context("Qoder --version probe failed"),
+        };
         ensure!(
             !version.trim().is_empty(),
             "Qoder --version returned no version"
         );
-        let mut help = self.command(directories)?;
+        if is_cancelled(cancel) {
+            bail!("Qoder request cancelled");
+        }
+        let mut help = self.spawn_command(directories)?;
         help.arg("--help");
-        let help = process::capture(help, PROBE_TIMEOUT).context("Qoder --help probe failed")?;
+        let help = match process::capture_cancellable(help, PROBE_TIMEOUT, cancel) {
+            Ok(output) => output,
+            Err(error) if is_cancelled(cancel) => return Err(error),
+            Err(error) => return Err(error).context("Qoder --help probe failed"),
+        };
         validate_help(&help)?;
         Ok(version.trim().to_owned())
     }
 
     fn command(&self, directories: &Directories) -> Result<Command> {
+        self.build_command(directories, false)
+    }
+
+    fn spawn_command(&self, directories: &Directories) -> Result<Command> {
+        self.build_command(directories, true)
+    }
+
+    fn build_command(
+        &self,
+        directories: &Directories,
+        resolve_bare_from_path: bool,
+    ) -> Result<Command> {
         ensure!(
             !self.executable.as_os_str().is_empty(),
             "Select a Qoder native executable"
@@ -133,18 +175,30 @@ impl QoderClient {
                 "Select the native Qoder .exe, not a script or shell wrapper"
             );
         }
-        // Resolve relative paths before changing the child's working directory.
-        // A bare executable name may use PATH (no installation is attempted).
-        let executable =
-            if self.executable.is_relative() && self.executable.components().count() > 1 {
-                std::env::current_dir()?.join(&self.executable)
-            } else {
-                self.executable.clone()
-            };
+        let is_bare = if self.executable.is_relative() {
+            let mut components = self.executable.components();
+            if !matches!(
+                (components.next(), components.next()),
+                (Some(Component::Normal(_)), None)
+            ) {
+                bail!(
+                    "Select an absolute Qoder executable path or bare executable name on PATH, never a relative path"
+                );
+            }
+            true
+        } else {
+            false
+        };
+        let executable = if is_bare && resolve_bare_from_path {
+            resolve_bare_executable(&self.executable)?
+        } else {
+            self.executable.clone()
+        };
         let mut command = Command::new(executable);
         command
             .current_dir(&directories.work)
             .env("NO_COLOR", "1")
+            .env("NoDefaultCurrentDirectoryInExePath", "1")
             .arg("--config-dir")
             .arg(&directories.config)
             .arg("--cwd")
@@ -201,11 +255,14 @@ impl QoderClient {
     }
 }
 
-fn require_directory(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn ensure_no_reparse_point(metadata: &fs::Metadata, path: &Path, label: &str) -> Result<()> {
     ensure!(
-        metadata.is_dir() && !metadata.file_type().is_symlink(),
-        "Isolation paths must be real directories, not links: {}",
+        !metadata.file_type().is_symlink(),
+        "{label} must not be links: {}",
         path.display()
     );
     #[cfg(windows)]
@@ -213,11 +270,338 @@ fn require_directory(path: &Path) -> Result<()> {
         use std::os::windows::fs::MetadataExt;
         ensure!(
             metadata.file_attributes() & 0x400 == 0,
-            "Isolation paths must not be reparse points: {}",
+            "{label} must not be reparse points: {}",
             path.display()
         );
     }
     Ok(())
+}
+
+fn require_directory(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_dir(),
+        "Isolation paths must be real directories, not links: {}",
+        path.display()
+    );
+    ensure_no_reparse_point(&metadata, path, "Isolation paths")
+}
+
+fn require_regular_file(path: &Path) -> Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_file(),
+        "Controlled paths must be regular files, not links: {}",
+        path.display()
+    );
+    ensure_no_reparse_point(&metadata, path, "Controlled paths")?;
+    Ok(metadata)
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut ac = a.components();
+        let mut bc = b.components();
+        loop {
+            match (ac.next(), bc.next()) {
+                (None, None) => return true,
+                (Some(x), Some(y)) => {
+                    if !x
+                        .as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&y.as_os_str().to_string_lossy())
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        a.components().eq(b.components())
+    }
+}
+
+fn find_executable_in_dir(dir: &Path, name: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let candidate = if name.extension().is_none() {
+        let mut os = name.as_os_str().to_os_string();
+        os.push(".exe");
+        dir.join(os)
+    } else {
+        dir.join(name)
+    };
+    #[cfg(not(windows))]
+    let candidate = dir.join(name);
+    if fs::metadata(&candidate).is_ok_and(|meta| meta.is_file()) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn resolve_bare_executable(name: &Path) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().context("Could not determine current working directory")?;
+    let path_var = std::env::var_os("PATH");
+    resolve_bare_executable_in(name, path_var.as_deref(), &cwd)
+}
+
+fn resolve_bare_executable_in(
+    name: &Path,
+    path_var: Option<&OsStr>,
+    cwd: &Path,
+) -> Result<PathBuf> {
+    let Some(path_var) = path_var else {
+        bail!(
+            "Could not find trusted Qoder executable '{}' on PATH (current working directory is excluded)",
+            name.display()
+        );
+    };
+    let cwd_canon = fs::canonicalize(cwd).ok();
+    for entry in std::env::split_paths(path_var) {
+        if entry.as_os_str().is_empty() || !entry.is_absolute() {
+            continue;
+        }
+        if entry
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+        {
+            continue;
+        }
+        let Ok(entry_canon) = fs::canonicalize(&entry) else {
+            continue;
+        };
+        if cwd_canon.as_ref() == Some(&entry_canon) || paths_equal(&entry, cwd) {
+            continue;
+        }
+        if let Some(candidate) = find_executable_in_dir(&entry, name) {
+            return Ok(candidate);
+        }
+    }
+    bail!(
+        "Could not find trusted Qoder executable '{}' on PATH (current working directory is excluded)",
+        name.display()
+    )
+}
+
+/// Resolves the default `"qodercli"` preference to the controlled installation inside
+/// `data_dir/tools/qoder` when its directory hierarchy, manifest, pinned archive digest,
+/// and executable SHA-256 digest all validate cleanly. Never inspects `current_dir()`.
+pub fn resolve_controlled_qoder_cli(configured: &Path, data_dir: &Path) -> PathBuf {
+    if configured != Path::new("qodercli") {
+        return configured.to_path_buf();
+    }
+    let tools_dir = data_dir.join("tools");
+    let qoder_dir = tools_dir.join("qoder");
+    #[cfg(windows)]
+    let binary = qoder_dir.join("qodercli.exe");
+    #[cfg(not(windows))]
+    let binary = qoder_dir.join("qodercli");
+    let manifest_path = qoder_dir.join("qodercli-manifest.json");
+    if verify_controlled_qoder_cli(data_dir, &tools_dir, &qoder_dir, &binary, &manifest_path)
+        .is_ok()
+    {
+        binary
+    } else {
+        configured.to_path_buf()
+    }
+}
+
+fn verify_controlled_qoder_cli(
+    data_dir: &Path,
+    tools_dir: &Path,
+    qoder_dir: &Path,
+    binary: &Path,
+    manifest_path: &Path,
+) -> Result<()> {
+    require_directory(data_dir)?;
+    require_directory(tools_dir)?;
+    require_directory(qoder_dir)?;
+    let _ = require_regular_file(binary)?;
+    let manifest_meta = require_regular_file(manifest_path)?;
+    ensure!(
+        manifest_meta.len() <= MAX_MANIFEST_BYTES,
+        "Qoder manifest exceeds maximum allowed size"
+    );
+    let raw = fs::read(manifest_path)?;
+    let json_bytes = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+    let manifest: Value = serde_json::from_slice(json_bytes)?;
+    let archive_sha256 = manifest
+        .get("archive_sha256")
+        .and_then(Value::as_str)
+        .context("Missing archive_sha256 in Qoder manifest")?;
+    ensure!(
+        archive_sha256.eq_ignore_ascii_case(PINNED_QODER_ARCHIVE_SHA256),
+        "Qoder archive SHA-256 mismatch"
+    );
+    let executable_sha256 = manifest
+        .get("executable_sha256")
+        .and_then(Value::as_str)
+        .context("Missing executable_sha256 in Qoder manifest")?;
+    ensure!(
+        executable_sha256.len() == 64 && executable_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid executable_sha256 in Qoder manifest"
+    );
+    let actual_sha256 = sha256_file(binary)?;
+    ensure!(
+        actual_sha256.eq_ignore_ascii_case(executable_sha256),
+        "Qoder executable SHA-256 mismatch"
+    );
+    let _ = require_regular_file(binary)?;
+    Ok(())
+}
+
+/// Computes the lowercase hex FIPS 180-4 SHA-256 digest of a file using std-only code.
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("Could not open {} for SHA-256 hashing", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => hasher.update(&buffer[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Could not read {} for SHA-256 hashing", path.display()));
+            }
+        }
+    }
+    Ok(encode_hex(&hasher.finalize()))
+}
+
+fn encode_hex(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
+    const H0: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: Self::H0,
+            buf: [0; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: [u8; 64] = data[..64].try_into().expect("64-byte SHA-256 block");
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = ((self.total_bytes as u128) * 8) as u64;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+        let mut out = [0u8; 32];
+        for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
+            chunk.copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (idx, chunk) in block.chunks_exact(4).enumerate() {
+            w[idx] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
 }
 
 fn validate_help(help: &str) -> Result<()> {
@@ -244,21 +628,29 @@ fn validate_help(help: &str) -> Result<()> {
 pub struct AiJob {
     events: Receiver<AiEvent>,
     state: Arc<AtomicU8>,
+    cancel: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<()>>>,
 }
 
 impl AiJob {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn spawn(process: Process) -> Result<Self> {
+        Self::spawn_with_cancel(process, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn spawn_with_cancel(process: Process, cancel: Arc<AtomicBool>) -> Result<Self> {
         let (sender, events) = mpsc::channel();
         let state = Arc::new(AtomicU8::new(RUNNING));
         let worker_state = state.clone();
+        let worker_cancel = cancel.clone();
         let worker = thread::Builder::new()
             .name("qoder-supervisor".into())
-            .spawn(move || run_job(process, sender, worker_state))
+            .spawn(move || run_job(process, sender, worker_state, worker_cancel))
             .context("Could not start Qoder supervisor")?;
         Ok(Self {
             events,
             state,
+            cancel,
             worker: Some(worker),
         })
     }
@@ -272,6 +664,7 @@ impl AiJob {
     /// completed job is unchanged. Cancellation wins if requested before terminal
     /// completion, even if a successful result was already parsed.
     pub fn cancel(&mut self) -> Result<()> {
+        self.cancel.store(true, Ordering::Release);
         let _ =
             self.state
                 .compare_exchange(RUNNING, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
@@ -325,12 +718,25 @@ impl EventSink {
     }
 }
 
-fn run_job(mut process: Process, sender: Sender<AiEvent>, state: Arc<AtomicU8>) -> Result<()> {
+fn is_job_cancelled(state: &AtomicU8, cancel: &AtomicBool) -> bool {
+    if cancel.load(Ordering::Acquire) {
+        let _ = state.compare_exchange(RUNNING, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
+        return true;
+    }
+    state.load(Ordering::Acquire) == CANCELLED
+}
+
+fn run_job(
+    mut process: Process,
+    sender: Sender<AiEvent>,
+    state: Arc<AtomicU8>,
+    cancel: Arc<AtomicBool>,
+) -> Result<()> {
     let mut sink = EventSink { sender, count: 0 };
     // Ensure ordinary panics still produce a terminal failure; Process's RAII guard
     // owns cleanup during unwinding as well as every early-return/error path.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let result = supervise(&mut process, &mut sink, &state, JOB_TIMEOUT);
+        let result = supervise(&mut process, &mut sink, &state, &cancel, JOB_TIMEOUT);
         let cleanup = process.cleanup();
         drop(process);
         (result, cleanup)
@@ -354,11 +760,19 @@ fn run_job(mut process: Process, sender: Sender<AiEvent>, state: Arc<AtomicU8>) 
             .sender
             .send(AiEvent::Error(format!("Qoder cleanup failed: {error:#}")));
     }
-    complete(&sink.sender, &state, success);
+    complete(&sink.sender, &state, &cancel, success);
     cleanup
 }
 
-fn complete(sender: &Sender<AiEvent>, state: &AtomicU8, mut success: bool) {
+fn complete(
+    sender: &Sender<AiEvent>,
+    state: &AtomicU8,
+    cancel: &AtomicBool,
+    mut success: bool,
+) {
+    if cancel.load(Ordering::Acquire) {
+        let _ = state.compare_exchange(RUNNING, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
+    }
     let previous = state.swap(FINISHED, Ordering::AcqRel);
     if previous == FINISHED {
         return;
@@ -375,6 +789,7 @@ fn supervise(
     process: &mut Process,
     sink: &mut EventSink,
     state: &AtomicU8,
+    cancel: &AtomicBool,
     timeout: Duration,
 ) -> Result<bool> {
     let deadline = Instant::now() + timeout;
@@ -393,7 +808,7 @@ fn supervise(
             "Starting isolated, diagnosis-only Qoder request".into(),
         ))?;
         loop {
-            if state.load(Ordering::Acquire) == CANCELLED {
+            if is_job_cancelled(state, cancel) {
                 return Ok(false);
             }
             ensure!(
@@ -467,6 +882,9 @@ fn supervise(
                     bail!("Qoder I/O stopped unexpectedly")
                 }
             }
+        }
+        if is_job_cancelled(state, cancel) {
+            return Ok(false);
         }
         let status = exit.context("Qoder exited without a status")?;
         ensure!(
@@ -651,11 +1069,16 @@ mod tests {
 
     #[test]
     fn cancellation_overrides_parsed_success_and_finishes_only_once() {
-        for (initial, expected) in [(RUNNING, true), (CANCELLED, false)] {
+        for (initial, cancel_flag, expected) in [
+            (RUNNING, false, true),
+            (CANCELLED, false, false),
+            (RUNNING, true, false),
+        ] {
             let (sender, events) = mpsc::channel();
             let state = AtomicU8::new(initial);
-            complete(&sender, &state, true);
-            complete(&sender, &state, true);
+            let cancel = AtomicBool::new(cancel_flag);
+            complete(&sender, &state, &cancel, true);
+            complete(&sender, &state, &cancel, true);
             let terminal: Vec<_> = events
                 .try_iter()
                 .filter(|event| matches!(event, AiEvent::Finished { .. }))
@@ -684,6 +1107,22 @@ mod tests {
         let state = job.state.clone();
         drop(job);
         assert_eq!(state.load(Ordering::Acquire), FINISHED);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let process = Process::spawn(crate::process::tests::fixture("wait"), None).unwrap();
+        let mut job = AiJob::spawn_with_cancel(process, cancel.clone()).unwrap();
+        cancel.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !job.is_finished() {
+            assert!(Instant::now() < deadline, "shared cancel did not stop AiJob");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let terminal: Vec<_> = job
+            .events
+            .try_iter()
+            .filter(|event| matches!(event, AiEvent::Finished { .. }))
+            .collect();
+        assert_eq!(terminal, vec![AiEvent::Finished { success: false }]);
     }
 
     #[cfg(windows)]
@@ -700,5 +1139,150 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "qoder-ai-unit-{prefix}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sha256_file_matches_nist_vectors_and_multiblock_data() {
+        let dir = TempDir::new("sha256");
+        let vectors: [(&str, &[u8], &str); 5] = [
+            (
+                "empty",
+                b"",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                "abc",
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                "448bit",
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            (
+                "896bit",
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+                "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+            ),
+            (
+                "million_a",
+                &vec![b'a'; 1_000_000],
+                "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+            ),
+        ];
+        for (name, bytes, expected) in vectors {
+            let file = dir.path().join(name);
+            fs::write(&file, bytes).unwrap();
+            assert_eq!(sha256_file(&file).unwrap(), expected, "vector {name}");
+        }
+    }
+
+    #[test]
+    fn command_rejects_relative_paths_and_sets_no_default_cwd_exe_path() {
+        let directories = Directories {
+            config: "config".into(),
+            work: "work".into(),
+        };
+        for relative in [
+            ".tools/qoder/qodercli.exe",
+            "./qodercli.exe",
+            "tools/qodercli.exe",
+            ".",
+            "..",
+        ] {
+            let err = QoderClient::new(relative.into(), "isolated".into())
+                .command(&directories)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("never a relative path"), "{relative}: {err}");
+        }
+        let cmd = QoderClient::new("qodercli.exe".into(), "isolated".into())
+            .command(&directories)
+            .unwrap();
+        let has_guard = cmd.get_envs().any(|(k, v)| {
+            k == OsStr::new("NoDefaultCurrentDirectoryInExePath") && v == Some(OsStr::new("1"))
+        });
+        assert!(has_guard);
+    }
+
+    #[test]
+    fn bare_path_resolution_excludes_cwd_empty_and_relative_entries() {
+        let root = TempDir::new("path-resolve");
+        let cwd = root.path().join("cwd");
+        let rel = root.path().join("rel");
+        let trusted = root.path().join("trusted");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&rel).unwrap();
+        fs::create_dir_all(&trusted).unwrap();
+
+        #[cfg(windows)]
+        let file_name = "qodercli.exe";
+        #[cfg(not(windows))]
+        let file_name = "qodercli";
+
+        let rogue = cwd.join(file_name);
+        let trusted_bin = trusted.join(file_name);
+        fs::write(&rogue, b"rogue").unwrap();
+        fs::write(&trusted_bin, b"trusted").unwrap();
+
+        // Only CWD, empty, ".", and relative entries -> must fail closed.
+        let path_only_unsafe = std::env::join_paths([
+            PathBuf::from(""),
+            PathBuf::from("."),
+            PathBuf::from("rel"),
+            cwd.clone(),
+        ])
+        .unwrap();
+        assert!(
+            resolve_bare_executable_in(Path::new("qodercli"), Some(&path_only_unsafe), &cwd)
+                .is_err()
+        );
+
+        // Even when CWD precedes trusted directory in PATH, CWD is skipped.
+        let path_with_trusted = std::env::join_paths([
+            PathBuf::from(""),
+            PathBuf::from("."),
+            PathBuf::from("rel"),
+            cwd.clone(),
+            trusted.clone(),
+        ])
+        .unwrap();
+        assert_eq!(
+            resolve_bare_executable_in(Path::new("qodercli"), Some(&path_with_trusted), &cwd)
+                .unwrap(),
+            trusted_bin
+        );
+        assert_eq!(
+            resolve_bare_executable_in(Path::new(file_name), Some(&path_with_trusted), &cwd)
+                .unwrap(),
+            trusted_bin
+        );
     }
 }
