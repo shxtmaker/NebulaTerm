@@ -1,8 +1,26 @@
-use crate::theme;
-use anyhow::{Result, bail};
+#[path = "highlight.rs"]
+pub mod highlight;
+#[path = "monitor_ui.rs"]
+pub mod monitor_ui;
+#[path = "twemoji.rs"]
+pub mod twemoji;
+
+use crate::{theme, widgets::badge};
+use anyhow::{Context as _, Result, bail};
+use core_model::i18n::{Lang, tr};
 use gpui::{prelude::*, *};
-use ssh_transport::{TerminalSession, TerminalViewport, ViewportCell};
-use std::{ops::Range, time::Duration};
+use ssh_transport::{
+    SerialSession, TelnetSession, TerminalSession, TerminalViewport, ViewportCell,
+    ZmodemDirection, ZmodemEvent,
+};
+use std::{
+    fs::{File, OpenOptions},
+    io::{BufWriter, Write},
+    ops::Range,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 const FONT: &str = "Consolas";
 type CellPosition = (u16, u16);
@@ -10,13 +28,504 @@ type CellPosition = (u16, u16);
 struct TerminalKeyBindings;
 impl Global for TerminalKeyBindings {}
 
+/// 统一封装多协议终端后端（OpenSSH/本地 PTY、串口、Telnet）。
+#[allow(dead_code)]
+pub enum TerminalBackend {
+    Pty(TerminalSession),
+    Serial(SerialSession),
+    Telnet(TelnetSession),
+}
+
+#[allow(dead_code)]
+impl TerminalBackend {
+    pub fn protocol_label(&self) -> &'static str {
+        match self {
+            Self::Pty(_) => "SSH / PTY",
+            Self::Serial(_) => "Serial",
+            Self::Telnet(_) => "Telnet",
+        }
+    }
+
+    pub fn supports_zmodem(&self) -> bool {
+        matches!(self, Self::Pty(_))
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        match self {
+            Self::Pty(s) => s.write(bytes),
+            Self::Serial(s) => s.write(bytes),
+            Self::Telnet(s) => s.write(bytes),
+        }
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        match self {
+            Self::Pty(s) => s.resize(rows, cols),
+            Self::Serial(s) => s.resize(rows, cols),
+            Self::Telnet(s) => s.resize(rows, cols),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        match self {
+            Self::Pty(s) => s.generation(),
+            Self::Serial(s) => s.generation(),
+            Self::Telnet(s) => s.generation(),
+        }
+    }
+
+    pub fn viewport(&self) -> TerminalViewport {
+        match self {
+            Self::Pty(s) => s.viewport(),
+            Self::Serial(s) => s.viewport(),
+            Self::Telnet(s) => s.viewport(),
+        }
+    }
+
+    pub fn viewport_if_changed(&self, last_generation: u64) -> Option<TerminalViewport> {
+        match self {
+            Self::Pty(s) => s.viewport_if_changed(last_generation),
+            Self::Serial(s) => s.viewport_if_changed(last_generation),
+            Self::Telnet(s) => s.viewport_if_changed(last_generation),
+        }
+    }
+
+    pub fn contents(&self) -> String {
+        match self {
+            Self::Pty(s) => s.contents(),
+            Self::Serial(s) => s.contents(),
+            Self::Telnet(s) => s.contents(),
+        }
+    }
+
+    pub fn selection_contents(&self, start: (u16, u16), end: (u16, u16)) -> String {
+        match self {
+            Self::Pty(s) => s.selection_contents(start, end),
+            Self::Serial(s) => s.selection_contents(start, end),
+            Self::Telnet(s) => s.selection_contents(start, end),
+        }
+    }
+
+    pub fn scroll(&mut self, delta: isize) -> usize {
+        match self {
+            Self::Pty(s) => s.scroll(delta),
+            Self::Serial(s) => s.scroll(delta),
+            Self::Telnet(s) => s.scroll(delta),
+        }
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        match self {
+            Self::Pty(s) => s.scroll_to_bottom(),
+            Self::Serial(s) => s.scroll_to_bottom(),
+            Self::Telnet(s) => s.scroll_to_bottom(),
+        }
+    }
+
+    pub fn is_finished(&mut self) -> bool {
+        match self {
+            Self::Pty(s) => s.is_finished(),
+            Self::Serial(s) => s.is_finished(),
+            Self::Telnet(s) => s.is_finished(),
+        }
+    }
+
+    pub fn close(&mut self) -> Result<()> {
+        match self {
+            Self::Pty(s) => s.close(),
+            Self::Serial(s) => s.close(),
+            Self::Telnet(s) => s.close(),
+        }
+    }
+
+    pub fn take_raw_output(&self) -> Vec<u8> {
+        match self {
+            Self::Pty(s) => s.take_raw_output(),
+            Self::Serial(s) => s.take_raw_output(),
+            Self::Telnet(s) => s.take_raw_output(),
+        }
+    }
+
+    pub fn set_zmodem_download_dir(&self, dir: Option<PathBuf>) {
+        if let Self::Pty(s) = self {
+            s.set_zmodem_download_dir(dir);
+        }
+    }
+
+    pub fn take_zmodem_events(&self) -> Vec<ZmodemEvent> {
+        match self {
+            Self::Pty(s) => s.take_zmodem_events(),
+            Self::Serial(_) | Self::Telnet(_) => Vec::new(),
+        }
+    }
+
+    pub fn accept_zmodem_receive(&mut self, download_dir: PathBuf) -> Result<()> {
+        match self {
+            Self::Pty(s) => s.accept_zmodem_receive(download_dir),
+            Self::Serial(_) | Self::Telnet(_) => {
+                bail!("ZMODEM is only supported on SSH / PTY terminal sessions")
+            }
+        }
+    }
+
+    pub fn start_zmodem_send(&mut self, files: Vec<PathBuf>) -> Result<()> {
+        match self {
+            Self::Pty(s) => s.start_zmodem_send(files),
+            Self::Serial(_) | Self::Telnet(_) => {
+                bail!("ZMODEM is only supported on SSH / PTY terminal sessions")
+            }
+        }
+    }
+
+    pub fn cancel_zmodem(&mut self) -> Result<()> {
+        match self {
+            Self::Pty(s) => s.cancel_zmodem(),
+            Self::Serial(_) | Self::Telnet(_) => Ok(()),
+        }
+    }
+}
+
+/// 终端内联 ZMODEM 传输横幅状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZmodemUiState {
+    OfferReceive,
+    OfferSend,
+    Transferring {
+        direction: ZmodemDirection,
+        filename: String,
+        transferred_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Completed {
+        direction: ZmodemDirection,
+        filename: String,
+        transferred_bytes: u64,
+    },
+    Failed {
+        direction: ZmodemDirection,
+        error: String,
+    },
+}
+
+impl ZmodemUiState {
+    pub fn apply_event(current: Option<Self>, event: ZmodemEvent) -> Option<Self> {
+        match event {
+            ZmodemEvent::OfferReceive => Some(Self::OfferReceive),
+            ZmodemEvent::OfferSend => Some(Self::OfferSend),
+            ZmodemEvent::Started {
+                direction,
+                filename,
+                total_bytes,
+            } => Some(Self::Transferring {
+                direction,
+                filename,
+                transferred_bytes: 0,
+                total_bytes,
+            }),
+            ZmodemEvent::Progress {
+                direction,
+                filename,
+                transferred_bytes,
+                total_bytes,
+            } => Some(Self::Transferring {
+                direction,
+                filename,
+                transferred_bytes,
+                total_bytes,
+            }),
+            ZmodemEvent::Completed {
+                direction,
+                filename,
+                transferred_bytes,
+            } => Some(Self::Completed {
+                direction,
+                filename,
+                transferred_bytes,
+            }),
+            ZmodemEvent::Failed { direction, error } => Some(Self::Failed { direction, error }),
+            ZmodemEvent::Cancelled => {
+                let _ = current;
+                None
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StripState {
+    Ground,
+    Escape,
+    Csi,
+    Osc,
+    OscEscape,
+    StringSeq,
+    StringEscape,
+}
+
+/// 跨分片状态机：剥离终端输出中的 ANSI/VT 转义序列并规范化换行，产出干净的 UTF-8 文本。
+#[derive(Debug)]
+pub struct AnsiStripper {
+    state: StripState,
+    utf8_pending: Vec<u8>,
+}
+
+impl Default for AnsiStripper {
+    fn default() -> Self {
+        Self {
+            state: StripState::Ground,
+            utf8_pending: Vec::new(),
+        }
+    }
+}
+
+impl AnsiStripper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 喂入一段原始输出字节，返回已剥离控制序列的干净 UTF-8 文本。
+    pub fn push_bytes(&mut self, input: &[u8]) -> String {
+        let mut clean_bytes = Vec::with_capacity(input.len());
+        for &b in input {
+            match self.state {
+                StripState::Ground => match b {
+                    0x1B => self.state = StripState::Escape,
+                    b'\r' => {} // 忽略 CR，保留 LF，兼容 CRLF
+                    b'\n' | b'\t' => clean_bytes.push(b),
+                    0x00..=0x1F | 0x7F => {}
+                    _ => clean_bytes.push(b),
+                },
+                StripState::Escape => match b {
+                    b'[' => self.state = StripState::Csi,
+                    b']' => self.state = StripState::Osc,
+                    b'P' | b'X' | b'^' | b'_' => self.state = StripState::StringSeq,
+                    b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' | b'#' | b'%' | b' ' => {
+                        // 2/3 字节转义引导，继续忽略下个终结字节（简化回 CSI-like 终结）
+                        self.state = StripState::Escape;
+                    }
+                    0x40..=0x7E => self.state = StripState::Ground,
+                    _ => self.state = StripState::Ground,
+                },
+                StripState::Csi => {
+                    if (0x40..=0x7E).contains(&b) {
+                        self.state = StripState::Ground;
+                    }
+                }
+                StripState::Osc => match b {
+                    0x07 => self.state = StripState::Ground,
+                    0x1B => self.state = StripState::OscEscape,
+                    _ => {}
+                },
+                StripState::OscEscape => {
+                    if b == b'\\' {
+                        self.state = StripState::Ground;
+                    } else if b != 0x1B {
+                        self.state = StripState::Osc;
+                    }
+                }
+                StripState::StringSeq => {
+                    if b == 0x1B {
+                        self.state = StripState::StringEscape;
+                    }
+                }
+                StripState::StringEscape => {
+                    if b == b'\\' {
+                        self.state = StripState::Ground;
+                    } else if b != 0x1B {
+                        self.state = StripState::StringSeq;
+                    }
+                }
+            }
+        }
+
+        if clean_bytes.is_empty() {
+            return String::new();
+        }
+        self.utf8_pending.extend_from_slice(&clean_bytes);
+        decode_valid_utf8_prefix(&mut self.utf8_pending)
+    }
+
+    /// 刷新末尾可能残余的不完整 UTF-8 字节。
+    pub fn finish(&mut self) -> String {
+        if self.utf8_pending.is_empty() {
+            return String::new();
+        }
+        let leftover = std::mem::take(&mut self.utf8_pending);
+        String::from_utf8_lossy(&leftover).into_owned()
+    }
+}
+
+fn decode_valid_utf8_prefix(buf: &mut Vec<u8>) -> String {
+    match std::str::from_utf8(buf) {
+        Ok(valid) => {
+            let out = valid.to_owned();
+            buf.clear();
+            out
+        }
+        Err(err) => {
+            let valid_up_to = err.valid_up_to();
+            let mut out = String::from_utf8_lossy(&buf[..valid_up_to]).into_owned();
+            if let Some(error_len) = err.error_len() {
+                out.push('\u{FFFD}');
+                buf.drain(..valid_up_to + error_len);
+                if !buf.is_empty() {
+                    out.push_str(&decode_valid_utf8_prefix(buf));
+                }
+            } else {
+                buf.drain(..valid_up_to);
+            }
+            out
+        }
+    }
+}
+
+/// 带时间戳的会话日志写入器。
+pub struct SessionRecorder {
+    path: PathBuf,
+    writer: BufWriter<File>,
+    stripper: AnsiStripper,
+    at_line_start: bool,
+}
+
+impl SessionRecorder {
+    pub fn start(path: PathBuf) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Create log directory {}", parent.display()))?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("Open session log {}", path.display()))?;
+        let mut writer = BufWriter::new(file);
+        writeln!(writer, "# Qshell session log started at {} UTC", utc_timestamp_now())
+            .context("Write session log header")?;
+        writer.flush().context("Flush session log header")?;
+        Ok(Self {
+            path,
+            writer,
+            stripper: AnsiStripper::new(),
+            at_line_start: true,
+        })
+    }
+
+    pub fn path(&self) -> &PathBuf {
+        &self.path
+    }
+
+    pub fn write_raw_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let clean = self.stripper.push_bytes(chunk);
+        if clean.is_empty() {
+            return Ok(());
+        }
+        self.write_clean_text(&clean)
+    }
+
+    fn write_clean_text(&mut self, clean: &str) -> Result<()> {
+        let ts = utc_timestamp_now();
+        for ch in clean.chars() {
+            if self.at_line_start {
+                write!(self.writer, "[{ts}] ")?;
+                self.at_line_start = false;
+            }
+            self.writer.write_all(ch.encode_utf8(&mut [0; 4]).as_bytes())?;
+            if ch == '\n' {
+                self.at_line_start = true;
+            }
+        }
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> Result<()> {
+        let tail = self.stripper.finish();
+        if !tail.is_empty() {
+            self.write_clean_text(&tail)?;
+        }
+        if !self.at_line_start {
+            writeln!(self.writer)?;
+            self.at_line_start = true;
+        }
+        writeln!(self.writer, "# Qshell session log stopped at {} UTC", utc_timestamp_now())?;
+        self.writer.flush()?;
+        Ok(())
+    }
+}
+
+/// 将当前 UTC 系统时间格式化为 `YYYY-MM-DD HH:MM:SS`（无额外第三方依赖）。
+fn utc_timestamp_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    format_utc_seconds(secs)
+}
+
+fn format_utc_seconds(unix_secs: i64) -> String {
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant civil_from_days 算法
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+fn default_downloads_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let dl = PathBuf::from(&home).join("Downloads");
+        if dl.is_dir() {
+            return dl;
+        }
+        return PathBuf::from(home);
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn default_recording_file_path(dir: Option<&Path>) -> PathBuf {
+    let base = dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_downloads_dir);
+    let stamp = utc_timestamp_now().replace([' ', ':'], "-");
+    base.join(format!("qshell-session-{stamp}.log"))
+}
+
+type FilesDroppedCallback = Rc<dyn Fn(Vec<PathBuf>, &mut Window, &mut App)>;
+
 pub struct TerminalView {
-    session: TerminalSession,
+    backend: TerminalBackend,
     focus: FocusHandle,
     font_size: Pixels,
     viewport: TerminalViewport,
     visible: bool,
     finished: bool,
+    lang: Lang,
+    twemoji_enabled: bool,
+    syntax_highlight_enabled: bool,
+    twemoji_cache: twemoji::TwemojiCache,
+    highlight_cache: Option<(u64, Vec<Vec<Option<Hsla>>>)>,
+    recorder: Option<SessionRecorder>,
+    default_log_dir: Option<PathBuf>,
+    zmodem_state: Option<ZmodemUiState>,
+    zmodem_download_dir: Option<PathBuf>,
+    dropped_files: Vec<PathBuf>,
+    on_files_dropped_cb: Option<FilesDroppedCallback>,
     error: Option<String>,
     notice: Option<String>,
     bounds: Option<Bounds<Pixels>>,
@@ -32,8 +541,21 @@ pub struct TerminalView {
     _refresh: Task<()>,
 }
 
+#[allow(dead_code)]
 impl TerminalView {
-    pub fn new(mut session: TerminalSession, font_size: f32, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: TerminalSession, font_size: f32, cx: &mut Context<Self>) -> Self {
+        Self::from_backend(TerminalBackend::Pty(session), font_size, cx)
+    }
+
+    pub fn from_serial(session: SerialSession, font_size: f32, cx: &mut Context<Self>) -> Self {
+        Self::from_backend(TerminalBackend::Serial(session), font_size, cx)
+    }
+
+    pub fn from_telnet(session: TelnetSession, font_size: f32, cx: &mut Context<Self>) -> Self {
+        Self::from_backend(TerminalBackend::Telnet(session), font_size, cx)
+    }
+
+    fn from_backend(mut backend: TerminalBackend, font_size: f32, cx: &mut Context<Self>) -> Self {
         // GPUI resolves actions before key events. Suppress Root's focus-traversal
         // bindings only in terminals so Tab reaches the PTY instead of the UI.
         if !cx.has_global::<TerminalKeyBindings>() {
@@ -43,15 +565,16 @@ impl TerminalView {
             ]);
             cx.set_global(TerminalKeyBindings);
         }
-        let finished = session.is_finished();
-        let viewport = session.viewport();
+        let finished = backend.is_finished();
+        let viewport = backend.viewport();
         let refresh = cx.spawn(async move |this, cx| {
             loop {
                 smol::Timer::after(Duration::from_millis(40)).await;
                 if this
                     .update(cx, |this, cx| {
-                        // 标签页处于后台隐藏状态时跳过轮询与快照提取，避免空闲开销。
+                        // 标签页处于后台隐藏状态时跳过视口快照提取，但仍排空日志录制与 ZMODEM 事件。
                         if !this.visible {
+                            this.drain_background_streams(cx);
                             return;
                         }
                         this.refresh_from_session(cx);
@@ -63,16 +586,23 @@ impl TerminalView {
             }
         });
         Self {
-            session,
+            backend,
             focus: cx.focus_handle(),
-            font_size: px(if font_size.is_finite() {
-                font_size.clamp(8., 48.)
-            } else {
-                14.
-            }),
+            font_size: px(clamp_font_size(font_size)),
             viewport,
             visible: true,
             finished,
+            lang: Lang::En,
+            twemoji_enabled: true,
+            syntax_highlight_enabled: true,
+            twemoji_cache: twemoji::TwemojiCache::default(),
+            highlight_cache: None,
+            recorder: None,
+            default_log_dir: None,
+            zmodem_state: None,
+            zmodem_download_dir: None,
+            dropped_files: Vec::new(),
+            on_files_dropped_cb: None,
             error: None,
             notice: None,
             bounds: None,
@@ -87,7 +617,156 @@ impl TerminalView {
         }
     }
 
-    /// 切换终端视图可见性；隐藏时后台刷新不做任何工作，恢复可见时按需同步并通知重绘。
+    pub fn protocol_label(&self) -> &'static str {
+        self.backend.protocol_label()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    pub fn set_language(&mut self, lang: Lang, cx: &mut Context<Self>) {
+        self.lang = lang;
+        cx.notify();
+    }
+
+    pub fn twemoji_enabled(&self) -> bool {
+        self.twemoji_enabled
+    }
+
+    pub fn set_twemoji_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.twemoji_enabled != enabled {
+            self.twemoji_enabled = enabled;
+            cx.notify();
+        }
+    }
+
+    pub fn syntax_highlight_enabled(&self) -> bool {
+        self.syntax_highlight_enabled
+    }
+
+    pub fn set_syntax_highlight_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.syntax_highlight_enabled != enabled {
+            self.syntax_highlight_enabled = enabled;
+            self.highlight_cache = None;
+            cx.notify();
+        }
+    }
+
+    pub fn font_size(&self) -> f32 {
+        self.font_size.into()
+    }
+
+    pub fn set_font_size(&mut self, font_size: f32, cx: &mut Context<Self>) {
+        let clamped = px(clamp_font_size(font_size));
+        if self.font_size != clamped {
+            self.font_size = clamped;
+            self.last_resize = None;
+            cx.notify();
+        }
+    }
+
+    pub fn set_default_log_dir(&mut self, dir: Option<PathBuf>) {
+        self.default_log_dir = dir;
+    }
+
+    pub fn start_recording(&mut self, path: PathBuf) -> Result<()> {
+        if self.recorder.is_some() {
+            let _ = self.stop_recording();
+        }
+        // 丢弃开始录制前的历史缓冲，仅从此刻起记录输出
+        let _ = self.backend.take_raw_output();
+        let recorder = SessionRecorder::start(path)?;
+        self.notice = Some(format!(
+            "{}: {}",
+            tr(self.lang, "terminal.recording_active"),
+            recorder.path().display()
+        ));
+        self.recorder = Some(recorder);
+        Ok(())
+    }
+
+    pub fn stop_recording(&mut self) -> Result<()> {
+        if let Some(mut recorder) = self.recorder.take() {
+            let raw = self.backend.take_raw_output();
+            if !raw.is_empty() {
+                let _ = recorder.write_raw_chunk(&raw);
+            }
+            recorder.finish()?;
+            self.notice = Some(format!("Session log saved: {}", recorder.path().display()));
+        }
+        Ok(())
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recorder.is_some()
+    }
+
+    pub fn recording_path(&self) -> Option<&PathBuf> {
+        self.recorder.as_ref().map(SessionRecorder::path)
+    }
+
+    pub fn set_zmodem_download_dir(&mut self, dir: Option<PathBuf>) {
+        self.zmodem_download_dir = dir.clone();
+        self.backend.set_zmodem_download_dir(dir);
+    }
+
+    pub fn zmodem_state(&self) -> Option<&ZmodemUiState> {
+        self.zmodem_state.as_ref()
+    }
+
+    pub fn accept_zmodem_receive(
+        &mut self,
+        download_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.zmodem_download_dir = Some(download_dir.clone());
+        self.backend.accept_zmodem_receive(download_dir)?;
+        self.notice = Some(tr(self.lang, "zmodem.progress").into());
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn start_zmodem_send(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        self.backend.start_zmodem_send(files)?;
+        self.notice = Some(tr(self.lang, "zmodem.progress").into());
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn cancel_zmodem(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        self.backend.cancel_zmodem()?;
+        self.zmodem_state = None;
+        self.notice = Some(tr(self.lang, "zmodem.cancelled").into());
+        cx.notify();
+        Ok(())
+    }
+
+    /// 注册外部文件拖拽回调（供 `shell.rs` 绑定 SFTP / ZMODEM 上传）。
+    pub fn on_files_dropped(&mut self, handler: impl Fn(Vec<PathBuf>, &mut Window, &mut App) + 'static) {
+        self.on_files_dropped_cb = Some(Rc::new(handler));
+    }
+
+    /// `on_files_dropped` 的语义别名。
+    pub fn set_on_files_dropped(
+        &mut self,
+        handler: impl Fn(Vec<PathBuf>, &mut Window, &mut App) + 'static,
+    ) {
+        self.on_files_dropped(handler);
+    }
+
+    pub fn has_dropped_files(&self) -> bool {
+        !self.dropped_files.is_empty()
+    }
+
+    pub fn take_dropped_files(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.dropped_files)
+    }
+
+    /// 切换终端视图可见性；隐藏时后台刷新跳过视口快照，恢复可见时按需同步并通知重绘。
     #[allow(dead_code)]
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible == visible {
@@ -99,10 +778,48 @@ impl TerminalView {
         }
     }
 
+    fn drain_background_streams(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        if let Some(recorder) = &mut self.recorder {
+            let raw = self.backend.take_raw_output();
+            if !raw.is_empty()
+                && let Err(err) = recorder.write_raw_chunk(&raw)
+            {
+                self.error = Some(format!("Session log write failed: {err:#}"));
+                self.recorder = None;
+                changed = true;
+            }
+        } else {
+            // 未录制时及时释放原始输出队列，避免累积内存
+            let _ = self.backend.take_raw_output();
+        }
+
+        let zmodem_events = self.backend.take_zmodem_events();
+        if !zmodem_events.is_empty() {
+            for ev in zmodem_events {
+                if let ZmodemEvent::Completed { filename, .. } = &ev {
+                    self.notice = Some(format!(
+                        "{}: {filename}",
+                        tr(self.lang, "zmodem.completed")
+                    ));
+                } else if let ZmodemEvent::Failed { error, .. } = &ev {
+                    self.error = Some(format!("{}: {error}", tr(self.lang, "zmodem.failed")));
+                }
+                self.zmodem_state = ZmodemUiState::apply_event(self.zmodem_state.take(), ev);
+            }
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
     fn refresh_from_session(&mut self, cx: &mut Context<Self>) {
-        let now_finished = self.session.is_finished();
-        let next = self.session.viewport_if_changed(self.viewport.generation);
-        if now_finished == self.finished && next.is_none() {
+        let bg_changed = self.drain_background_streams(cx);
+        let now_finished = self.backend.is_finished();
+        let next = self.backend.viewport_if_changed(self.viewport.generation);
+        if now_finished == self.finished && next.is_none() && !bg_changed {
             return;
         }
         self.finished = now_finished;
@@ -123,10 +840,11 @@ impl TerminalView {
             self.selecting = false;
         }
         self.viewport = viewport;
+        self.highlight_cache = None;
     }
 
     fn sync_viewport(&mut self) {
-        if let Some(viewport) = self.session.viewport_if_changed(self.viewport.generation) {
+        if let Some(viewport) = self.backend.viewport_if_changed(self.viewport.generation) {
             self.apply_viewport(viewport);
         }
     }
@@ -137,12 +855,12 @@ impl TerminalView {
     }
 
     pub fn send(&mut self, bytes: &[u8]) -> Result<()> {
-        if self.finished || self.session.is_finished() {
+        if self.finished || self.backend.is_finished() {
             self.finished = true;
             bail!("Terminal process has exited; nothing was sent");
         }
-        self.session.scroll_to_bottom();
-        if let Err(error) = self.session.write(bytes) {
+        self.backend.scroll_to_bottom();
+        if let Err(error) = self.backend.write(bytes) {
             self.error = Some(format!("Terminal input failed: {error:#}"));
             return Err(error);
         }
@@ -151,8 +869,36 @@ impl TerminalView {
         Ok(())
     }
 
+    /// `send` 的兼容别名。
+    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.send(bytes)
+    }
+
+    /// 校验并发送单行命令（附带回车 `\r`），供快捷命令与底部广播输入框调用。
+    pub fn send_command_line(&mut self, command: &str, cx: &mut Context<Self>) -> Result<()> {
+        let trimmed = command.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            bail!("Command is empty");
+        }
+        if trimmed
+            .chars()
+            .any(|ch| ch.is_control() && ch != '\t')
+        {
+            bail!("Command contains disallowed terminal control characters");
+        }
+        let payload = format!("{trimmed}\r");
+        self.send(payload.as_bytes())?;
+        cx.notify();
+        Ok(())
+    }
+
     pub fn text_snapshot(&self) -> String {
-        self.session.contents()
+        self.backend.contents()
+    }
+
+    /// `text_snapshot` 的兼容别名，用于 AI 上下文采集。
+    pub fn snapshot_context(&self) -> String {
+        self.text_snapshot()
     }
 
     fn send_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
@@ -179,6 +925,116 @@ impl TerminalView {
         }
     }
 
+    fn prompt_zmodem_receive_folder(&mut self, cx: &mut Context<Self>) {
+        let initial = self
+            .zmodem_download_dir
+            .clone()
+            .unwrap_or_else(default_downloads_dir);
+        cx.spawn(async move |this, cx| {
+            let picked = smol::unblock(move || {
+                rfd::FileDialog::new()
+                    .set_directory(&initial)
+                    .pick_folder()
+            })
+            .await;
+            if let Some(dir) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    if let Err(err) = view.accept_zmodem_receive(dir, cx) {
+                        view.error = Some(format!("ZMODEM receive failed: {err:#}"));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_zmodem_send_files(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = smol::unblock(|| rfd::FileDialog::new().pick_files()).await;
+            if let Some(files) = picked
+                && !files.is_empty()
+            {
+                let _ = this.update(cx, |view, cx| {
+                    if let Err(err) = view.start_zmodem_send(files, cx) {
+                        view.error = Some(format!("ZMODEM send failed: {err:#}"));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_recording_from_bar(&mut self, cx: &mut Context<Self>) {
+        if self.is_recording() {
+            if let Err(err) = self.stop_recording() {
+                self.error = Some(format!("Stop recording failed: {err:#}"));
+            }
+            cx.notify();
+            return;
+        }
+        let suggested = default_recording_file_path(self.default_log_dir.as_deref());
+        let parent = suggested
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_downloads_dir);
+        let filename = suggested
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("qshell-session.log")
+            .to_owned();
+        cx.spawn(async move |this, cx| {
+            let picked = smol::unblock(move || {
+                rfd::FileDialog::new()
+                    .set_directory(&parent)
+                    .set_file_name(&filename)
+                    .save_file()
+            })
+            .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    if let Err(err) = view.start_recording(path) {
+                        view.error = Some(format!("Start recording failed: {err:#}"));
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_external_paths_drop(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let files: Vec<PathBuf> = paths.paths().to_vec();
+        if files.is_empty() {
+            return;
+        }
+        if matches!(self.zmodem_state, Some(ZmodemUiState::OfferSend))
+            && self.backend.supports_zmodem()
+        {
+            if let Err(err) = self.start_zmodem_send(files, cx) {
+                self.error = Some(format!("ZMODEM send failed: {err:#}"));
+                cx.notify();
+            }
+            return;
+        }
+
+        self.dropped_files.extend(files.iter().cloned());
+        if let Some(cb) = self.on_files_dropped_cb.clone() {
+            cb(files.clone(), window, cx);
+        }
+        self.notice = Some(format!(
+            "{} file(s) dropped onto terminal.",
+            files.len()
+        ));
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_viewport();
         let key = &event.keystroke;
@@ -190,7 +1046,7 @@ impl TerminalView {
             if key.key.eq_ignore_ascii_case("c") {
                 let text = self
                     .selection
-                    .map(|selection| selection_text(&self.session, &self.viewport, selection))
+                    .map(|selection| selection_text(&self.backend, &self.viewport, selection))
                     .unwrap_or_else(|| self.text_snapshot());
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.notice = Some(
@@ -246,8 +1102,11 @@ impl TerminalView {
         // A failed resize is not retried every frame; changing bounds retries it.
         self.last_resize = Some(dimensions);
         self.selection = None;
-        match self.session.resize(dimensions.0, dimensions.1) {
-            Ok(()) => self.viewport = self.session.viewport(),
+        match self.backend.resize(dimensions.0, dimensions.1) {
+            Ok(()) => {
+                self.viewport = self.backend.viewport();
+                self.highlight_cache = None;
+            }
             Err(error) => self.error = Some(format!("Terminal resize failed: {error:#}")),
         }
     }
@@ -299,12 +1158,12 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selecting && event.dragging() {
-            if let (Some((anchor, _)), Some(cell)) = (self.selection, self.cell_at(event.position))
-            {
-                self.selection = Some((anchor, cell));
-                cx.notify();
-            }
+        if self.selecting
+            && event.dragging()
+            && let (Some((anchor, _)), Some(cell)) = (self.selection, self.cell_at(event.position))
+        {
+            self.selection = Some((anchor, cell));
+            cx.notify();
         }
     }
 
@@ -312,9 +1171,10 @@ impl TerminalView {
         let lines = (event.delta.pixel_delta(self.cell_size.height).y / self.cell_size.height)
             .round() as isize;
         if lines != 0 {
-            self.session.scroll(lines);
-            if let Some(viewport) = self.session.viewport_if_changed(self.viewport.generation) {
+            self.backend.scroll(lines);
+            if let Some(viewport) = self.backend.viewport_if_changed(self.viewport.generation) {
                 self.viewport = viewport;
+                self.highlight_cache = None;
                 self.selection = None;
                 self.selecting = false;
                 cx.notify();
@@ -332,15 +1192,45 @@ impl TerminalView {
         cx.notify();
     }
 
+    fn ensure_highlight_rows(&mut self) {
+        if !self.syntax_highlight_enabled {
+            self.highlight_cache = None;
+            return;
+        }
+        let current_gen = self.viewport.generation;
+        if self
+            .highlight_cache
+            .as_ref()
+            .is_some_and(|(g, _)| *g == current_gen)
+        {
+            return;
+        }
+        let (rows, _) = self.viewport.size();
+        let mut table = Vec::with_capacity(usize::from(rows));
+        for row in 0..rows {
+            table.push(highlight::highlight_viewport_row(&self.viewport, row));
+        }
+        self.highlight_cache = Some((current_gen, table));
+    }
+
     fn paint_grid(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_highlight_rows();
         let focused = self.focus.is_focused(window);
         let cursor = visible_cursor(&self.viewport);
         let selection = self.selection.map(|s| selection_range(&self.viewport, s));
         let (rows, cols) = self.viewport.size();
         let mut paint_error = None;
+
+        // 预先将缓存的高亮颜色表取出借用，避免与 `&mut self.twemoji_cache` 冲突
+        let highlight_rows = self.highlight_cache.take();
+
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             window.paint_quad(fill(bounds, theme::background()));
             for row in 0..rows {
+                let row_highlights = highlight_rows
+                    .as_ref()
+                    .and_then(|(_, table)| table.get(usize::from(row)));
+
                 for col in 0..cols {
                     let Some(cell) = self.viewport.cell(row, col) else {
                         continue;
@@ -360,6 +1250,15 @@ impl TerminalView {
                         ),
                     );
                     let (mut foreground, mut background) = cell_colors(cell);
+                    if self.syntax_highlight_enabled
+                        && !cell.inverse()
+                        && matches!(cell.fgcolor(), vt100::Color::Default)
+                        && let Some(Some(hl_color)) =
+                            row_highlights.and_then(|cols| cols.get(usize::from(col)))
+                    {
+                        foreground = *hl_color;
+                    }
+
                     if selection.is_some_and(|(start, end)| (row, col) >= start && (row, col) < end)
                     {
                         background = theme::accent();
@@ -376,37 +1275,57 @@ impl TerminalView {
                     window.paint_quad(fill(cell_bounds, background));
                     let text = cell.contents();
                     if !text.is_empty() {
-                        let mut cell_font = font(FONT);
-                        if cell.bold() {
-                            cell_font.weight = FontWeight::BOLD;
+                        if self.twemoji_enabled
+                            && let Some(emoji) = twemoji::parse_emoji_cluster(text)
+                        {
+                            window.with_content_mask(
+                                Some(ContentMask {
+                                    bounds: cell_bounds,
+                                }),
+                                |window| {
+                                    twemoji::paint_twemoji(
+                                        &emoji,
+                                        cell_bounds,
+                                        foreground,
+                                        &mut self.twemoji_cache,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            );
+                        } else {
+                            let mut cell_font = font(FONT);
+                            if cell.bold() {
+                                cell_font.weight = FontWeight::BOLD;
+                            }
+                            if cell.italic() {
+                                cell_font.style = FontStyle::Italic;
+                            }
+                            let run = text_run(text, cell_font, foreground, false);
+                            let line = window.text_system().shape_line(
+                                text.to_owned().into(),
+                                self.font_size,
+                                &[run],
+                                None,
+                            );
+                            // Enforce the terminal grid even for fallback/wide glyphs.
+                            window.with_content_mask(
+                                Some(ContentMask {
+                                    bounds: cell_bounds,
+                                }),
+                                |window| {
+                                    if let Err(error) = line.paint(
+                                        cell_bounds.origin,
+                                        self.cell_size.height,
+                                        window,
+                                        cx,
+                                    ) {
+                                        paint_error =
+                                            Some(format!("Terminal drawing failed: {error:#}"));
+                                    }
+                                },
+                            );
                         }
-                        if cell.italic() {
-                            cell_font.style = FontStyle::Italic;
-                        }
-                        let run = text_run(text, cell_font, foreground, false);
-                        let line = window.text_system().shape_line(
-                            text.to_owned().into(),
-                            self.font_size,
-                            &[run],
-                            None,
-                        );
-                        // Enforce the terminal grid even for fallback/wide glyphs.
-                        window.with_content_mask(
-                            Some(ContentMask {
-                                bounds: cell_bounds,
-                            }),
-                            |window| {
-                                if let Err(error) = line.paint(
-                                    cell_bounds.origin,
-                                    self.cell_size.height,
-                                    window,
-                                    cx,
-                                ) {
-                                    paint_error =
-                                        Some(format!("Terminal drawing failed: {error:#}"));
-                                }
-                            },
-                        );
                     }
                     if cell.underline() || (is_cursor && !focused) {
                         window.paint_quad(fill(
@@ -424,38 +1343,267 @@ impl TerminalView {
                 }
             }
             self.ime_line = None;
-            if focused && !self.preedit.is_empty() {
-                if let Some(cursor_bounds) = self.cursor_bounds() {
-                    let run = text_run(&self.preedit, font(FONT), theme::text(), true);
-                    let line = window.text_system().shape_line(
-                        self.preedit.clone().into(),
-                        self.font_size,
-                        &[run],
-                        None,
-                    );
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            cursor_bounds.origin,
-                            size(line.width.max(self.cell_size.width), self.cell_size.height),
-                        ),
-                        theme::elevated(),
-                    ));
-                    if let Err(error) =
-                        line.paint(cursor_bounds.origin, self.cell_size.height, window, cx)
-                    {
-                        paint_error = Some(format!("IME drawing failed: {error:#}"));
-                    }
-                    self.ime_line = Some(line);
+            if focused
+                && !self.preedit.is_empty()
+                && let Some(cursor_bounds) = self.cursor_bounds()
+            {
+                let run = text_run(&self.preedit, font(FONT), theme::text(), true);
+                let line = window.text_system().shape_line(
+                    self.preedit.clone().into(),
+                    self.font_size,
+                    &[run],
+                    None,
+                );
+                window.paint_quad(fill(
+                    Bounds::new(
+                        cursor_bounds.origin,
+                        size(line.width.max(self.cell_size.width), self.cell_size.height),
+                    ),
+                    theme::elevated(),
+                ));
+                if let Err(error) =
+                    line.paint(cursor_bounds.origin, self.cell_size.height, window, cx)
+                {
+                    paint_error = Some(format!("IME drawing failed: {error:#}"));
                 }
+                self.ime_line = Some(line);
             }
         });
-        if let Some(error) = paint_error {
-            if self.error.as_ref() != Some(&error) {
-                self.error = Some(error);
-                cx.notify();
-            }
+
+        self.highlight_cache = highlight_rows;
+        if let Some(error) = paint_error
+            && self.error.as_ref() != Some(&error)
+        {
+            self.error = Some(error);
+            cx.notify();
         }
     }
+
+    fn render_zmodem_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let state = self.zmodem_state.as_ref()?;
+        let lang = self.lang;
+        let banner = match state {
+            ZmodemUiState::OfferReceive => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .bg(theme::panel())
+                .border_t_1()
+                .border_color(theme::accent())
+                .text_xs()
+                .child(badge("ZMODEM", theme::accent()))
+                .child(div().text_color(theme::text()).child(tr(lang, "zmodem.receive").to_owned()))
+                .child(div().flex_1())
+                .child(
+                    banner_btn("zm-rx-default", "Save to Downloads", true).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            let dir = this
+                                .zmodem_download_dir
+                                .clone()
+                                .unwrap_or_else(default_downloads_dir);
+                            if let Err(err) = this.accept_zmodem_receive(dir, cx) {
+                                this.error = Some(format!("ZMODEM receive failed: {err:#}"));
+                                cx.notify();
+                            }
+                        },
+                    )),
+                )
+                .child(
+                    banner_btn("zm-rx-pick", "Choose Folder...", false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.prompt_zmodem_receive_folder(cx);
+                        },
+                    )),
+                )
+                .child(
+                    banner_btn("zm-rx-cancel", tr(lang, "common.cancel").to_owned(), false)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = this.cancel_zmodem(cx);
+                        })),
+                ),
+            ZmodemUiState::OfferSend => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .bg(theme::panel())
+                .border_t_1()
+                .border_color(theme::accent())
+                .text_xs()
+                .child(badge("ZMODEM", theme::accent()))
+                .child(div().text_color(theme::text()).child(tr(lang, "zmodem.send").to_owned()))
+                .child(div().flex_1())
+                .child(
+                    banner_btn("zm-tx-pick", "Choose Files...", true).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.prompt_zmodem_send_files(cx);
+                        },
+                    )),
+                )
+                .child(
+                    banner_btn("zm-tx-cancel", tr(lang, "common.cancel").to_owned(), false)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = this.cancel_zmodem(cx);
+                        })),
+                ),
+            ZmodemUiState::Transferring {
+                direction,
+                filename,
+                transferred_bytes,
+                total_bytes,
+            } => {
+                let dir_tag = match direction {
+                    ZmodemDirection::Send => "UPLOAD",
+                    ZmodemDirection::Receive => "DOWNLOAD",
+                };
+                let pct = total_bytes
+                    .filter(|&t| t > 0)
+                    .map(|t| format!(" ({:.0}%)", (*transferred_bytes as f64 / t as f64) * 100.0))
+                    .unwrap_or_default();
+                let size_text = match total_bytes {
+                    Some(total) => format!("{transferred_bytes} / {total} B{pct}"),
+                    None => format!("{transferred_bytes} B"),
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1p5()
+                    .bg(theme::panel())
+                    .border_t_1()
+                    .border_color(theme::green())
+                    .text_xs()
+                    .child(badge(format!("ZMODEM {dir_tag}"), theme::green()))
+                    .child(div().text_color(theme::text()).child(filename.clone()))
+                    .child(div().text_color(theme::muted()).child(size_text))
+                    .child(div().flex_1())
+                    .child(
+                        banner_btn("zm-abort", tr(lang, "common.cancel").to_owned(), false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.cancel_zmodem(cx);
+                            })),
+                    )
+            }
+            ZmodemUiState::Completed {
+                filename,
+                transferred_bytes,
+                ..
+            } => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .bg(theme::panel())
+                .border_t_1()
+                .border_color(theme::green())
+                .text_xs()
+                .child(badge("ZMODEM", theme::green()))
+                .child(div().text_color(theme::green()).child(format!(
+                    "{}: {filename} ({transferred_bytes} B)",
+                    tr(lang, "zmodem.completed")
+                )))
+                .child(div().flex_1())
+                .child(
+                    banner_btn("zm-done-dismiss", tr(lang, "common.close").to_owned(), false)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.zmodem_state = None;
+                            cx.notify();
+                        })),
+                ),
+            ZmodemUiState::Failed { error, .. } => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .bg(theme::panel())
+                .border_t_1()
+                .border_color(theme::red())
+                .text_xs()
+                .child(badge("ZMODEM", theme::red()))
+                .child(
+                    div()
+                        .text_color(theme::red())
+                        .child(format!("{}: {error}", tr(lang, "zmodem.failed"))),
+                )
+                .child(div().flex_1())
+                .child(
+                    banner_btn("zm-fail-dismiss", tr(lang, "common.close").to_owned(), false)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.zmodem_state = None;
+                            cx.notify();
+                        })),
+                ),
+        };
+        Some(banner)
+    }
+}
+
+fn banner_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    accent: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .border_1()
+        .border_color(if accent {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .bg(if accent {
+            theme::accent()
+        } else {
+            theme::elevated()
+        })
+        .text_color(if accent {
+            rgb(0xffffff).into()
+        } else {
+            theme::text()
+        })
+        .cursor_pointer()
+        .child(label.into())
+}
+
+fn status_pill(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    active_color: Hsla,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .border_1()
+        .border_color(if active {
+            active_color
+        } else {
+            theme::border()
+        })
+        .bg(if active {
+            active_color.opacity(0.16)
+        } else {
+            theme::panel()
+        })
+        .text_color(if active {
+            active_color
+        } else {
+            theme::muted()
+        })
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::elevated()))
+        .child(label.into())
 }
 
 impl Focusable for TerminalView {
@@ -466,16 +1614,17 @@ impl Focusable for TerminalView {
 
 impl Drop for TerminalView {
     fn drop(&mut self) {
-        // TerminalSession also guards cleanup in Drop; this explicit close
-        // terminates the child when the last view/tab reference is released.
-        let _ = self.session.close();
+        let _ = self.stop_recording();
+        // Backend also guards cleanup in Drop; explicit close terminates
+        // the child/socket/port when the last view/tab reference is released.
+        let _ = self.backend.close();
     }
 }
 
 impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.session.generation() != self.viewport.generation {
-            let next = self.session.viewport();
+        if self.backend.generation() != self.viewport.generation {
+            let next = self.backend.viewport();
             self.apply_viewport(next);
         }
         let layout_view = cx.entity();
@@ -495,6 +1644,13 @@ impl Render for TerminalView {
                 theme::muted(),
             )
         };
+        let zmodem_banner = self.render_zmodem_banner(cx);
+        let recording = self.is_recording();
+        let twemoji_on = self.twemoji_enabled;
+        let highlight_on = self.syntax_highlight_enabled;
+        let lang = self.lang;
+        let protocol = self.backend.protocol_label();
+
         div()
             .id("terminal")
             .size_full()
@@ -506,6 +1662,10 @@ impl Render for TerminalView {
             .track_focus(&self.focus)
             .key_context("Terminal")
             .on_key_down(cx.listener(Self::on_key_down))
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style.border_2().border_color(theme::accent())
+            })
+            .on_drop::<ExternalPaths>(cx.listener(Self::on_external_paths_drop))
             .child(
                 div()
                     .flex_1()
@@ -537,16 +1697,59 @@ impl Render for TerminalView {
                         .size_full(),
                     ),
             )
+            .when_some(zmodem_banner, |el, banner| el.child(banner))
             .child(
                 div()
                     .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .px_2()
                     .py_1()
                     .border_t_1()
                     .border_color(theme::border())
                     .text_xs()
-                    .text_color(status_color)
-                    .child(status),
+                    .child(badge(protocol, theme::muted()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_color(status_color)
+                            .child(status),
+                    )
+                    .child(
+                        status_pill(
+                            "term-toggle-record",
+                            if recording {
+                                format!("● {}", tr(lang, "terminal.recording_active"))
+                            } else {
+                                "REC".into()
+                            },
+                            recording,
+                            theme::red(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_recording_from_bar(cx);
+                        })),
+                    )
+                    .child(
+                        status_pill("term-toggle-twemoji", "Emoji", twemoji_on, theme::accent())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_twemoji_enabled(!this.twemoji_enabled, cx);
+                            })),
+                    )
+                    .child(
+                        status_pill(
+                            "term-toggle-highlight",
+                            "Highlight",
+                            highlight_on,
+                            theme::green(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_syntax_highlight_enabled(!this.syntax_highlight_enabled, cx);
+                        })),
+                    ),
             )
     }
 }
@@ -690,6 +1893,14 @@ impl EntityInputHandler for TerminalView {
     }
 }
 
+fn clamp_font_size(font_size: f32) -> f32 {
+    if font_size.is_finite() {
+        font_size.clamp(8., 48.)
+    } else {
+        14.
+    }
+}
+
 fn grid_dimensions(bounds: Size<Pixels>, cell: Size<Pixels>) -> Option<(u16, u16)> {
     if bounds.width <= px(0.) || bounds.height <= px(0.) {
         return None;
@@ -742,12 +1953,12 @@ fn selection_range(
 }
 
 fn selection_text(
-    session: &TerminalSession,
+    backend: &TerminalBackend,
     viewport: &TerminalViewport,
     selection: (CellPosition, CellPosition),
 ) -> String {
     let (start, end) = selection_range(viewport, selection);
-    session.selection_contents(start, end)
+    backend.selection_contents(start, end)
 }
 
 fn text_run(text: &str, font: Font, color: Hsla, underline: bool) -> TextRun {
@@ -1126,5 +2337,69 @@ mod tests {
         assert_eq!(utf16_to_bytes(text, 2..2), 1..1);
         assert_eq!(utf16_to_bytes(text, 3..99), 5..8);
         assert_eq!(utf16_to_bytes(text, 99..100), 8..8);
+    }
+
+    #[test]
+    fn ansi_stripper_handles_split_sequences_osc_and_utf8() {
+        let mut stripper = AnsiStripper::new();
+        let part1 = stripper.push_bytes(b"\x1b[31;1mERR\x1b[0");
+        let part2 = stripper.push_bytes(b"m: \x1b]0;window title\x07\xe4\xb8");
+        let part3 = stripper.push_bytes(b"\xad\xe6\x96\x87\r\nnext line");
+        let tail = stripper.finish();
+        let combined = format!("{part1}{part2}{part3}{tail}");
+        assert_eq!(combined, "ERR: 中文\nnext line");
+    }
+
+    #[test]
+    fn session_recorder_writes_clean_timestamped_lines_to_disk() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "qshell-rec-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let log_path = temp_dir.join("nested").join("session.log");
+        {
+            let mut rec = SessionRecorder::start(log_path.clone()).unwrap();
+            rec.write_raw_chunk(b"\x1b[32mhello\x1b[0m \xe4\xb8\xad\xe6\x96\x87\r\n")
+                .unwrap();
+            rec.write_raw_chunk(b"second line\r\n").unwrap();
+            rec.finish().unwrap();
+        }
+        let saved = std::fs::read_to_string(&log_path).unwrap();
+        assert!(saved.contains("# Qshell session log started at"));
+        assert!(saved.contains("hello 中文\n"));
+        assert!(saved.contains("second line\n"));
+        assert!(saved.contains("# Qshell session log stopped at"));
+        assert!(!saved.contains("\x1b"));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn zmodem_ui_state_transitions_and_utc_formatting() {
+        assert_eq!(format_utc_seconds(0), "1970-01-01 00:00:00");
+        assert_eq!(format_utc_seconds(1_700_000_000), "2023-11-14 22:13:20");
+
+        let s = ZmodemUiState::apply_event(None, ZmodemEvent::OfferReceive);
+        assert_eq!(s, Some(ZmodemUiState::OfferReceive));
+        let s = ZmodemUiState::apply_event(
+            s,
+            ZmodemEvent::Progress {
+                direction: ZmodemDirection::Receive,
+                filename: "archive.tar.gz".into(),
+                transferred_bytes: 512,
+                total_bytes: Some(1024),
+            },
+        );
+        assert!(matches!(
+            s,
+            Some(ZmodemUiState::Transferring {
+                transferred_bytes: 512,
+                ..
+            })
+        ));
+        let s = ZmodemUiState::apply_event(s, ZmodemEvent::Cancelled);
+        assert_eq!(s, None);
     }
 }
