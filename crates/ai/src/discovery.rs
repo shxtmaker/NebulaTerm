@@ -203,10 +203,10 @@ pub fn resolve_cli_selection(
         if let Some(first) = detected.into_iter().next() {
             return Ok(first);
         }
-        if let Some(path) = custom_executable.filter(|p| !p.as_os_str().is_empty()) {
-            if let Ok(cli) = validate_cli_executable(path) {
-                return Ok(cli);
-            }
+        if let Some(path) = custom_executable.filter(|p| !p.as_os_str().is_empty())
+            && let Ok(cli) = validate_cli_executable(path)
+        {
+            return Ok(cli);
         }
         bail!(
             "No supported AI CLI found on PATH or standard install directories \
@@ -520,10 +520,10 @@ fn is_safe_search_dir(dir: &Path, cwd: Option<&Path>, cwd_canon: Option<&PathBuf
     let Ok(dir_canon) = fs::canonicalize(dir) else {
         return false;
     };
-    if let Some(cwd) = cwd {
-        if cwd_canon == Some(&dir_canon) || paths_equal(dir, cwd) {
-            return false;
-        }
+    if let Some(cwd) = cwd
+        && (cwd_canon == Some(&dir_canon) || paths_equal(dir, cwd))
+    {
+        return false;
     }
     true
 }
@@ -803,16 +803,16 @@ impl Sha256 {
         let block = self.buf;
         self.compress(&block);
         let mut out = [0u8; 32];
-        for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
-            chunk.copy_from_slice(&word.to_be_bytes());
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *chunk = word.to_be_bytes();
         }
         out
     }
 
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (idx, chunk) in block.chunks_exact(4).enumerate() {
-            w[idx] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (idx, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[idx] = u32::from_be_bytes(*chunk);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -823,14 +823,14 @@ impl Sha256 {
                 .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
+        for (&k, &word) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = h
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(Self::K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(k)
+                .wrapping_add(word);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -992,12 +992,24 @@ mod tests {
         assert_eq!(validated.executable, custom_bin);
 
         // Bare name found in search_dirs
-        let bare = validate_cli_executable_in(Path::new(custom_name), &[bin_dir.clone()], false).unwrap();
+        let bare = validate_cli_executable_in(
+            Path::new(custom_name),
+            std::slice::from_ref(&bin_dir),
+            false,
+        )
+        .unwrap();
         assert_eq!(bare.executable, custom_bin);
 
         // Reject relative paths
         for relative in ["./claude", "bin/claude", ".", ".."] {
-            assert!(validate_cli_executable_in(Path::new(relative), &[bin_dir.clone()], false).is_err());
+            assert!(
+                validate_cli_executable_in(
+                    Path::new(relative),
+                    std::slice::from_ref(&bin_dir),
+                    false
+                )
+                .is_err()
+            );
         }
 
         // Reject missing file and directory

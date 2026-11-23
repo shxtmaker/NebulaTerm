@@ -50,15 +50,11 @@ fn parse_config(contents: &str) -> FixtureConfig {
                     config.probe_delay_ms = Some(ms);
                 }
             }
-            "record_file" => {
-                if !value.is_empty() {
-                    config.record_file = Some(PathBuf::from(value));
-                }
+            "record_file" if !value.is_empty() => {
+                config.record_file = Some(PathBuf::from(value));
             }
-            "mode" => {
-                if !value.is_empty() {
-                    config.mode = Some(value.to_ascii_lowercase());
-                }
+            "mode" if !value.is_empty() => {
+                config.mode = Some(value.to_ascii_lowercase());
             }
             _ => {}
         }
@@ -95,10 +91,10 @@ fn main() {
 
     let mut prompt = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut prompt);
-    if prompt.is_empty() {
-        if let Some(last) = args.last().filter(|arg| !arg.starts_with('-')) {
-            prompt = last.as_bytes().to_vec();
-        }
+    if prompt.is_empty()
+        && let Some(last) = args.last().filter(|arg| !arg.starts_with('-'))
+    {
+        prompt = last.as_bytes().to_vec();
     }
     if let Some(record_file) = &config.record_file {
         if let Some(parent) = record_file.parent().filter(|p| !p.as_os_str().is_empty()) {
