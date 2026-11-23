@@ -367,11 +367,11 @@ impl AnthropicStreamProtocol {
                     )));
                     return Ok(());
                 }
-                if block["type"] == "text" {
-                    if let Some(text) = block["text"].as_str() {
-                        self.streamed.push_str(text);
-                        push_text(&mut self.transcript, text, events);
-                    }
+                if block["type"] == "text"
+                    && let Some(text) = block["text"].as_str()
+                {
+                    self.streamed.push_str(text);
+                    push_text(&mut self.transcript, text, events);
                 }
             }
             Some("content_block_delta") if event["delta"]["type"] == "text_delta" => {
@@ -608,10 +608,10 @@ impl GeminiProtocol {
                     if let Some(err) = value.get("error") {
                         details.push(display_value(err));
                     }
-                    if let Some(msg) = value.get("message").and_then(Value::as_str) {
-                        if !msg.is_empty() {
-                            details.push(msg.to_owned());
-                        }
+                    if let Some(msg) = value.get("message").and_then(Value::as_str)
+                        && !msg.is_empty()
+                    {
+                        details.push(msg.to_owned());
                     }
                     events.push(AiEvent::Error(format!(
                         "Gemini result {}: {}",

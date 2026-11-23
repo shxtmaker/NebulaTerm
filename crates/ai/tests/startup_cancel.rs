@@ -336,8 +336,7 @@ fn unlocked_qoder_resolution_works_without_pinned_manifest_and_rejects_relative_
         let client = AiClient::new(PathBuf::from(relative), iso.clone());
         let probe_err = client
             .probe()
-            .err()
-            .expect("relative path must fail probe")
+            .expect_err("relative path must fail probe")
             .to_string();
         assert!(
             probe_err.contains("never a relative path"),
