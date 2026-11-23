@@ -11,11 +11,12 @@ use std::{
 
 mod import;
 mod ssh_config;
+mod vault;
 
 pub use import::{ImportCounts, WorkspaceImport};
 pub use ssh_config::import_ssh_config;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// 保存工作区时检测到并发修改冲突。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +103,11 @@ impl Store {
                             action TEXT NOT NULL,
                             detail TEXT NOT NULL,
                             outcome TEXT NOT NULL
+                        );
+                        CREATE TABLE host_credentials (
+                            host_id TEXT PRIMARY KEY,
+                            secret BLOB NOT NULL,
+                            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                         );",
                     )
                     .context("Create workspace schema")?;
@@ -119,9 +125,31 @@ impl Store {
                 validate_audit_schema(&transaction)?;
                 transaction
                     .execute_batch(
-                        "ALTER TABLE workspace ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;",
+                        "ALTER TABLE workspace ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+                         CREATE TABLE host_credentials (
+                             host_id TEXT PRIMARY KEY,
+                             secret BLOB NOT NULL,
+                             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                         );",
                     )
-                    .context("Migrate workspace schema to version 2")?;
+                    .context("Migrate workspace schema from version 1 to version 3")?;
+                transaction
+                    .pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .context("Set database schema version")?;
+            }
+            2 => {
+                // 先校验 v2 的 workspace 与 audit_events 表结构，再新增凭据表。
+                read_workspace(&transaction)?;
+                validate_audit_schema(&transaction)?;
+                transaction
+                    .execute_batch(
+                        "CREATE TABLE host_credentials (
+                             host_id TEXT PRIMARY KEY,
+                             secret BLOB NOT NULL,
+                             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                         );",
+                    )
+                    .context("Migrate workspace schema from version 2 to version 3")?;
                 transaction
                     .pragma_update(None, "user_version", SCHEMA_VERSION)
                     .context("Set database schema version")?;
@@ -133,6 +161,7 @@ impl Store {
         // Never recreate missing tables or replace malformed workspace JSON with defaults.
         let (revision, _) = read_workspace(&transaction)?;
         validate_audit_schema(&transaction)?;
+        validate_credentials_schema(&transaction)?;
         transaction.commit().context("Commit schema transaction")?;
         Ok(Self {
             connection,
@@ -151,6 +180,10 @@ impl Store {
         ensure!(
             workspace.preferences.terminal_font_size.is_finite(),
             "Terminal font size must be finite"
+        );
+        ensure!(
+            workspace.preferences.wallpaper.opacity.is_finite(),
+            "Wallpaper opacity must be finite"
         );
         // The core workspace contains key paths, not passwords or private key contents.
         let data = serde_json::to_string(workspace).context("Serialize workspace")?;
@@ -423,6 +456,12 @@ fn merge_preferences(
             && remote.terminal_font_size.is_finite(),
         "Terminal font size must be finite"
     );
+    ensure!(
+        base.wallpaper.opacity.is_finite()
+            && local.wallpaper.opacity.is_finite()
+            && remote.wallpaper.opacity.is_finite(),
+        "Wallpaper opacity must be finite"
+    );
     Ok(Preferences {
         terminal_font_size: merge_preference(
             "terminal_font_size",
@@ -447,6 +486,66 @@ fn merge_preferences(
             &base.language,
             &local.language,
             &remote.language,
+        )?,
+        theme_mode: merge_preference(
+            "theme_mode",
+            &base.theme_mode,
+            &local.theme_mode,
+            &remote.theme_mode,
+        )?,
+        wallpaper: merge_preference(
+            "wallpaper",
+            &base.wallpaper,
+            &local.wallpaper,
+            &remote.wallpaper,
+        )?,
+        ai_cli_id: merge_preference(
+            "ai_cli_id",
+            &base.ai_cli_id,
+            &local.ai_cli_id,
+            &remote.ai_cli_id,
+        )?,
+        ai_cli_executable: merge_preference(
+            "ai_cli_executable",
+            &base.ai_cli_executable,
+            &local.ai_cli_executable,
+            &remote.ai_cli_executable,
+        )?,
+        tray_keep_alive: merge_preference(
+            "tray_keep_alive",
+            &base.tray_keep_alive,
+            &local.tray_keep_alive,
+            &remote.tray_keep_alive,
+        )?,
+        terminal_twemoji: merge_preference(
+            "terminal_twemoji",
+            &base.terminal_twemoji,
+            &local.terminal_twemoji,
+            &remote.terminal_twemoji,
+        )?,
+        terminal_syntax_highlight: merge_preference(
+            "terminal_syntax_highlight",
+            &base.terminal_syntax_highlight,
+            &local.terminal_syntax_highlight,
+            &remote.terminal_syntax_highlight,
+        )?,
+        auto_record_logs: merge_preference(
+            "auto_record_logs",
+            &base.auto_record_logs,
+            &local.auto_record_logs,
+            &remote.auto_record_logs,
+        )?,
+        session_log_dir: merge_preference(
+            "session_log_dir",
+            &base.session_log_dir,
+            &local.session_log_dir,
+            &remote.session_log_dir,
+        )?,
+        update_repo_url: merge_preference(
+            "update_repo_url",
+            &base.update_repo_url,
+            &local.update_repo_url,
+            &remote.update_repo_url,
         )?,
     })
 }
@@ -473,6 +572,13 @@ fn validate_audit_schema(connection: &Connection) -> Result<()> {
              FROM audit_events LIMIT 0",
         )
         .context("Validate audit schema")?;
+    Ok(())
+}
+
+fn validate_credentials_schema(connection: &Connection) -> Result<()> {
+    connection
+        .prepare("SELECT host_id, secret, updated_at FROM host_credentials LIMIT 0")
+        .context("Validate host_credentials schema")?;
     Ok(())
 }
 

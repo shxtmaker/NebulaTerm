@@ -161,6 +161,7 @@ impl WorkspaceImport {
             let id = new_id();
             host_ids.insert(host.id.clone(), id.clone());
             host.id = id;
+            host.has_saved_password = false;
             merged.hosts.push(host);
         }
         for mut snippet in self.records.snippets.clone() {
@@ -237,6 +238,7 @@ mod tests {
                 bind_port: 15432,
                 target_address: "127.0.0.1".into(),
                 target_port: 5432,
+                auto_start: false,
             }],
             groups: vec!["Work".into(), "Empty group".into()],
             ..WorkspaceData::default()

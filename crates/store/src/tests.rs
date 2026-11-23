@@ -29,6 +29,7 @@ fn workspace() -> WorkspaceData {
             identity_file: Some("keys/id ed25519".into()),
             jump_host: Some("ops@bastion.example:2200".into()),
             favorite: true,
+            ..Host::default()
         }],
         snippets: vec![Snippet {
             id: "snippet-1".into(),
@@ -49,6 +50,7 @@ fn workspace() -> WorkspaceData {
             bind_port: 15432,
             target_address: "localhost".into(),
             target_port: 5432,
+            auto_start: false,
         }],
         groups: vec!["Personal".into(), "Work".into()],
         preferences: Preferences {
@@ -56,6 +58,7 @@ fn workspace() -> WorkspaceData {
             terminal_scrollback: 25_000,
             qoder_executable: "tools/qoder cli.exe".into(),
             language: "zh-CN".into(),
+            ..Preferences::default()
         },
     }
 }
@@ -256,7 +259,7 @@ fn missing_workspace_row_is_not_recreated() -> Result<()> {
 
 #[test]
 fn missing_versioned_tables_are_not_repaired_silently() -> Result<()> {
-    for table in ["workspace", "audit_events"] {
+    for table in ["workspace", "audit_events", "host_credentials"] {
         let file = TestDatabase::new();
         {
             let store = Store::open(&file.0)?;
@@ -630,6 +633,7 @@ fn merge_workspace_combines_disjoint_and_identical_changes() -> Result<()> {
         bind_port: 8000,
         target_address: "127.0.0.1".into(),
         target_port: 80,
+        auto_start: false,
     };
 
     let base = WorkspaceData {
@@ -746,6 +750,7 @@ fn merge_workspace_rejects_conflicts_and_dangling_forwards() {
         bind_port: 8080,
         target_address: "127.0.0.1".into(),
         target_port: 80,
+        auto_start: false,
     });
     assert!(merge_workspace(&base, &local_forward, &deleted).is_err());
 
@@ -855,5 +860,214 @@ fn ssh_import_omitting_user_preserves_empty_username_and_counts_unspecified() ->
     assert_eq!(merged.hosts[1].destination(), "deploy@10.0.0.6");
     assert_eq!(merged.hosts[2].username, "root");
     assert_eq!(merged.hosts[2].destination(), "root@10.0.0.7");
+    Ok(())
+}
+
+#[test]
+fn vault_round_trips_encrypts_and_isolates_host_passwords() -> Result<()> {
+    let file = TestDatabase::new();
+    {
+        let store = Store::open(&file.0)?;
+        assert!(!store.has_host_password("host-a")?);
+        assert_eq!(store.load_host_password("host-a")?, None);
+        assert!(store.saved_password_host_ids()?.is_empty());
+
+        store.save_host_password("host-a", "s3cr3t-密码!")?;
+        store.save_host_password("host-empty", "")?;
+        assert!(store.has_host_password("host-a")?);
+        assert!(store.has_host_password("host-empty")?);
+        assert_eq!(
+            store.load_host_password("host-a")?,
+            Some("s3cr3t-密码!".into())
+        );
+        assert_eq!(store.load_host_password("host-empty")?, Some(String::new()));
+        assert_eq!(
+            store.saved_password_host_ids()?,
+            vec!["host-a".to_string(), "host-empty".to_string()]
+        );
+
+        // 覆盖已有密码并验证数据库中的原始字节不含明文。
+        store.save_host_password("host-a", "updated-secret-value")?;
+        let raw_blob: Vec<u8> = store.connection.query_row(
+            "SELECT secret FROM host_credentials WHERE host_id = 'host-a'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(
+            !raw_blob
+                .windows("updated-secret-value".len())
+                .any(|w| w == b"updated-secret-value"),
+            "Stored credential blob must not contain plaintext password"
+        );
+
+        // 跨主机复制密文或篡改密文均必须解密失败。
+        store.connection.execute(
+            "INSERT INTO host_credentials (host_id, secret) VALUES ('host-b', ?1)",
+            [&raw_blob],
+        )?;
+        assert!(store.load_host_password("host-b").is_err());
+
+        let mut tampered = raw_blob.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        store.connection.execute(
+            "UPDATE host_credentials SET secret = ?1 WHERE host_id = 'host-b'",
+            [&tampered],
+        )?;
+        assert!(store.load_host_password("host-b").is_err());
+
+        assert!(store.save_host_password("", "pw").is_err());
+        assert!(store.load_host_password("bad\nid").is_err());
+    }
+
+    // 重新打开数据库文件后，密码仍可解密，删除后消失。
+    let store = Store::open(&file.0)?;
+    assert_eq!(
+        store.load_host_password("host-a")?,
+        Some("updated-secret-value".into())
+    );
+    store.delete_host_password("host-a")?;
+    assert!(!store.has_host_password("host-a")?);
+    assert_eq!(store.load_host_password("host-a")?, None);
+    store.delete_host_password("host-a")?; // idempotent
+    Ok(())
+}
+
+#[test]
+fn vault_fallback_codec_round_trips_and_rejects_tampering() -> Result<()> {
+    let encrypted1 = crate::vault::fallback::protect("h1", b"my-secret-pw")?;
+    let encrypted2 = crate::vault::fallback::protect("h1", b"my-secret-pw")?;
+    assert!(!encrypted1.windows(12).any(|w| w == b"my-secret-pw"));
+    assert_eq!(
+        crate::vault::fallback::unprotect("h1", &encrypted1)?,
+        b"my-secret-pw"
+    );
+    assert_eq!(
+        crate::vault::fallback::unprotect("h1", &encrypted2)?,
+        b"my-secret-pw"
+    );
+    assert!(crate::vault::fallback::unprotect("h2", &encrypted1).is_err());
+    let mut tampered = encrypted1;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x5a;
+    assert!(crate::vault::fallback::unprotect("h1", &tampered).is_err());
+    assert_eq!(
+        crate::vault::fallback::unprotect(
+            "h-empty",
+            &crate::vault::fallback::protect("h-empty", b"")?
+        )?,
+        b""
+    );
+    Ok(())
+}
+
+#[test]
+fn v2_schema_migrates_to_v3_preserving_data_and_rejecting_corrupt_v2() -> Result<()> {
+    let file = TestDatabase::new();
+    let expected = workspace();
+    let event = audit("v2-event");
+    {
+        let conn = Connection::open(&file.0)?;
+        conn.execute_batch(
+            "CREATE TABLE workspace (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                revision INTEGER NOT NULL DEFAULT 1,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE audit_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                timestamp TEXT NOT NULL,
+                host_id TEXT,
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                outcome TEXT NOT NULL
+            );
+            PRAGMA user_version = 2;",
+        )?;
+        conn.execute(
+            "INSERT INTO workspace (id, revision, data) VALUES (1, 7, ?1)",
+            [serde_json::to_string(&expected)?],
+        )?;
+        conn.execute(
+            "INSERT INTO audit_events (id, timestamp, host_id, action, detail, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                event.id,
+                event.timestamp,
+                event.host_id,
+                event.action,
+                event.detail,
+                event.outcome
+            ],
+        )?;
+    }
+
+    let store = Store::open(&file.0)?;
+    assert_eq!(store.revision.get(), 7);
+    assert_eq!(store.load()?, expected);
+    assert_eq!(store.audit_events(10)?, vec![event]);
+    let version: i64 = store
+        .connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    assert_eq!(version, SCHEMA_VERSION);
+    store.save_host_password("host-1", "migrated-pw")?;
+    assert_eq!(
+        store.load_host_password("host-1")?,
+        Some("migrated-pw".into())
+    );
+
+    // 损坏的 v2 数据库不得被静默升级或创建表
+    let bad = TestDatabase::new();
+    {
+        let conn = Connection::open(&bad.0)?;
+        conn.execute_batch(
+            "CREATE TABLE workspace (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL DEFAULT 1, data TEXT NOT NULL);
+             INSERT INTO workspace (id, revision, data) VALUES (1, 1, '{bad');
+             CREATE TABLE audit_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, timestamp TEXT NOT NULL, host_id TEXT, action TEXT NOT NULL, detail TEXT NOT NULL, outcome TEXT NOT NULL);
+             PRAGMA user_version = 2;",
+        )?;
+    }
+    assert!(Store::open(&bad.0).is_err());
+    let conn = Connection::open(&bad.0)?;
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    assert_eq!(v, 2);
+    let has_creds: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'host_credentials'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(has_creds, 0);
+    Ok(())
+}
+
+#[test]
+fn non_finite_wallpaper_opacity_and_new_preferences_merge_are_handled() -> Result<()> {
+    let mut store = Store::memory()?;
+    let mut invalid = WorkspaceData::default();
+    invalid.preferences.wallpaper.opacity = f32::NAN;
+    assert!(store.save(&invalid).is_err());
+
+    let base = WorkspaceData::default();
+    let mut local = base.clone();
+    local.preferences.theme_mode = core_model::ThemePreference::Light;
+    local.preferences.auto_record_logs = true;
+
+    let mut remote = base.clone();
+    remote.preferences.ai_cli_id = "claude".into();
+    remote.preferences.tray_keep_alive = false;
+
+    let merged = merge_workspace(&base, &local, &remote)?;
+    assert_eq!(
+        merged.preferences.theme_mode,
+        core_model::ThemePreference::Light
+    );
+    assert!(merged.preferences.auto_record_logs);
+    assert_eq!(merged.preferences.ai_cli_id, "claude");
+    assert!(!merged.preferences.tray_keep_alive);
+
+    let mut conflict_remote = base.clone();
+    conflict_remote.preferences.theme_mode = core_model::ThemePreference::System;
+    assert!(merge_workspace(&base, &local, &conflict_remote).is_err());
     Ok(())
 }
