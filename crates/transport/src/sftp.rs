@@ -601,8 +601,14 @@ fn local_operand(path: &Path, globbed: bool) -> Result<String> {
         .to_str()
         .context("SFTP batch local paths must be valid UTF-8")?;
     #[cfg(windows)]
-    let path = path.replace('\\', "/");
-    quote_operand(&path, globbed)
+    {
+        let path = path.replace('\\', "/");
+        quote_operand(&path, globbed)
+    }
+    #[cfg(not(windows))]
+    {
+        quote_operand(path, globbed)
+    }
 }
 
 fn parse_listing(output: &str) -> Result<Vec<RemoteEntry>> {

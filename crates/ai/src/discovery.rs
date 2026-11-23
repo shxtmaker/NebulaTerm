@@ -651,7 +651,12 @@ fn is_executable_file(path: &Path, metadata: &fs::Metadata) -> bool {
 }
 
 fn normalized_stem(path: &Path) -> Option<String> {
-    let file_name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let raw_name = path.file_name()?.to_string_lossy();
+    let file_name = raw_name
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|segment| !segment.is_empty())?
+        .to_ascii_lowercase();
     for ext in [".exe", ".cmd", ".bat", ".com"] {
         if let Some(stripped) = file_name.strip_suffix(ext) {
             return Some(stripped.to_owned());
