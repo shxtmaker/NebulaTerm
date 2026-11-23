@@ -1,0 +1,1506 @@
+//! Native Serial (Win32 COM), Telnet (TCP + IAC), and RDP (`mstsc.exe`) transports.
+
+use crate::askpass::AskpassSecret;
+use crate::process::lock;
+use crate::terminal::TerminalViewport;
+#[cfg(not(windows))]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use tempfile::TempPath;
+
+const MAX_RAW_BUFFER_BYTES: usize = 512 * 1024;
+
+fn validate_terminal_dims(rows: u16, cols: u16) -> Result<()> {
+    ensure!(rows > 0 && cols > 0, "Terminal dimensions must be nonzero");
+    ensure!(
+        rows <= i16::MAX as u16 && cols <= i16::MAX as u16,
+        "Terminal dimensions exceed terminal limits"
+    );
+    Ok(())
+}
+
+fn push_raw_bounded(raw: &Mutex<Vec<u8>>, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut buf = lock(raw);
+    buf.extend_from_slice(bytes);
+    if buf.len() > MAX_RAW_BUFFER_BYTES {
+        let excess = buf.len() - MAX_RAW_BUFFER_BYTES;
+        buf.drain(..excess);
+    }
+}
+
+// ============================================================================
+// Serial Port Enumeration & Session
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SerialParity {
+    None,
+    Odd,
+    Even,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SerialStopBits {
+    One,
+    OnePointFive,
+    Two,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SerialFlowControl {
+    None,
+    Hardware,
+    Software,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SerialParams {
+    pub port: String,
+    pub baud_rate: u32,
+    pub data_bits: u8,
+    pub stop_bits: SerialStopBits,
+    pub parity: SerialParity,
+    pub flow_control: SerialFlowControl,
+}
+
+impl Default for SerialParams {
+    fn default() -> Self {
+        Self {
+            port: String::new(),
+            baud_rate: 115_200,
+            data_bits: 8,
+            stop_bits: SerialStopBits::One,
+            parity: SerialParity::None,
+            flow_control: SerialFlowControl::None,
+        }
+    }
+}
+
+impl SerialParams {
+    pub fn from_core(config: &core_model::SerialConfig) -> Self {
+        Self {
+            port: config.port.clone(),
+            baud_rate: config.baud_rate,
+            data_bits: config.data_bits,
+            stop_bits: match config.stop_bits {
+                2 => SerialStopBits::Two,
+                _ => SerialStopBits::One,
+            },
+            parity: match config.parity {
+                core_model::SerialParity::None => SerialParity::None,
+                core_model::SerialParity::Odd => SerialParity::Odd,
+                core_model::SerialParity::Even => SerialParity::Even,
+            },
+            flow_control: match config.flow_control {
+                core_model::SerialFlowControl::None => SerialFlowControl::None,
+                core_model::SerialFlowControl::Hardware => SerialFlowControl::Hardware,
+                core_model::SerialFlowControl::Software => SerialFlowControl::Software,
+            },
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let trimmed = self.port.trim();
+        ensure!(!trimmed.is_empty(), "Serial port name is required");
+        ensure!(
+            !trimmed.chars().any(char::is_control) && !trimmed.contains("..") && !trimmed.contains(' '),
+            "Invalid serial port name"
+        );
+        #[cfg(windows)]
+        {
+            let base = trimmed.strip_prefix("\\\\.\\").unwrap_or(trimmed);
+            ensure!(
+                !base.contains(['/', '\\']),
+                "Invalid Windows serial port name"
+            );
+        }
+        ensure!(self.baud_rate > 0, "Baud rate must be positive");
+        ensure!(
+            matches!(self.data_bits, 5..=8),
+            "Data bits must be between 5 and 8"
+        );
+        Ok(())
+    }
+}
+
+/// Lists available serial ports (`COMx` from Windows registry, `/dev/tty*` on Unix).
+pub fn list_serial_ports() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        windows_serial::enumerate_serial_ports()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut ports = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/dev") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("ttyUSB")
+                    || name.starts_with("ttyACM")
+                    || name.starts_with("ttyS")
+                    || name.starts_with("cu.")
+                {
+                    ports.push(format!("/dev/{name}"));
+                }
+            }
+        }
+        ports.sort();
+        ports
+    }
+}
+
+pub struct SerialSession {
+    #[cfg(windows)]
+    port: Arc<windows_serial::OverlappedPort>,
+    parser: Arc<Mutex<vt100::Parser>>,
+    generation: Arc<AtomicU64>,
+    raw_output: Arc<Mutex<Vec<u8>>>,
+    alive: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl SerialSession {
+    pub fn open(params: &SerialParams, rows: u16, cols: u16, scrollback: usize) -> Result<Self> {
+        params.validate()?;
+        validate_terminal_dims(rows, cols)?;
+        #[cfg(windows)]
+        {
+            let port = Arc::new(windows_serial::OverlappedPort::open(params)?);
+            let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, scrollback)));
+            let generation = Arc::new(AtomicU64::new(1));
+            let raw_output = Arc::new(Mutex::new(Vec::new()));
+            let alive = Arc::new(AtomicBool::new(true));
+
+            let port_reader = Arc::clone(&port);
+            let parser_reader = Arc::clone(&parser);
+            let gen_reader = Arc::clone(&generation);
+            let raw_reader = Arc::clone(&raw_output);
+            let alive_reader = Arc::clone(&alive);
+
+            let reader = thread::Builder::new()
+                .name("serial-reader".into())
+                .spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match port_reader.read_chunk(&mut buf) {
+                            Ok(0) => {
+                                if !alive_reader.load(Ordering::Acquire) {
+                                    break;
+                                }
+                            }
+                            Ok(n) => {
+                                let chunk = &buf[..n];
+                                push_raw_bounded(&raw_reader, chunk);
+                                {
+                                    let mut p = lock(&parser_reader);
+                                    p.process(chunk);
+                                }
+                                gen_reader.fetch_add(1, Ordering::Release);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    alive_reader.store(false, Ordering::Release);
+                })
+                .context("Start serial reader thread")?;
+
+            Ok(Self {
+                port,
+                parser,
+                generation,
+                raw_output,
+                alive,
+                reader: Some(reader),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (params, rows, cols, scrollback);
+            bail!("Native serial transport is currently implemented for Windows COM ports")
+        }
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        ensure!(self.is_alive(), "Serial session is closed");
+        #[cfg(windows)]
+        {
+            self.port.write_all(bytes)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = bytes;
+            bail!("Serial session is closed")
+        }
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.write_bytes(bytes)
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        validate_terminal_dims(rows, cols)?;
+        ensure!(self.is_alive(), "Serial session is closed");
+        lock(&self.parser).set_size(rows, cols);
+        self.generation.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn snapshot(&self) -> TerminalViewport {
+        let parser = lock(&self.parser);
+        TerminalViewport::from_screen(parser.screen(), self.generation())
+    }
+
+    pub fn viewport(&self) -> TerminalViewport {
+        self.snapshot()
+    }
+
+    pub fn viewport_if_changed(&self, last_generation: u64) -> Option<TerminalViewport> {
+        if self.generation() == last_generation {
+            return None;
+        }
+        Some(self.snapshot())
+    }
+
+    pub fn take_raw_output(&self) -> Vec<u8> {
+        std::mem::take(&mut *lock(&self.raw_output))
+    }
+
+    pub fn contents(&self) -> String {
+        lock(&self.parser).screen().contents()
+    }
+
+    pub fn selection_contents(&self, start: (u16, u16), end: (u16, u16)) -> String {
+        let parser = lock(&self.parser);
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        if rows == 0 || cols == 0 {
+            return String::new();
+        }
+        screen.contents_between(
+            start.0.min(rows - 1),
+            start.1.min(cols),
+            end.0.min(rows - 1),
+            end.1.min(cols),
+        )
+    }
+
+    pub fn screen(&self) -> vt100::Screen {
+        lock(&self.parser).screen().clone()
+    }
+
+    pub fn scroll(&mut self, delta: isize) -> usize {
+        let mut parser = lock(&self.parser);
+        let before = parser.screen().scrollback();
+        let offset = before.saturating_add_signed(delta);
+        parser.set_scrollback(offset);
+        let after = parser.screen().scrollback();
+        if after != before {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+        after
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        let mut parser = lock(&self.parser);
+        let before = parser.screen().scrollback();
+        if before != 0 {
+            parser.set_scrollback(0);
+            if parser.screen().scrollback() != before {
+                self.generation.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub fn is_finished(&self) -> bool {
+        !self.is_alive()
+    }
+
+    pub fn close(&mut self) -> Result<()> {
+        self.alive.store(false, Ordering::Release);
+        #[cfg(windows)]
+        self.port.signal_stop();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SerialSession {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+#[cfg(windows)]
+mod windows_serial {
+    use super::{SerialFlowControl, SerialParams, SerialParity, SerialStopBits};
+    use anyhow::{Context, Result, ensure};
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const HKEY_LOCAL_MACHINE: *mut c_void = (0x8000_0002_u32 as i32) as isize as *mut c_void;
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_NO_MORE_ITEMS: u32 = 259;
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const ERROR_IO_PENDING: u32 = 997;
+    const WAIT_OBJECT_0: u32 = 0;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[repr(C)]
+    struct Dcb {
+        dcb_length: u32,
+        baud_rate: u32,
+        flags: u32,
+        w_reserved: u16,
+        xon_lim: u16,
+        xoff_lim: u16,
+        byte_size: u8,
+        parity: u8,
+        stop_bits: u8,
+        xon_char: u8,
+        xoff_char: u8,
+        error_char: u8,
+        eof_char: u8,
+        evt_char: u8,
+        w_reserved1: u16,
+    }
+
+    #[repr(C)]
+    struct CommTimeouts {
+        read_interval_timeout: u32,
+        read_total_timeout_multiplier: u32,
+        read_total_timeout_constant: u32,
+        write_total_timeout_multiplier: u32,
+        write_total_timeout_constant: u32,
+    }
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            h_key: *mut c_void,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut *mut c_void,
+        ) -> u32;
+        fn RegEnumValueW(
+            h_key: *mut c_void,
+            dw_index: u32,
+            lp_value_name: *mut u16,
+            lpcch_value_name: *mut u32,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> u32;
+        fn RegCloseKey(h_key: *mut c_void) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetCommState(h_file: *mut c_void, lp_dcb: *mut Dcb) -> i32;
+        fn SetCommState(h_file: *mut c_void, lp_dcb: *mut Dcb) -> i32;
+        fn SetCommTimeouts(h_file: *mut c_void, lp_comm_timeouts: *mut CommTimeouts) -> i32;
+        fn CreateEventW(
+            lp_event_attributes: *const c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn SetEvent(h_event: *mut c_void) -> i32;
+        fn ResetEvent(h_event: *mut c_void) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const *mut c_void,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32;
+        fn ReadFile(
+            h_file: *mut c_void,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn WriteFile(
+            h_file: *mut c_void,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn GetOverlappedResult(
+            h_file: *mut c_void,
+            lp_overlapped: *mut Overlapped,
+            lp_number_of_bytes_transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32;
+        fn CancelIoEx(h_file: *mut c_void, lp_overlapped: *mut Overlapped) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub(super) fn enumerate_serial_ports() -> Vec<String> {
+        let subkey = to_wide("HARDWARE\\DEVICEMAP\\SERIALCOMM");
+        let mut hkey: *mut c_void = std::ptr::null_mut();
+        // SAFETY: HKEY_LOCAL_MACHINE and wide string are valid.
+        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) }
+            != ERROR_SUCCESS
+        {
+            return Vec::new();
+        }
+        let mut ports = Vec::new();
+        let mut index = 0u32;
+        let mut name_buf = [0u16; 256];
+        let mut data_buf = [0u16; 256];
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let mut data_bytes = (data_buf.len() * 2) as u32;
+            let mut reg_type = 0u32;
+            // SAFETY: buffers and lengths match RegEnumValueW contract.
+            let rc = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    &mut reg_type,
+                    data_buf.as_mut_ptr().cast::<u8>(),
+                    &mut data_bytes,
+                )
+            };
+            if rc == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if rc == ERROR_SUCCESS && reg_type == REG_SZ && data_bytes >= 2 {
+                let code_units = (data_bytes as usize) / 2;
+                let slice = &data_buf[..code_units];
+                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                let port = String::from_utf16_lossy(&slice[..end]).trim().to_owned();
+                if !port.is_empty() && !ports.contains(&port) {
+                    ports.push(port);
+                }
+            }
+            index += 1;
+        }
+        // SAFETY: hkey was opened above.
+        unsafe { RegCloseKey(hkey) };
+        ports.sort_by_key(|p| {
+            let num = p
+                .strip_prefix("COM")
+                .or_else(|| p.strip_prefix("com"))
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(u32::MAX);
+            (num, p.clone())
+        });
+        ports
+    }
+
+    struct OwnedHandle(*mut c_void);
+    // SAFETY: Windows kernel HANDLEs can be sent and shared for overlapped I/O.
+    unsafe impl Send for OwnedHandle {}
+    // SAFETY: Overlapping read/write use distinct OVERLAPPED structures and events.
+    unsafe impl Sync for OwnedHandle {}
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: handle is owned and closed once.
+                unsafe { CloseHandle(self.0) };
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    pub(super) struct OverlappedPort {
+        handle: OwnedHandle,
+        stop_event: OwnedHandle,
+        stopped: AtomicBool,
+    }
+
+    impl OverlappedPort {
+        pub(super) fn open(params: &SerialParams) -> Result<Self> {
+            let trimmed = params.port.trim();
+            let device_path = if trimmed.starts_with("\\\\.\\") {
+                trimmed.to_owned()
+            } else {
+                format!("\\\\.\\{trimmed}")
+            };
+            let wide = to_wide(&device_path);
+            // SAFETY: valid device path with FILE_FLAG_OVERLAPPED.
+            let raw = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    std::ptr::null_mut(),
+                )
+            };
+            if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("Open serial port {}", params.port));
+            }
+            let handle = OwnedHandle(raw);
+
+            ensure!(size_of::<Dcb>() == 28, "Unexpected DCB size");
+            // SAFETY: Dcb initialized with dcb_length before GetCommState.
+            let mut dcb: Dcb = unsafe { zeroed() };
+            dcb.dcb_length = size_of::<Dcb>() as u32;
+            // SAFETY: handle is open COM port.
+            if unsafe { GetCommState(handle.0, &mut dcb) } == 0 {
+                return Err(std::io::Error::last_os_error()).context("GetCommState");
+            }
+            dcb.baud_rate = params.baud_rate;
+            dcb.byte_size = params.data_bits;
+            dcb.parity = match params.parity {
+                SerialParity::None => 0,
+                SerialParity::Odd => 1,
+                SerialParity::Even => 2,
+            };
+            dcb.stop_bits = match params.stop_bits {
+                SerialStopBits::One => 0,
+                SerialStopBits::OnePointFive => 1,
+                SerialStopBits::Two => 2,
+            };
+
+            let mut flags = 0u32;
+            flags |= 1 << 0; // fBinary
+            if params.parity != SerialParity::None {
+                flags |= 1 << 1; // fParity
+            }
+            flags |= 1 << 4; // fDtrControl = DTR_CONTROL_ENABLE
+            match params.flow_control {
+                SerialFlowControl::None => {
+                    flags |= 1 << 12; // fRtsControl = RTS_CONTROL_ENABLE
+                }
+                SerialFlowControl::Hardware => {
+                    flags |= 1 << 2; // fOutxCtsFlow
+                    flags |= 2 << 12; // fRtsControl = RTS_CONTROL_HANDSHAKE
+                }
+                SerialFlowControl::Software => {
+                    flags |= 1 << 8; // fOutX
+                    flags |= 1 << 9; // fInX
+                    flags |= 1 << 12; // RTS_CONTROL_ENABLE
+                }
+            }
+            dcb.flags = flags;
+
+            // SAFETY: dcb has valid configuration for handle.
+            if unsafe { SetCommState(handle.0, &mut dcb) } == 0 {
+                return Err(std::io::Error::last_os_error()).context("SetCommState");
+            }
+
+            let mut timeouts = CommTimeouts {
+                read_interval_timeout: 10,
+                read_total_timeout_multiplier: 0,
+                read_total_timeout_constant: 50,
+                write_total_timeout_multiplier: 0,
+                write_total_timeout_constant: 1000,
+            };
+            // SAFETY: timeouts struct is valid.
+            if unsafe { SetCommTimeouts(handle.0, &mut timeouts) } == 0 {
+                return Err(std::io::Error::last_os_error()).context("SetCommTimeouts");
+            }
+
+            // SAFETY: manual-reset initially nonsignaled event.
+            let stop_raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if stop_raw.is_null() {
+                return Err(std::io::Error::last_os_error()).context("Create stop event");
+            }
+
+            Ok(Self {
+                handle,
+                stop_event: OwnedHandle(stop_raw),
+                stopped: AtomicBool::new(false),
+            })
+        }
+
+        pub(super) fn signal_stop(&self) {
+            self.stopped.store(true, Ordering::Release);
+            // SAFETY: stop_event is live.
+            unsafe {
+                SetEvent(self.stop_event.0);
+                CancelIoEx(self.handle.0, std::ptr::null_mut());
+            }
+        }
+
+        pub(super) fn read_chunk(&self, buf: &mut [u8]) -> Result<usize> {
+            if self.stopped.load(Ordering::Acquire) {
+                return Ok(0);
+            }
+            // SAFETY: manual-reset event for this overlapped read.
+            let ev_raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if ev_raw.is_null() {
+                return Err(std::io::Error::last_os_error()).context("Create read event");
+            }
+            let event = OwnedHandle(ev_raw);
+            let mut overlapped = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: event.0,
+            };
+            let mut bytes_read = 0u32;
+            // SAFETY: buf and overlapped live across ReadFile/GetOverlappedResult.
+            let ok = unsafe {
+                ReadFile(
+                    self.handle.0,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut bytes_read,
+                    &mut overlapped,
+                )
+            };
+            if ok != 0 {
+                return Ok(bytes_read as usize);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                return Err(err).context("ReadFile on serial port");
+            }
+            let handles = [event.0, self.stop_event.0];
+            // SAFETY: both event handles are live.
+            let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            if wait == WAIT_OBJECT_0 {
+                // SAFETY: event signaled completion.
+                if unsafe {
+                    GetOverlappedResult(self.handle.0, &mut overlapped, &mut bytes_read, 0)
+                } != 0
+                {
+                    return Ok(bytes_read as usize);
+                }
+                let err = std::io::Error::last_os_error();
+                if self.stopped.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+                return Err(err).context("GetOverlappedResult on serial read");
+            }
+            // Stop signaled: cancel pending read before overlapped goes out of scope.
+            // SAFETY: cancel this specific overlapped request and wait briefly.
+            unsafe {
+                CancelIoEx(self.handle.0, &mut overlapped);
+                GetOverlappedResult(self.handle.0, &mut overlapped, &mut bytes_read, 1);
+            }
+            Ok(0)
+        }
+
+        pub(super) fn write_all(&self, bytes: &[u8]) -> Result<()> {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            // SAFETY: manual-reset event for overlapped write.
+            let ev_raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if ev_raw.is_null() {
+                return Err(std::io::Error::last_os_error()).context("Create write event");
+            }
+            let event = OwnedHandle(ev_raw);
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                // SAFETY: event is valid.
+                unsafe { ResetEvent(event.0) };
+                let mut overlapped = Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    h_event: event.0,
+                };
+                let slice = &bytes[offset..];
+                let mut written = 0u32;
+                // SAFETY: slice and overlapped remain valid until GetOverlappedResult completes.
+                let ok = unsafe {
+                    WriteFile(
+                        self.handle.0,
+                        slice.as_ptr(),
+                        slice.len() as u32,
+                        &mut written,
+                        &mut overlapped,
+                    )
+                };
+                if ok == 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                        return Err(err).context("WriteFile on serial port");
+                    }
+                    // SAFETY: wait for write completion up to 5 seconds.
+                    let wait = unsafe { WaitForSingleObject(event.0, 5_000) };
+                    if wait != WAIT_OBJECT_0 {
+                        // SAFETY: cancel before overlapped drops.
+                        unsafe {
+                            CancelIoEx(self.handle.0, &mut overlapped);
+                            GetOverlappedResult(self.handle.0, &mut overlapped, &mut written, 1);
+                        }
+                        anyhow::bail!("Serial write timed out");
+                    }
+                    // SAFETY: write completed.
+                    if unsafe {
+                        GetOverlappedResult(self.handle.0, &mut overlapped, &mut written, 0)
+                    } == 0
+                    {
+                        return Err(std::io::Error::last_os_error())
+                            .context("GetOverlappedResult on serial write");
+                    }
+                }
+                ensure!(written > 0, "Serial write made no progress");
+                offset += written as usize;
+            }
+            Ok(())
+        }
+    }
+}
+
+// ============================================================================
+// Telnet Transport & Minimal IAC/NAWS/TTYPE Codec
+// ============================================================================
+
+const IAC: u8 = 255;
+const DONT: u8 = 254;
+const DO: u8 = 253;
+const WONT: u8 = 252;
+const WILL: u8 = 251;
+const SB: u8 = 250;
+const SE: u8 = 240;
+
+const OPT_ECHO: u8 = 1;
+const OPT_SGA: u8 = 3;
+const OPT_TTYPE: u8 = 24;
+const OPT_NAWS: u8 = 31;
+
+const TTYPE_IS: u8 = 0;
+const TTYPE_SEND: u8 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IacState {
+    Data,
+    Iac,
+    Command(u8),
+    Subnegotiation,
+    SubnegotiationIac,
+}
+
+/// Pure-Rust Telnet IAC/DO/WILL/WONT/DONT/NAWS/TTYPE state machine.
+#[derive(Debug)]
+pub struct TelnetCodec {
+    state: IacState,
+    sb_buf: Vec<u8>,
+    pub naws_enabled: bool,
+}
+
+impl Default for TelnetCodec {
+    fn default() -> Self {
+        Self {
+            state: IacState::Data,
+            sb_buf: Vec::new(),
+            naws_enabled: false,
+        }
+    }
+}
+
+impl TelnetCodec {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn naws_packet(rows: u16, cols: u16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(11);
+        out.extend_from_slice(&[IAC, SB, OPT_NAWS]);
+        for b in cols.to_be_bytes().into_iter().chain(rows.to_be_bytes()) {
+            out.push(b);
+            if b == IAC {
+                out.push(IAC);
+            }
+        }
+        out.extend_from_slice(&[IAC, SE]);
+        out
+    }
+
+    /// Processes incoming socket bytes into `(terminal_payload, telnet_replies)`.
+    pub fn feed(&mut self, incoming: &[u8], rows: u16, cols: u16) -> (Vec<u8>, Vec<u8>) {
+        let mut payload = Vec::with_capacity(incoming.len());
+        let mut replies = Vec::new();
+
+        for &byte in incoming {
+            match self.state {
+                IacState::Data => {
+                    if byte == IAC {
+                        self.state = IacState::Iac;
+                    } else {
+                        payload.push(byte);
+                    }
+                }
+                IacState::Iac => match byte {
+                    IAC => {
+                        payload.push(IAC);
+                        self.state = IacState::Data;
+                    }
+                    DO | DONT | WILL | WONT => {
+                        self.state = IacState::Command(byte);
+                    }
+                    SB => {
+                        self.sb_buf.clear();
+                        self.state = IacState::Subnegotiation;
+                    }
+                    _ => {
+                        self.state = IacState::Data;
+                    }
+                },
+                IacState::Command(cmd) => {
+                    match (cmd, byte) {
+                        (DO, OPT_NAWS) => {
+                            self.naws_enabled = true;
+                            replies.extend_from_slice(&[IAC, WILL, OPT_NAWS]);
+                            replies.extend_from_slice(&Self::naws_packet(rows, cols));
+                        }
+                        (DO, OPT_TTYPE) => {
+                            replies.extend_from_slice(&[IAC, WILL, OPT_TTYPE]);
+                        }
+                        (DO, OPT_ECHO | OPT_SGA) => {
+                            replies.extend_from_slice(&[IAC, WILL, byte]);
+                        }
+                        (DO, opt) => {
+                            replies.extend_from_slice(&[IAC, WONT, opt]);
+                        }
+                        (WILL, OPT_ECHO | OPT_SGA) => {
+                            replies.extend_from_slice(&[IAC, DO, byte]);
+                        }
+                        (WILL, opt) => {
+                            replies.extend_from_slice(&[IAC, DONT, opt]);
+                        }
+                        (DONT, OPT_NAWS) => {
+                            self.naws_enabled = false;
+                            replies.extend_from_slice(&[IAC, WONT, OPT_NAWS]);
+                        }
+                        _ => {}
+                    }
+                    self.state = IacState::Data;
+                }
+                IacState::Subnegotiation => {
+                    if byte == IAC {
+                        self.state = IacState::SubnegotiationIac;
+                    } else if self.sb_buf.len() < 1024 {
+                        self.sb_buf.push(byte);
+                    }
+                }
+                IacState::SubnegotiationIac => {
+                    if byte == SE {
+                        if self.sb_buf == [OPT_TTYPE, TTYPE_SEND] {
+                            replies.extend_from_slice(&[IAC, SB, OPT_TTYPE, TTYPE_IS]);
+                            replies.extend_from_slice(b"xterm-256color");
+                            replies.extend_from_slice(&[IAC, SE]);
+                        }
+                        self.sb_buf.clear();
+                        self.state = IacState::Data;
+                    } else if byte == IAC {
+                        if self.sb_buf.len() < 1024 {
+                            self.sb_buf.push(IAC);
+                        }
+                        self.state = IacState::Subnegotiation;
+                    } else {
+                        self.sb_buf.clear();
+                        self.state = IacState::Data;
+                    }
+                }
+            }
+        }
+
+        (payload, replies)
+    }
+}
+
+pub struct TelnetSession {
+    writer: Arc<Mutex<Option<TcpStream>>>,
+    parser: Arc<Mutex<vt100::Parser>>,
+    codec: Arc<Mutex<TelnetCodec>>,
+    generation: Arc<AtomicU64>,
+    raw_output: Arc<Mutex<Vec<u8>>>,
+    alive: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl TelnetSession {
+    pub fn connect(
+        address: &str,
+        port: u16,
+        rows: u16,
+        cols: u16,
+        scrollback: usize,
+    ) -> Result<Self> {
+        ensure!(
+            !address.trim().is_empty() && !address.chars().any(char::is_control),
+            "Invalid Telnet host address"
+        );
+        ensure!(port > 0, "Telnet port must be between 1 and 65535");
+        validate_terminal_dims(rows, cols)?;
+
+        let mut addrs = (address.trim(), port)
+            .to_socket_addrs()
+            .with_context(|| format!("Resolve Telnet host {address}:{port}"))?;
+        let sock_addr = addrs.next().context("No socket addresses resolved")?;
+        let stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(15))
+            .with_context(|| format!("Connect Telnet {address}:{port}"))?;
+        stream.set_read_timeout(Some(Duration::from_millis(50)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let _ = stream.set_nodelay(true);
+
+        let mut reader_stream = stream.try_clone().context("Clone Telnet socket")?;
+        let writer = Arc::new(Mutex::new(Some(stream)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, scrollback)));
+        let codec = Arc::new(Mutex::new(TelnetCodec::new()));
+        let generation = Arc::new(AtomicU64::new(1));
+        let raw_output = Arc::new(Mutex::new(Vec::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let writer_ref = Arc::clone(&writer);
+        let parser_ref = Arc::clone(&parser);
+        let codec_ref = Arc::clone(&codec);
+        let gen_ref = Arc::clone(&generation);
+        let raw_ref = Arc::clone(&raw_output);
+        let alive_ref = Arc::clone(&alive);
+
+        let reader = thread::Builder::new()
+            .name("telnet-reader".into())
+            .spawn(move || {
+                let mut buf = [0u8; 4096];
+                while alive_ref.load(Ordering::Acquire) {
+                    match reader_stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let (rows, cols) = lock(&parser_ref).screen().size();
+                            let (payload, replies) =
+                                lock(&codec_ref).feed(&buf[..n], rows, cols);
+                            if !replies.is_empty() {
+                                let mut w = lock(&writer_ref);
+                                if let Some(s) = w.as_mut() {
+                                    let _ = s.write_all(&replies).and_then(|()| s.flush());
+                                }
+                            }
+                            if !payload.is_empty() {
+                                push_raw_bounded(&raw_ref, &payload);
+                                lock(&parser_ref).process(&payload);
+                                gen_ref.fetch_add(1, Ordering::Release);
+                            }
+                        }
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                alive_ref.store(false, Ordering::Release);
+            })
+            .context("Start Telnet reader thread")?;
+
+        Ok(Self {
+            writer,
+            parser,
+            codec,
+            generation,
+            raw_output,
+            alive,
+            reader: Some(reader),
+        })
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        ensure!(self.is_alive(), "Telnet session is closed");
+        let mut guard = lock(&self.writer);
+        let stream = guard.as_mut().context("Telnet session is closed")?;
+        stream.write_all(bytes).context("Write Telnet bytes")?;
+        stream.flush().context("Flush Telnet socket")
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.write_bytes(bytes)
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        validate_terminal_dims(rows, cols)?;
+        ensure!(self.is_alive(), "Telnet session is closed");
+        lock(&self.parser).set_size(rows, cols);
+        self.generation.fetch_add(1, Ordering::Release);
+        if lock(&self.codec).naws_enabled {
+            let packet = TelnetCodec::naws_packet(rows, cols);
+            let _ = self.write_bytes(&packet);
+        }
+        Ok(())
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn snapshot(&self) -> TerminalViewport {
+        let parser = lock(&self.parser);
+        TerminalViewport::from_screen(parser.screen(), self.generation())
+    }
+
+    pub fn viewport(&self) -> TerminalViewport {
+        self.snapshot()
+    }
+
+    pub fn viewport_if_changed(&self, last_generation: u64) -> Option<TerminalViewport> {
+        if self.generation() == last_generation {
+            return None;
+        }
+        Some(self.snapshot())
+    }
+
+    pub fn take_raw_output(&self) -> Vec<u8> {
+        std::mem::take(&mut *lock(&self.raw_output))
+    }
+
+    pub fn contents(&self) -> String {
+        lock(&self.parser).screen().contents()
+    }
+
+    pub fn selection_contents(&self, start: (u16, u16), end: (u16, u16)) -> String {
+        let parser = lock(&self.parser);
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        if rows == 0 || cols == 0 {
+            return String::new();
+        }
+        screen.contents_between(
+            start.0.min(rows - 1),
+            start.1.min(cols),
+            end.0.min(rows - 1),
+            end.1.min(cols),
+        )
+    }
+
+    pub fn screen(&self) -> vt100::Screen {
+        lock(&self.parser).screen().clone()
+    }
+
+    pub fn scroll(&mut self, delta: isize) -> usize {
+        let mut parser = lock(&self.parser);
+        let before = parser.screen().scrollback();
+        let offset = before.saturating_add_signed(delta);
+        parser.set_scrollback(offset);
+        let after = parser.screen().scrollback();
+        if after != before {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+        after
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        let mut parser = lock(&self.parser);
+        let before = parser.screen().scrollback();
+        if before != 0 {
+            parser.set_scrollback(0);
+            if parser.screen().scrollback() != before {
+                self.generation.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub fn is_finished(&self) -> bool {
+        !self.is_alive()
+    }
+
+    pub fn close(&mut self) -> Result<()> {
+        self.alive.store(false, Ordering::Release);
+        if let Some(stream) = lock(&self.writer).take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TelnetSession {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+// ============================================================================
+// RDP Launcher (`mstsc.exe` + ephemeral `.rdp` + optional `cmdkey`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RdpStatus {
+    Running { pid: u32 },
+    Exited { code: Option<i32> },
+}
+
+pub struct RdpSessionHandle {
+    child: Child,
+    pid: u32,
+    _rdp_file: TempPath,
+    cmdkey_target: Option<String>,
+}
+
+impl RdpSessionHandle {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn status(&mut self) -> Result<RdpStatus> {
+        match self.child.try_wait().context("Query mstsc.exe status")? {
+            None => Ok(RdpStatus::Running { pid: self.pid }),
+            Some(exit) => {
+                self.cleanup_cmdkey();
+                Ok(RdpStatus::Exited { code: exit.code() })
+            }
+        }
+    }
+
+    pub fn is_running(&mut self) -> Result<bool> {
+        Ok(matches!(self.status()?, RdpStatus::Running { .. }))
+    }
+
+    pub fn close(&mut self) -> Result<()> {
+        if self.child.try_wait()?.is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        self.cleanup_cmdkey();
+        Ok(())
+    }
+
+    fn cleanup_cmdkey(&mut self) {
+        if let Some(target) = self.cmdkey_target.take() {
+            let _ = delete_cmdkey(&target);
+        }
+    }
+}
+
+impl Drop for RdpSessionHandle {
+    fn drop(&mut self) {
+        self.cleanup_cmdkey();
+    }
+}
+
+pub(crate) fn build_rdp_file_contents(
+    address: &str,
+    port: u16,
+    username: Option<&str>,
+    domain: Option<&str>,
+) -> Result<String> {
+    ensure!(
+        !address.trim().is_empty()
+            && !address.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "Invalid RDP address"
+    );
+    ensure!(port > 0, "RDP port must be between 1 and 65535");
+    if let Some(user) = username {
+        ensure!(
+            !user.chars().any(char::is_control),
+            "RDP username contains invalid characters"
+        );
+    }
+    if let Some(dom) = domain {
+        ensure!(
+            !dom.chars().any(char::is_control),
+            "RDP domain contains invalid characters"
+        );
+    }
+
+    let endpoint = if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]:{port}")
+    } else {
+        format!("{address}:{port}")
+    };
+
+    let mut content = String::new();
+    content.push_str(&format!("full address:s:{endpoint}\r\n"));
+    content.push_str("screen mode id:i:2\r\n");
+    content.push_str("authentication level:i:2\r\n");
+    content.push_str("negotiate security layer:i:1\r\n");
+    if let Some(user) = username.map(str::trim).filter(|s| !s.is_empty()) {
+        let qualified = match domain.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dom) => format!("{dom}\\{user}"),
+            None => user.to_owned(),
+        };
+        content.push_str(&format!("username:s:{qualified}\r\n"));
+        content.push_str("prompt for credentials:i:0\r\n");
+    } else {
+        content.push_str("prompt for credentials:i:1\r\n");
+    }
+    Ok(content)
+}
+
+pub fn launch_rdp_session(
+    address: &str,
+    port: u16,
+    username: Option<&str>,
+    domain: Option<&str>,
+    password: Option<&AskpassSecret>,
+) -> Result<RdpSessionHandle> {
+    let contents = build_rdp_file_contents(address, port, username, domain)?;
+    let mut rdp_file = tempfile::Builder::new()
+        .prefix("qshell-")
+        .suffix(".rdp")
+        .tempfile()
+        .context("Create temporary .rdp file")?;
+    rdp_file
+        .write_all(contents.as_bytes())
+        .context("Write .rdp configuration")?;
+    rdp_file.flush()?;
+    let rdp_path = rdp_file.into_temp_path();
+
+    let mut cmdkey_target = None;
+    if let Some(secret) = password
+        && let Some(user) = username.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let qualified = match domain.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dom) => format!("{dom}\\{user}"),
+            None => user.to_owned(),
+        };
+        let target = format!("TERMSRV/{}", address.trim());
+        register_cmdkey(&target, &qualified, secret)?;
+        cmdkey_target = Some(target);
+    }
+
+    #[cfg(windows)]
+    let child = Command::new("mstsc.exe")
+        .arg(rdp_path.as_os_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .inspect_err(|_| {
+            if let Some(target) = &cmdkey_target {
+                let _ = delete_cmdkey(target);
+            }
+        })
+        .context("Launch mstsc.exe for RDP session")?;
+
+    #[cfg(not(windows))]
+    let child = {
+        let _ = (&rdp_path, &cmdkey_target);
+        bail!("Native mstsc.exe RDP launch is only supported on Windows");
+    };
+
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        Ok(RdpSessionHandle {
+            child,
+            pid,
+            _rdp_file: rdp_path,
+            cmdkey_target,
+        })
+    }
+}
+
+fn register_cmdkey(target: &str, user: &str, secret: &AskpassSecret) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let pass = std::str::from_utf8(secret.as_bytes())
+            .context("RDP password must be valid UTF-8")?;
+        let mut cmd = Command::new("cmdkey.exe");
+        cmd.arg(format!("/generic:{target}"))
+            .arg(format!("/user:{user}"))
+            .arg(format!("/pass:{pass}"))
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let out = cmd.output().context("Execute cmdkey.exe")?;
+        ensure!(
+            out.status.success(),
+            "cmdkey credential registration failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (target, user, secret);
+        Ok(())
+    }
+}
+
+fn delete_cmdkey(target: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("cmdkey.exe")
+            .arg(format!("/delete:{target}"))
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn telnet_codec_handles_iac_naws_ttype_and_escaped_ff() {
+        let mut codec = TelnetCodec::new();
+        let input = [
+            b'H', b'i', IAC, DO, OPT_NAWS, IAC, DO, OPT_TTYPE, IAC, WILL, OPT_ECHO, IAC, DO, 99,
+            IAC, SB, OPT_TTYPE, TTYPE_SEND, IAC, SE, IAC, IAC, b'!',
+        ];
+        let (payload, replies) = codec.feed(&input, 40, 120);
+        assert_eq!(payload, vec![b'H', b'i', 0xFF, b'!']);
+        assert!(codec.naws_enabled);
+
+        let expected_naws = TelnetCodec::naws_packet(40, 120);
+        let mut expected_replies = vec![IAC, WILL, OPT_NAWS];
+        expected_replies.extend_from_slice(&expected_naws);
+        expected_replies.extend_from_slice(&[IAC, WILL, OPT_TTYPE]);
+        expected_replies.extend_from_slice(&[IAC, DO, OPT_ECHO]);
+        expected_replies.extend_from_slice(&[IAC, WONT, 99]);
+        expected_replies.extend_from_slice(&[IAC, SB, OPT_TTYPE, TTYPE_IS]);
+        expected_replies.extend_from_slice(b"xterm-256color");
+        expected_replies.extend_from_slice(&[IAC, SE]);
+        assert_eq!(replies, expected_replies);
+    }
+
+    #[test]
+    fn telnet_naws_escapes_255_bytes_in_dimensions() {
+        // 255 = 0x00FF -> 0x00, 0xFF, 0xFF
+        let pkt = TelnetCodec::naws_packet(255, 511);
+        assert_eq!(
+            pkt,
+            vec![IAC, SB, OPT_NAWS, 0x01, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, IAC, SE]
+        );
+    }
+
+    #[test]
+    fn telnet_session_roundtrips_loopback_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.write_all(&[IAC, DO, OPT_NAWS]).unwrap();
+            sock.write_all(b"Welcome\r\n").unwrap();
+            sock.flush().unwrap();
+            let mut buf = [0u8; 64];
+            let n = sock.read(&mut buf).unwrap();
+            assert!(buf[..n].windows(3).any(|w| w == [IAC, WILL, OPT_NAWS]));
+            // Hold connection briefly so client reads "Welcome"
+            thread::sleep(Duration::from_millis(80));
+        });
+
+        let mut session = TelnetSession::connect("127.0.0.1", addr.port(), 24, 80, 100).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !session.contents().contains("Welcome") {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(session.is_alive());
+        let raw = session.take_raw_output();
+        assert!(String::from_utf8_lossy(&raw).contains("Welcome"));
+        session.resize(30, 100).unwrap();
+        assert_eq!(session.snapshot().size(), (30, 100));
+        session.close().unwrap();
+        assert!(!session.is_alive());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn serial_params_validation_and_port_listing_do_not_panic() {
+        let ports = list_serial_ports();
+        // Should cleanly return Vec<String> even on machines with zero COM ports.
+        assert!(ports.iter().all(|p| !p.is_empty()));
+
+        let invalid = SerialParams {
+            port: "../COM1".into(),
+            ..SerialParams::default()
+        };
+        assert!(invalid.validate().is_err());
+
+        let valid = SerialParams {
+            port: "COM3".into(),
+            ..SerialParams::default()
+        };
+        assert!(valid.validate().is_ok());
+    }
+
+    #[test]
+    fn rdp_file_generation_formats_domain_user_and_rejects_injection() {
+        let rdp = build_rdp_file_contents("10.0.0.5", 3389, Some("alice"), Some("CORP")).unwrap();
+        assert!(rdp.contains("full address:s:10.0.0.5:3389\r\n"));
+        assert!(rdp.contains("username:s:CORP\\alice\r\n"));
+        assert!(rdp.contains("prompt for credentials:i:0\r\n"));
+
+        assert!(build_rdp_file_contents("bad\nhost", 3389, None, None).is_err());
+        assert!(build_rdp_file_contents("10.0.0.5", 0, None, None).is_err());
+        assert!(build_rdp_file_contents("10.0.0.5", 3389, Some("a\nb"), None).is_err());
+    }
+}

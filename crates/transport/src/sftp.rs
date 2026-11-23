@@ -1,5 +1,6 @@
-use crate::args::{Mode, connection_args, jump_policy};
-use crate::process::{Capture, OwnedChild, batch_command};
+use crate::args::{Mode, connection_args_with_options, jump_policy_with_askpass};
+use crate::askpass::AskpassSecret;
+use crate::process::{Capture, OwnedChild, batch_command_with_askpass};
 use anyhow::{Context, Result, bail, ensure};
 use core_model::Host;
 use std::collections::HashSet;
@@ -21,7 +22,7 @@ pub struct RemoteEntry {
     pub size: Option<u64>,
 }
 
-/// Blocking OpenSSH SFTP batch client for key/agent authentication only.
+/// Blocking OpenSSH SFTP batch client (key/agent or ephemeral askpass).
 /// Each operation uses a fresh process and a 15s connect timeout; metadata
 /// calls use `metadata_timeout` while transfers monitor I/O progress with
 /// `stall_timeout` and `max_transfer_duration`. Use on a UI worker thread. No shell is used.
@@ -29,6 +30,7 @@ pub struct RemoteEntry {
 pub struct SftpClient {
     host: Host,
     options: crate::SshOptions,
+    askpass: Option<AskpassSecret>,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     metadata_timeout: Duration,
     stall_timeout: Duration,
@@ -43,6 +45,7 @@ enum RunPolicy<'a> {
         stall_timeout: Duration,
         max_duration: Duration,
         watch_file: Option<&'a Path>,
+        max_watch_bytes: Option<u64>,
     },
 }
 
@@ -81,24 +84,24 @@ impl<'a> TransferProgress<'a> {
         stderr: &Capture,
     ) -> Duration {
         let mut progressed = false;
-        if let Some(io) = child.io_bytes() {
-            if io > self.last_io {
-                self.last_io = io;
-                progressed = true;
-            }
+        if let Some(io) = child.io_bytes()
+            && io > self.last_io
+        {
+            self.last_io = io;
+            progressed = true;
         }
         let pipe = stdout.total_bytes().saturating_add(stderr.total_bytes());
         if pipe > self.last_pipe {
             self.last_pipe = pipe;
             progressed = true;
         }
-        if let Some(path) = self.watch_file {
-            if let Ok(meta) = std::fs::metadata(path) {
-                let len = meta.len();
-                if len > self.last_file_size {
-                    self.last_file_size = len;
-                    progressed = true;
-                }
+        if let Some(path) = self.watch_file
+            && let Ok(meta) = std::fs::metadata(path)
+        {
+            let len = meta.len();
+            if len > self.last_file_size {
+                self.last_file_size = len;
+                progressed = true;
             }
         }
         if progressed {
@@ -113,11 +116,22 @@ impl SftpClient {
         Self {
             host,
             options,
+            askpass: None,
             cancel: None,
             metadata_timeout: DEFAULT_METADATA_TIMEOUT,
             stall_timeout: DEFAULT_STALL_TIMEOUT,
             max_transfer_duration: DEFAULT_MAX_TRANSFER_DURATION,
         }
+    }
+
+    pub fn with_askpass(mut self, secret: AskpassSecret) -> Self {
+        self.askpass = Some(secret);
+        self
+    }
+
+    pub fn with_optional_askpass(mut self, secret: Option<AskpassSecret>) -> Self {
+        self.askpass = secret;
+        self
     }
 
     /// The flag is polled while the owned subprocess runs; setting it stops
@@ -283,6 +297,61 @@ impl SftpClient {
         Ok(())
     }
 
+    /// Reads a remote UTF-8 text file up to `max_bytes`, rejecting oversized or binary files.
+    pub fn read_text_file(&self, remote_path: &str, max_bytes: usize) -> Result<String> {
+        ensure!(max_bytes > 0, "max_bytes must be greater than zero");
+        let remote = remote_operand(remote_path, true)?;
+        if self.is_cancelled() {
+            bail!("SFTP operation cancelled");
+        }
+        let temp_path = tempfile::Builder::new()
+            .prefix(".qshell-edit-read-")
+            .suffix(".tmp")
+            .tempfile()
+            .context("Create temporary text-editor file")?
+            .into_temp_path();
+        let local_target = local_operand(&temp_path, false)?;
+        if let Err(error) = self.run_with_policy(
+            &[format!("get {remote} {local_target}")],
+            RunPolicy::Transfer {
+                stall_timeout: self.stall_timeout,
+                max_duration: self.max_transfer_duration,
+                watch_file: Some(temp_path.as_ref()),
+                max_watch_bytes: Some(max_bytes as u64),
+            },
+        ) {
+            let _ = temp_path.close();
+            return Err(error);
+        }
+        let len = std::fs::metadata(&temp_path)
+            .context("Stat downloaded text file")?
+            .len();
+        ensure!(
+            len <= max_bytes as u64,
+            "Remote file size ({len} bytes) exceeds editor limit ({max_bytes} bytes)"
+        );
+        let bytes = std::fs::read(&temp_path).context("Read temporary text file")?;
+        let _ = temp_path.close();
+        validate_text_payload(&bytes, max_bytes)
+    }
+
+    /// Writes UTF-8 text content to a remote file via a local temp file upload.
+    pub fn write_text_file(&self, remote_path: &str, content: &str) -> Result<()> {
+        let _ = remote_operand(remote_path, false)?;
+        let mut temp = tempfile::Builder::new()
+            .prefix(".qshell-edit-write-")
+            .suffix(".tmp")
+            .tempfile()
+            .context("Create temporary upload file")?;
+        temp.write_all(content.as_bytes())
+            .context("Write temporary text content")?;
+        temp.flush().context("Flush temporary text file")?;
+        let temp_path = temp.into_temp_path();
+        let result = self.upload(&temp_path, remote_path);
+        let _ = temp_path.close();
+        result
+    }
+
     fn is_cancelled(&self) -> bool {
         self.cancel
             .as_ref()
@@ -305,6 +374,7 @@ impl SftpClient {
                 stall_timeout: self.stall_timeout,
                 max_duration: self.max_transfer_duration,
                 watch_file,
+                max_watch_bytes: None,
             },
         )
     }
@@ -322,10 +392,18 @@ impl SftpClient {
             batch.push_str(command);
             batch.push('\n');
         }
-        let _policy = jump_policy(&self.host, Mode::Sftp, &self.options)?;
-        let mut args = connection_args(&self.host, Mode::Sftp, _policy.as_deref())?;
+        let askpass_enabled = self.askpass.is_some();
+        let _policy =
+            jump_policy_with_askpass(&self.host, Mode::Sftp, &self.options, askpass_enabled)?;
+        let mut args = connection_args_with_options(
+            &self.host,
+            Mode::Sftp,
+            _policy.as_deref(),
+            askpass_enabled,
+        )?;
         self.options.apply(&mut args)?;
-        let mut command = batch_command("sftp");
+        let (mut command, _askpass_session) =
+            batch_command_with_askpass("sftp", self.askpass.as_ref())?;
         command
             .args(args)
             .stdin(Stdio::piped())
@@ -372,13 +450,12 @@ impl SftpClient {
                 child.stop().context("Stop cancelled SFTP process")?;
                 bail!("SFTP operation cancelled");
             }
-            let status = child.poll()?;
-            if status.is_some()
+            if let Some(exit_status) = child.poll()?
                 && stdout.is_finished()
                 && stderr.is_finished()
                 && writer.is_finished()
             {
-                break status.unwrap();
+                break exit_status;
             }
             if stdout.truncated() {
                 child.stop()?;
@@ -399,10 +476,22 @@ impl SftpClient {
                     RunPolicy::Transfer {
                         stall_timeout,
                         max_duration,
-                        ..
+                        watch_file,
+                        max_watch_bytes,
                     },
                     Some(tracker),
                 ) => {
+                    if let (Some(path), Some(limit)) = (watch_file, max_watch_bytes)
+                        && let Ok(meta) = std::fs::metadata(path)
+                        && meta.len() > *limit
+                    {
+                        child.stop().context("Stop oversized SFTP download")?;
+                        bail!(
+                            "Remote file exceeded editor size limit ({} > {} bytes)",
+                            meta.len(),
+                            limit
+                        );
+                    }
                     if tracker.elapsed_without_progress(&child, &stdout, &stderr) >= *stall_timeout
                     {
                         child.stop().context("Stop stalled SFTP process")?;
@@ -451,6 +540,21 @@ impl SftpClient {
         );
         stdout.finish()
     }
+}
+
+pub(crate) fn validate_text_payload(bytes: &[u8], max_bytes: usize) -> Result<String> {
+    ensure!(
+        bytes.len() <= max_bytes,
+        "Remote file size ({} bytes) exceeds editor limit ({max_bytes} bytes)",
+        bytes.len()
+    );
+    ensure!(
+        !bytes.contains(&0),
+        "Cannot open binary file containing NUL bytes in text editor"
+    );
+    let text = std::str::from_utf8(bytes)
+        .context("Cannot open non-UTF-8 binary file in text editor")?;
+    Ok(text.to_owned())
 }
 
 // Unquoted one-character classes protect braces without Windows path backslashes.
@@ -517,10 +621,11 @@ fn parse_listing(output: &str) -> Result<Vec<RemoteEntry>> {
         {
             continue;
         }
-        if let Some(total) = line.strip_prefix("total ") {
-            if !total.is_empty() && total.bytes().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
+        if let Some(total) = line.strip_prefix("total ")
+            && !total.is_empty()
+            && total.bytes().all(|c| c.is_ascii_digit())
+        {
+            continue;
         }
         let entry = parse_entry(line).with_context(|| {
             format!(
@@ -567,11 +672,11 @@ fn parse_entry(line: &str) -> Result<RemoteEntry> {
     );
     // Windows OpenSSH masks unsupported group/other permission bits.
     let permission_end = if &mode[4..10] == b"******" { 4 } else { 10 };
-    for i in 1..permission_end {
+    for (i, &ch) in mode.iter().enumerate().take(permission_end).skip(1) {
         let valid = match (i - 1) % 3 {
-            0 => matches!(mode[i], b'r' | b'-'),
-            1 => matches!(mode[i], b'w' | b'-'),
-            _ => matches!(mode[i], b'x' | b's' | b'S' | b't' | b'T' | b'-'),
+            0 => matches!(ch, b'r' | b'-'),
+            1 => matches!(ch, b'w' | b'-'),
+            _ => matches!(ch, b'x' | b's' | b'S' | b't' | b'T' | b'-'),
         };
         ensure!(valid, "Invalid permission bits");
     }
@@ -796,5 +901,22 @@ mod tests {
             })
             .collect();
         assert!(parts.is_empty());
+    }
+
+    #[test]
+    fn text_editor_payload_rejects_binary_non_utf8_and_oversized_files() {
+        assert_eq!(validate_text_payload(b"hello\nworld", 64).unwrap(), "hello\nworld");
+        assert!(validate_text_payload(b"hello\0world", 64).is_err());
+        assert!(validate_text_payload(&[0xFF, 0xFE, 0x00], 64).is_err());
+        assert!(validate_text_payload(b"too long", 4).is_err());
+
+        let host = Host {
+            address: "127.0.0.1".into(),
+            ..Host::default()
+        };
+        let client = SftpClient::new(host, crate::SshOptions::default());
+        assert!(client.read_text_file("/etc/hosts", 0).is_err());
+        assert!(client.read_text_file("", 1024).is_err());
+        assert!(client.write_text_file("bad\npath", "hi").is_err());
     }
 }

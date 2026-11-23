@@ -1,3 +1,4 @@
+use crate::askpass::{AskpassSecret, AskpassSession};
 use anyhow::{Context, Result, ensure};
 use std::io::{ErrorKind, Read};
 use std::process::{Child, Command, ExitStatus};
@@ -19,6 +20,22 @@ pub(crate) fn batch_command(program: &str) -> Command {
         .env("LC_TIME", "C")
         .env("LC_MESSAGES", "C");
     command
+}
+
+pub(crate) fn batch_command_with_askpass(
+    program: &str,
+    askpass: Option<&AskpassSecret>,
+) -> Result<(Command, Option<AskpassSession>)> {
+    let mut command = batch_command(program);
+    let session = match askpass {
+        Some(secret) => {
+            let session = AskpassSession::start(secret)?;
+            session.apply_to_command(&mut command);
+            Some(session)
+        }
+        None => None,
+    };
+    Ok((command, session))
 }
 
 /// Sole owner: never hand a child/kill handle to a reader or timeout thread.
