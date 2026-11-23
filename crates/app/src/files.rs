@@ -1067,6 +1067,7 @@ mod tests {
             identity_file: Some(PathBuf::from("C:\\keys\\id_ed25519")),
             jump_host: Some("jump@bastion:22".into()),
             favorite: false,
+            ..Host::default()
         }
     }
 

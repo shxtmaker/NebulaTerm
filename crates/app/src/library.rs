@@ -203,6 +203,7 @@ impl LibraryEditor {
                     } else {
                         port_number(&value(port, cx), "Target port")?
                     },
+                    ..PortForward::default()
                 };
                 forward.validate()?;
                 Ok(LibraryItem::Forward(forward))
