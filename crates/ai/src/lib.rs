@@ -1,28 +1,31 @@
-//! Diagnosis-only Qoder CLI integration. Nothing returned by the model is executed.
+//! Diagnosis-only multi-CLI AI integration. Nothing returned by the model is executed.
 //!
-//! Use a dedicated, application-owned isolation root. Configuration and working
-//! directories are separate (`config` and `work`); this is NOT an OS sandbox.
-//! The user must log in separately with `qodercli --config-dir PATH login`, where
-//! PATH is `<isolation_root>/config`. This crate never reads or copies credentials
-//! from the user's normal Qoder configuration. Do not install hooks/plugins or put
-//! project files in this dedicated root. Only run a trusted native CLI executable.
+//! Supports auto-discovery and selection across installed AI CLIs (`qodercli`, `claude`,
+//! `codex`, `gemini`, `opencode`, `aider`, `copilot`, `gh`) as well as user-specified
+//! custom CLI executables via [`discover_installed_clis`], [`validate_cli_executable`],
+//! and [`resolve_cli_selection`].
+//!
+//! Uses a dedicated, application-owned isolation root (`config` and `work` directories);
+//! this is NOT an OS sandbox. Never passes prompt contents through shell interpolation.
 //!
 //! `probe` and `start` perform bounded blocking setup; call them off the UI thread.
-//! Then poll `AiJob::try_recv` without blocking. Drain events even after
-//! `AiJob::is_finished` becomes true. `Finished` is emitted exactly once, after
-//! process cleanup, and cancellation is never reported as success.
+//! Then poll [`AiJob::try_recv`] without blocking. Drain events even after
+//! [`AiJob::is_finished`] becomes true. [`AiEvent::Finished`] is emitted exactly once,
+//! after process cleanup, and cancellation is never reported as success.
 //!
 //! Context redaction is heuristic: the user MUST review what will be sent, including
-//! the question, before starting a job. Tool restrictions and prompt instructions
-//! are defense in depth, not a security boundary against an untrusted executable.
+//! the question, before starting a job.
 
 mod client;
+mod discovery;
 mod process;
 mod prompt;
 mod protocol;
 
-pub use client::{
-    AiJob, PINNED_QODER_ARCHIVE_SHA256, QoderClient, resolve_controlled_qoder_cli, sha256_file,
+pub use client::{AiClient, AiJob, PromptDeliveryMode, QoderClient};
+pub use discovery::{
+    CliAdapterKind, DetectedCli, discover_installed_clis, discover_installed_clis_with_data_dir,
+    resolve_cli_selection, resolve_controlled_qoder_cli, sha256_file, validate_cli_executable,
 };
 pub use prompt::{assemble_prompt, redact_context};
 
