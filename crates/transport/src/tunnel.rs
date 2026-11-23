@@ -94,12 +94,30 @@ impl Drop for Tunnel {
     }
 }
 
-/// Transport-level port forward binding configuration until `core_model::PortForward`
-/// exposes `auto_start` directly.
+/// Port forward binding configuration aligned with `core_model::PortForward.auto_start`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TunnelBinding {
     pub forward: PortForward,
     pub auto_start: bool,
+}
+
+impl From<PortForward> for TunnelBinding {
+    fn from(forward: PortForward) -> Self {
+        let auto_start = forward.auto_start;
+        Self {
+            forward,
+            auto_start,
+        }
+    }
+}
+
+impl From<&PortForward> for TunnelBinding {
+    fn from(forward: &PortForward) -> Self {
+        Self {
+            forward: forward.clone(),
+            auto_start: forward.auto_start,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +205,26 @@ impl TunnelManager {
             }
             let id = binding.forward.id.clone();
             let res = self.start_tunnel(host, &binding.forward, options, askpass);
+            results.push((id, res));
+        }
+        results
+    }
+
+    /// Starts all `core_model::PortForward` entries belonging to `host.id` with `auto_start = true`.
+    pub fn start_auto_tunnels(
+        &mut self,
+        host: &Host,
+        forwards: &[PortForward],
+        options: &crate::SshOptions,
+        askpass: Option<&AskpassSecret>,
+    ) -> Vec<(String, Result<()>)> {
+        let mut results = Vec::new();
+        for forward in forwards {
+            if !forward.auto_start || forward.host_id != host.id {
+                continue;
+            }
+            let id = forward.id.clone();
+            let res = self.start_tunnel(host, forward, options, askpass);
             results.push((id, res));
         }
         results
@@ -281,7 +319,7 @@ mod tests {
     use super::*;
     use core_model::ForwardKind;
 
-    fn sample_forward(id: &str, host_id: &str) -> PortForward {
+    fn sample_forward(id: &str, host_id: &str, auto_start: bool) -> PortForward {
         PortForward {
             id: id.into(),
             name: format!("fwd-{id}"),
@@ -290,25 +328,18 @@ mod tests {
             bind_port: 8080,
             target_address: "127.0.0.1".into(),
             target_port: 80,
+            auto_start,
         }
     }
 
     #[test]
     fn tunnel_binding_filters_by_host_id_and_auto_start() {
-        let bindings = vec![
-            TunnelBinding {
-                forward: sample_forward("f1", "host-a"),
-                auto_start: true,
-            },
-            TunnelBinding {
-                forward: sample_forward("f2", "host-a"),
-                auto_start: false,
-            },
-            TunnelBinding {
-                forward: sample_forward("f3", "host-b"),
-                auto_start: true,
-            },
+        let forwards = vec![
+            sample_forward("f1", "host-a", true),
+            sample_forward("f2", "host-a", false),
+            sample_forward("f3", "host-b", true),
         ];
+        let bindings: Vec<TunnelBinding> = forwards.iter().map(TunnelBinding::from).collect();
         assert_eq!(
             TunnelManager::bound_forward_ids_for_host("host-a", &bindings),
             vec!["f1"]
@@ -334,6 +365,11 @@ mod tests {
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].0, "f1");
         assert!(res[0].1.is_err());
+
+        let res_auto = mgr.start_auto_tunnels(&bad_host, &forwards, &crate::SshOptions::default(), None);
+        assert_eq!(res_auto.len(), 1);
+        assert_eq!(res_auto[0].0, "f1");
+        assert!(res_auto[0].1.is_err());
 
         bad_host.id = "host-c".into();
         let res_empty =

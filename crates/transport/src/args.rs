@@ -480,6 +480,7 @@ mod tests {
             bind_port: 8080,
             target_address: "::1".into(),
             target_port: 80,
+            auto_start: false,
         };
         for (kind, flag, spec) in [
             (ForwardKind::Local, "-L", "127.0.0.1:8080:[::1]:80"),

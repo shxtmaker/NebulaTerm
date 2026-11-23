@@ -158,6 +158,7 @@ impl TestContext {
             bind_port: port,
             target_address: "127.0.0.1".into(),
             target_port: self.echo_port,
+            auto_start: false,
         }
     }
 }

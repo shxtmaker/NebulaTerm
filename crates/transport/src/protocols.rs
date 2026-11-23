@@ -87,6 +87,28 @@ impl Default for SerialParams {
 }
 
 impl SerialParams {
+    pub fn from_core(config: &core_model::SerialConfig) -> Self {
+        Self {
+            port: config.port.clone(),
+            baud_rate: config.baud_rate,
+            data_bits: config.data_bits,
+            stop_bits: match config.stop_bits {
+                2 => SerialStopBits::Two,
+                _ => SerialStopBits::One,
+            },
+            parity: match config.parity {
+                core_model::SerialParity::None => SerialParity::None,
+                core_model::SerialParity::Odd => SerialParity::Odd,
+                core_model::SerialParity::Even => SerialParity::Even,
+            },
+            flow_control: match config.flow_control {
+                core_model::SerialFlowControl::None => SerialFlowControl::None,
+                core_model::SerialFlowControl::Hardware => SerialFlowControl::Hardware,
+                core_model::SerialFlowControl::Software => SerialFlowControl::Software,
+            },
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         let trimmed = self.port.trim();
         ensure!(!trimmed.is_empty(), "Serial port name is required");
