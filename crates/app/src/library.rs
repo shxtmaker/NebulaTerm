@@ -1,6 +1,7 @@
 use anyhow::{Result, bail, ensure};
 use core_model::{
-    ForwardKind, KeyReference, PortForward, Preferences, Snippet, validate_key, validate_snippet,
+    ForwardKind, HostProtocol, KeyReference, PortForward, Preferences, Snippet,
+    i18n::tr_code, validate_key, validate_snippet,
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputState};
@@ -36,6 +37,7 @@ enum LibraryForm {
         bind: Entity<InputState>,
         target: Entity<InputState>,
         port: Entity<InputState>,
+        auto_start: bool,
     },
     Delete {
         name: String,
@@ -116,6 +118,15 @@ fn parse_preferences(
     })
 }
 
+#[allow(dead_code)] // Called by auto_bound_forwards_for_host (Wave 2B) and unit tests
+fn auto_start_forwards_for_host(forwards: &[PortForward], host_id: &str) -> Vec<PortForward> {
+    forwards
+        .iter()
+        .filter(|forward| forward.auto_start && forward.host_id == host_id)
+        .cloned()
+        .collect()
+}
+
 fn kind_label(kind: ForwardKind) -> &'static str {
     match kind {
         ForwardKind::Local => "Local",
@@ -186,6 +197,7 @@ impl LibraryEditor {
                 bind,
                 target,
                 port,
+                auto_start,
             } => {
                 let forward = PortForward {
                     id,
@@ -203,7 +215,7 @@ impl LibraryEditor {
                     } else {
                         port_number(&value(port, cx), "Target port")?
                     },
-                    ..PortForward::default()
+                    auto_start: *auto_start,
                 };
                 forward.validate()?;
                 Ok(LibraryItem::Forward(forward))
@@ -326,6 +338,7 @@ impl Workspace {
                         window,
                         cx,
                     ),
+                    auto_start: item.is_some_and(|item| item.auto_start),
                 }
             }
             _ => return,
@@ -356,6 +369,10 @@ impl Workspace {
                     .iter()
                     .find(|host| host.id == forward.host_id)
                     .ok_or_else(|| anyhow::anyhow!("Choose one of the saved SSH hosts."))?;
+                ensure!(
+                    host.protocol == HostProtocol::Ssh,
+                    "Port forwarding requires an SSH host."
+                );
                 host.validate()?;
             }
             Ok(item)
@@ -493,6 +510,145 @@ impl Workspace {
         }
     }
 
+    #[allow(dead_code)] // Wave 2B shell.rs auto-tunnel integration
+    pub fn auto_bound_forwards_for_host(&self, host_id: &str) -> Vec<PortForward> {
+        auto_start_forwards_for_host(&self.data.forwards, host_id)
+    }
+
+    /// 启动绑定到指定 SSH 主机且开启 `auto_start` 的端口转发隧道（供会话建立时调用）。
+    #[allow(dead_code)] // Wave 2B shell.rs auto-tunnel integration
+    pub fn start_auto_tunnels_for_host(
+        &mut self,
+        host: &core_model::Host,
+        cx: &mut Context<Self>,
+    ) {
+        if host.protocol != HostProtocol::Ssh {
+            return;
+        }
+        let forwards = self.auto_bound_forwards_for_host(&host.id);
+        if forwards.is_empty() {
+            return;
+        }
+        let askpass = match self.host_askpass(host) {
+            Ok(secret) => secret,
+            Err(error) => {
+                self.message(
+                    format!("Auto-start tunnels skipped; failed to load credentials: {error:#}"),
+                    true,
+                    cx,
+                );
+                return;
+            }
+        };
+        let options = self.transport_options();
+        let mut started = 0usize;
+        let mut failures = Vec::new();
+
+        for forward in forwards {
+            if self.tunnels.contains_key(&forward.id) {
+                continue;
+            }
+            let result = ssh_transport::Tunnel::start_with_askpass(
+                host,
+                &forward,
+                &options,
+                askpass.as_ref(),
+            )
+            .and_then(|mut tunnel| {
+                ensure!(
+                    tunnel.is_running()?,
+                    "The forwarding process exited during startup: {}",
+                    tunnel.output()
+                );
+                Ok(tunnel)
+            });
+            match result {
+                Ok(tunnel) => {
+                    self.tunnels.insert(forward.id.clone(), tunnel);
+                    self.record(
+                        Some(host.id.clone()),
+                        "forward.auto_start",
+                        &forward.id,
+                        "process started on SSH connect",
+                    );
+                    started += 1;
+                }
+                Err(error) => {
+                    self.record(
+                        Some(host.id.clone()),
+                        "forward.auto_start",
+                        &forward.id,
+                        "failed",
+                    );
+                    failures.push(format!("{}: {}", forward.name, qoder_ai::redact_context(&format!("{error:#}"))));
+                }
+            }
+        }
+
+        if !failures.is_empty() {
+            self.message(
+                format!("Auto-start tunnel error: {}", failures.join("; ")),
+                true,
+                cx,
+            );
+        } else if started > 0 {
+            self.message(
+                format!("Started {started} auto-bound tunnel(s) for {}.", host.label),
+                false,
+                cx,
+            );
+        }
+    }
+
+    /// 当主机的最后一个活跃会话关闭时，停止其 `auto_start` 绑定隧道。
+    #[allow(dead_code)] // Wave 2B shell.rs auto-tunnel integration
+    pub fn stop_auto_tunnels_for_host(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        let still_open = self
+            .sessions
+            .iter()
+            .any(|tab| tab.host.as_ref().is_some_and(|h| h.id == host_id));
+        if still_open {
+            return;
+        }
+        let ids: Vec<String> = self
+            .data
+            .forwards
+            .iter()
+            .filter(|f| f.host_id == host_id && f.auto_start)
+            .map(|f| f.id.clone())
+            .collect();
+        for id in ids {
+            if let Some(mut tunnel) = self.tunnels.remove(&id) {
+                if let Err(error) = tunnel.stop() {
+                    self.tunnels.insert(id, tunnel);
+                    self.message(
+                        format!("Could not stop auto-bound tunnel: {error:#}"),
+                        true,
+                        cx,
+                    );
+                } else {
+                    self.record(
+                        Some(host_id.to_owned()),
+                        "forward.auto_stop",
+                        &id,
+                        "stopped on SSH disconnect",
+                    );
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    #[allow(dead_code)] // Wave 2B shell.rs shutdown integration
+    pub fn stop_all_tunnels(&mut self) {
+        let ids: Vec<String> = self.tunnels.keys().cloned().collect();
+        for id in ids {
+            if let Some(mut tunnel) = self.tunnels.remove(&id) {
+                let _ = tunnel.stop();
+            }
+        }
+    }
+
     fn start_library_tunnel(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.tunnels.contains_key(id) {
             self.message(
@@ -525,17 +681,33 @@ impl Workspace {
             );
             return;
         };
+        let askpass = match self.host_askpass(&host) {
+            Ok(secret) => secret,
+            Err(error) => {
+                self.message(
+                    format!("Could not load saved password for tunnel: {error:#}"),
+                    true,
+                    cx,
+                );
+                return;
+            }
+        };
         // Transport only validates and spawns here; it never waits for SSH authentication.
         // is_running is a process check, not proof of authentication or listener readiness.
-        let result = ssh_transport::Tunnel::start(&host, &forward, &self.transport_options())
-            .and_then(|mut tunnel| {
-                ensure!(
-                    tunnel.is_running()?,
-                    "The forwarding process exited during startup: {}",
-                    tunnel.output()
-                );
-                Ok(tunnel)
-            });
+        let result = ssh_transport::Tunnel::start_with_askpass(
+            &host,
+            &forward,
+            &self.transport_options(),
+            askpass.as_ref(),
+        )
+        .and_then(|mut tunnel| {
+            ensure!(
+                tunnel.is_running()?,
+                "The forwarding process exited during startup: {}",
+                tunnel.output()
+            );
+            Ok(tunnel)
+        });
         match result {
             Ok(tunnel) => {
                 self.tunnels.insert(id.to_owned(), tunnel);
@@ -709,7 +881,16 @@ impl Workspace {
                 bind,
                 target,
                 port,
+                auto_start,
             } => {
+                let lang = &self.data.preferences.language;
+                let selected_host_id = host.read(cx).value();
+                let ssh_hosts: Vec<_> = self
+                    .data
+                    .hosts
+                    .iter()
+                    .filter(|choice| choice.protocol == HostProtocol::Ssh)
+                    .collect();
                 body = body
                     .child(field("FORWARD NAME", name))
                     .child(field("SSH HOST ID", host))
@@ -721,11 +902,12 @@ impl Workspace {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .when(self.data.hosts.is_empty(), |body| {
-                                body.child(hint("No saved hosts. Add an SSH host in Hosts first."))
+                            .when(ssh_hosts.is_empty(), |body| {
+                                body.child(hint("No saved SSH hosts. Add an SSH host in Hosts first."))
                             })
-                            .children(self.data.hosts.iter().enumerate().map(|(index, choice)| {
+                            .children(ssh_hosts.into_iter().enumerate().map(|(index, choice)| {
                                 let id = choice.id.clone();
+                                let selected = selected_host_id.as_ref().trim() == choice.id;
                                 button(
                                     ("forward-host-choice", index),
                                     format!(
@@ -736,6 +918,11 @@ impl Workspace {
                                     ),
                                 )
                                 .justify_start()
+                                .when(selected, |b| {
+                                    b.bg(theme::elevated())
+                                        .border_color(theme::accent())
+                                        .text_color(theme::accent())
+                                })
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
                                         if let Some(LibraryEditor {
@@ -786,14 +973,52 @@ impl Workspace {
                             }),
                         ),
                     )
-                    .child(field("LOOPBACK BIND PORT (1–65535)", bind));
+                    .child(field(tr_code(lang, "tunnel.bind_port"), bind));
                 body = if *kind == ForwardKind::Dynamic {
                     body.child(hint("Creates a local SOCKS proxy on 127.0.0.1. No fixed destination is required."))
                 } else {
-                    body.child(field("TARGET HOST / IP", target)).child(field("TARGET PORT (1–65535)", port))
+                    body.child(field(tr_code(lang, "tunnel.target_address"), target))
+                        .child(field(tr_code(lang, "tunnel.target_port"), port))
                         .child(hint(if *kind == ForwardKind::Local { "Local listener → destination reached from the SSH server." } else { "Remote listener → destination reached from this computer. Server GatewayPorts policy can override the requested loopback binding." }))
                 };
-                body = body.child(hint("Save creates a definition only. Start uses strict host-key checks and non-interactive authentication; establish trust and configure your key or agent first."));
+                body = body
+                    .child(
+                        button(
+                            "toggle-forward-auto-start",
+                            format!(
+                                "{} {}",
+                                if *auto_start { "☑" } else { "☐" },
+                                tr_code(lang, "tunnel.auto_start")
+                            ),
+                        )
+                        .justify_start()
+                        .bg(if *auto_start {
+                            theme::elevated()
+                        } else {
+                            theme::panel()
+                        })
+                        .border_color(if *auto_start {
+                            theme::accent()
+                        } else {
+                            theme::border()
+                        })
+                        .text_color(if *auto_start {
+                            theme::accent()
+                        } else {
+                            theme::muted()
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(LibraryEditor {
+                                form: LibraryForm::Forward { auto_start, .. },
+                                ..
+                            }) = &mut this.library_editor
+                            {
+                                *auto_start = !*auto_start;
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(hint("Save creates a definition only. When enabled, Auto-start launches this tunnel automatically when the bound SSH host connects."));
             }
             LibraryForm::Delete { name } => {
                 body = body.child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
@@ -968,26 +1193,39 @@ impl Workspace {
             }))
             .when(self.data.forwards.is_empty(), |body| body.child(empty("Private access, on demand", "Save a local, remote, or dynamic SOCKS forwarding definition, then explicitly start it when needed.")))
             .children(self.data.forwards.iter().enumerate().map(|(index, forward)| {
+                let lang = &self.data.preferences.language;
                 let owned = self.tunnels.contains_key(&forward.id);
                 let running = states.get(&forward.id).copied().unwrap_or(false);
                 let host = self.data.hosts.iter().find(|host| host.id == forward.host_id);
-                let host_label = host.map(|host| format!("{} · {}:{}", host.label, host.destination(), host.port)).unwrap_or_else(|| format!("Missing SSH host · {}", forward.host_id));
+                let host_label = host
+                    .map(|host| format!("SSH host: {} · {}:{}", host.label, host.destination(), host.port))
+                    .unwrap_or_else(|| format!("Missing SSH host · {}", forward.host_id));
                 let target = if forward.kind == ForwardKind::Dynamic { "SOCKS proxy".into() } else { format!("{}:{}", forward.target_address, forward.target_port) };
                 let edit_id = forward.id.clone();
                 let delete_id = forward.id.clone();
                 let toggle_id = forward.id.clone();
                 let name = forward.name.clone();
+                let status_label = if running {
+                    tr_code(lang, "tunnel.running")
+                } else if owned {
+                    "STATE UNKNOWN"
+                } else {
+                    tr_code(lang, "tunnel.stopped")
+                };
                 card().child(div().flex().flex_wrap().items_center().gap_3()
                     .child(badge(kind_label(forward.kind), theme::accent()))
                     .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(forward.name.clone()))
-                    .child(badge(if running { "PROCESS RUNNING" } else if owned { "STATE UNKNOWN" } else { "STOPPED" }, if owned { theme::amber() } else { theme::muted() })))
+                    .when(forward.auto_start, |row| {
+                        row.child(badge(tr_code(lang, "tunnel.auto_start"), theme::green()))
+                    })
+                    .child(badge(status_label, if running { theme::green() } else if owned { theme::amber() } else { theme::muted() })))
                     .child(hint(host_label))
                     .child(div().font_family("Consolas").child(format!("127.0.0.1:{}  →  {target}", forward.bind_port)))
                     .when(owned, |body| body.child(hint(if running { "Authentication / listener readiness is not verified." } else { "Status check and stop failed. Ownership retained; retry Stop before restarting." })))
                     .child(div().flex().flex_wrap().gap_2().justify_end()
-                        .child(button(("edit-forward", index), "Edit").on_click(cx.listener(move |this, _, window, cx| this.open_library_editor(Page::Forwards, Some(edit_id.clone()), window, cx))))
-                        .child(button(("delete-forward", index), "Remove").text_color(theme::red()).on_click(cx.listener(move |this, _, _, cx| this.request_library_delete(Page::Forwards, delete_id.clone(), name.clone(), cx))))
-                        .child(primary(("toggle-forward", index), if owned { "Stop process" } else { "Start process" }).on_click(cx.listener(move |this, _, _, cx| {
+                        .child(button(("edit-forward", index), tr_code(lang, "common.edit")).on_click(cx.listener(move |this, _, window, cx| this.open_library_editor(Page::Forwards, Some(edit_id.clone()), window, cx))))
+                        .child(button(("delete-forward", index), tr_code(lang, "common.delete")).text_color(theme::red()).on_click(cx.listener(move |this, _, _, cx| this.request_library_delete(Page::Forwards, delete_id.clone(), name.clone(), cx))))
+                        .child(primary(("toggle-forward", index), if owned { tr_code(lang, "tunnel.stop") } else { tr_code(lang, "tunnel.start") }).on_click(cx.listener(move |this, _, _, cx| {
                             if this.tunnels.contains_key(&toggle_id) { this.stop_library_tunnel(&toggle_id, cx); }
                             else { this.start_library_tunnel(&toggle_id, cx); }
                         }))))
@@ -1201,8 +1439,11 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_preferences, port_number, validate_key, validate_snippet};
-    use core_model::Preferences;
+    use super::{
+        auto_start_forwards_for_host, parse_preferences, port_number, validate_key,
+        validate_snippet,
+    };
+    use core_model::{ForwardKind, PortForward, Preferences};
     use std::{path::Path, prelude::v1::test};
 
     #[test]
@@ -1239,5 +1480,44 @@ mod tests {
         assert!(validate_snippet("Inspect", "\x1b[2J").is_err());
         assert!(validate_snippet("Inspect", " ").is_err());
         assert!(validate_snippet("", "pwd").is_err());
+    }
+
+    #[test]
+    fn auto_start_forwards_filter_by_host_and_flag() {
+        let forwards = vec![
+            PortForward {
+                id: "f1".into(),
+                name: "DB".into(),
+                host_id: "h1".into(),
+                kind: ForwardKind::Local,
+                bind_port: 15432,
+                target_address: "127.0.0.1".into(),
+                target_port: 5432,
+                auto_start: true,
+            },
+            PortForward {
+                id: "f2".into(),
+                name: "Manual".into(),
+                host_id: "h1".into(),
+                kind: ForwardKind::Local,
+                bind_port: 8080,
+                target_address: "127.0.0.1".into(),
+                target_port: 80,
+                auto_start: false,
+            },
+            PortForward {
+                id: "f3".into(),
+                name: "Other".into(),
+                host_id: "h2".into(),
+                kind: ForwardKind::Dynamic,
+                bind_port: 1080,
+                target_address: String::new(),
+                target_port: 0,
+                auto_start: true,
+            },
+        ];
+        let h1 = auto_start_forwards_for_host(&forwards, "h1");
+        assert_eq!(h1.len(), 1);
+        assert_eq!(h1[0].id, "f1");
     }
 }
