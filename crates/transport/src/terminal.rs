@@ -1,13 +1,18 @@
-use crate::args::{Mode, connection_args, jump_policy};
+use crate::args::{Mode, connection_args_with_options, jump_policy_with_askpass};
+use crate::askpass::{AskpassSecret, AskpassSession};
 use crate::process::lock;
+use crate::zmodem::{ZmodemEngine, ZmodemEvent};
 use anyhow::{Context, Result, ensure};
 use core_model::Host;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{ErrorKind, Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use tempfile::TempPath;
+
+const MAX_RAW_BUFFER_BYTES: usize = 512 * 1024;
 
 /// A real OS pseudo-terminal (ConPTY on Windows), not a line-oriented pipe.
 /// The UI sends terminal input bytes and renders the visible terminal viewport.
@@ -216,8 +221,12 @@ pub struct TerminalSession {
     master: Option<Box<dyn MasterPty + Send>>,
     parser: Arc<Mutex<vt100::Parser>>,
     generation: Arc<AtomicU64>,
+    raw_output: Arc<Mutex<Vec<u8>>>,
+    zmodem: Arc<Mutex<ZmodemEngine>>,
+    zmodem_events: Arc<Mutex<Vec<ZmodemEvent>>>,
     reader: Option<JoinHandle<()>>,
     policy: Option<TempPath>,
+    _askpass: Option<AskpassSession>,
 }
 
 impl TerminalSession {
@@ -229,6 +238,7 @@ impl TerminalSession {
             rows,
             cols,
             scrollback,
+            None,
             None,
         )
     }
@@ -242,13 +252,41 @@ impl TerminalSession {
         cols: u16,
         scrollback: usize,
     ) -> Result<Self> {
-        let policy = jump_policy(host, Mode::Terminal, options)?;
+        Self::ssh_with_askpass(host, options, None, rows, cols, scrollback)
+    }
+
+    /// Connects an SSH PTY session, optionally providing a saved password via ephemeral `SSH_ASKPASS`.
+    pub fn ssh_with_askpass(
+        host: &Host,
+        options: &crate::SshOptions,
+        askpass: Option<&AskpassSecret>,
+        rows: u16,
+        cols: u16,
+        scrollback: usize,
+    ) -> Result<Self> {
+        let askpass_enabled = askpass.is_some();
+        let policy = jump_policy_with_askpass(host, Mode::Terminal, options, askpass_enabled)?;
         let mut command = CommandBuilder::new("ssh");
-        let mut args = connection_args(host, Mode::Terminal, policy.as_deref())?;
+        let mut args = connection_args_with_options(
+            host,
+            Mode::Terminal,
+            policy.as_deref(),
+            askpass_enabled,
+        )?;
         options.apply(&mut args)?;
         command.args(args);
-        command.env("SSH_ASKPASS_REQUIRE", "never");
-        Self::spawn(command, rows, cols, scrollback, policy)
+        let askpass_session = match askpass {
+            Some(secret) => {
+                let session = AskpassSession::start(secret)?;
+                session.apply_to_pty(&mut command);
+                Some(session)
+            }
+            None => {
+                command.env("SSH_ASKPASS_REQUIRE", "never");
+                None
+            }
+        };
+        Self::spawn(command, rows, cols, scrollback, policy, askpass_session)
     }
 
     fn spawn(
@@ -257,6 +295,7 @@ impl TerminalSession {
         cols: u16,
         scrollback: usize,
         policy: Option<TempPath>,
+        askpass: Option<AskpassSession>,
     ) -> Result<Self> {
         let size = size(rows, cols)?;
         command.env("TERM", "xterm-256color");
@@ -278,14 +317,21 @@ impl TerminalSession {
             master: Some(pair.master),
             parser,
             generation: Arc::new(AtomicU64::new(1)),
+            raw_output: Arc::new(Mutex::new(Vec::new())),
+            zmodem: Arc::new(Mutex::new(ZmodemEngine::new())),
+            zmodem_events: Arc::new(Mutex::new(Vec::new())),
             reader: None,
             policy,
+            _askpass: askpass,
         };
         // Construct the owner before starting the thread so a spawn failure
         // still runs Drop and kills/reaps the already-started child.
         let shared = Arc::clone(&session.parser);
         let generation = Arc::clone(&session.generation);
         let writer = Arc::clone(&session.writer);
+        let raw_output = Arc::clone(&session.raw_output);
+        let zmodem = Arc::clone(&session.zmodem);
+        let zmodem_events = Arc::clone(&session.zmodem_events);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         session.reader = Some(
             thread::Builder::new()
@@ -298,25 +344,43 @@ impl TerminalSession {
                         match reader.read(&mut bytes) {
                             Ok(0) => break,
                             Ok(count) => {
+                                let step = lock(&zmodem).feed_input(&bytes[..count]);
+                                if !step.events.is_empty() {
+                                    lock(&zmodem_events).extend(step.events);
+                                }
+                                if !step.reply_bytes.is_empty() {
+                                    let mut writer = lock(&writer);
+                                    if let Some(writer) = writer.as_mut() {
+                                        let _ = writer
+                                            .write_all(&step.reply_bytes)
+                                            .and_then(|()| writer.flush());
+                                    }
+                                }
+                                if !step.passthrough.is_empty() {
+                                    let mut raw = lock(&raw_output);
+                                    raw.extend_from_slice(&step.passthrough);
+                                    if raw.len() > MAX_RAW_BUFFER_BYTES {
+                                        let excess = raw.len() - MAX_RAW_BUFFER_BYTES;
+                                        raw.drain(..excess);
+                                    }
+                                }
                                 let (replies, cursor_query) = apply_output(
                                     &shared,
                                     &generation,
                                     &mut queries,
-                                    &bytes[..count],
+                                    &step.passthrough,
                                 );
                                 if !replies.is_empty() {
                                     let mut writer = lock(&writer);
-                                    if let Some(writer) = writer.as_mut() {
-                                        if writer
+                                    if let Some(writer) = writer.as_mut()
+                                        && writer
                                             .write_all(&replies)
                                             .and_then(|()| writer.flush())
                                             .is_ok()
-                                            && cursor_query
-                                        {
-                                            if let Some(ready) = ready.take() {
-                                                let _ = ready.send(());
-                                            }
-                                        }
+                                        && cursor_query
+                                        && let Some(ready) = ready.take()
+                                    {
+                                        let _ = ready.send(());
                                     }
                                 }
                             }
@@ -345,6 +409,51 @@ impl TerminalSession {
         let writer = writer.as_mut().context("Terminal is closed")?;
         writer.write_all(bytes).context("Write terminal input")?;
         writer.flush().context("Flush terminal input")
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.write(bytes)
+    }
+
+    pub fn snapshot(&self) -> TerminalViewport {
+        self.viewport()
+    }
+
+    pub fn take_raw_output(&self) -> Vec<u8> {
+        std::mem::take(&mut *lock(&self.raw_output))
+    }
+
+    pub fn set_zmodem_download_dir(&self, dir: Option<PathBuf>) {
+        lock(&self.zmodem).set_download_dir(dir);
+    }
+
+    pub fn accept_zmodem_receive(&mut self, download_dir: PathBuf) -> Result<()> {
+        let reply = lock(&self.zmodem).accept_receive(download_dir)?;
+        if !reply.is_empty() {
+            self.write(&reply)?;
+        }
+        Ok(())
+    }
+
+    pub fn start_zmodem_send(&mut self, files: Vec<PathBuf>) -> Result<()> {
+        let initial = lock(&self.zmodem).queue_send(files)?;
+        if !initial.is_empty() {
+            self.write(&initial)?;
+        }
+        Ok(())
+    }
+
+    pub fn cancel_zmodem(&mut self) -> Result<()> {
+        let abort = lock(&self.zmodem).cancel();
+        self.write(&abort)
+    }
+
+    pub fn take_zmodem_events(&self) -> Vec<ZmodemEvent> {
+        std::mem::take(&mut *lock(&self.zmodem_events))
+    }
+
+    pub fn is_zmodem_active(&self) -> bool {
+        lock(&self.zmodem).is_active()
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
@@ -457,15 +566,20 @@ impl TerminalSession {
         // while flushing its output. Never join a potentially blocked reader
         // (a Unix descendant may still have the slave open).
         self.master.take();
-        if self.reader.as_ref().is_some_and(JoinHandle::is_finished) {
-            if let Some(reader) = self.reader.take() {
-                let _ = reader.join();
-            }
+        if self.reader.as_ref().is_some_and(JoinHandle::is_finished)
+            && let Some(reader) = self.reader.take()
+        {
+            let _ = reader.join();
         }
         if self.child.is_none() {
             self.policy.take();
+            self._askpass.take();
         }
         result
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        !self.is_finished()
     }
 
     fn stop_child(&mut self) -> Result<()> {
@@ -473,10 +587,10 @@ impl TerminalSession {
             return Ok(());
         };
         if child.try_wait().context("Query terminal child")?.is_none() {
-            if let Err(error) = child.kill() {
-                if child.try_wait()?.is_none() {
-                    return Err(error).context("Terminate terminal child");
-                }
+            if let Err(error) = child.kill()
+                && child.try_wait()?.is_none()
+            {
+                return Err(error).context("Terminate terminal child");
             }
             child.wait().context("Reap terminal child")?;
         }
@@ -607,8 +721,12 @@ mod tests {
             master: None,
             parser: Arc::new(Mutex::new(vt100::Parser::new(rows, cols, scrollback))),
             generation: Arc::new(AtomicU64::new(1)),
+            raw_output: Arc::new(Mutex::new(Vec::new())),
+            zmodem: Arc::new(Mutex::new(ZmodemEngine::new())),
+            zmodem_events: Arc::new(Mutex::new(Vec::new())),
             reader: None,
             policy: None,
+            _askpass: None,
         }
     }
 

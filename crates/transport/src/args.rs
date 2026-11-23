@@ -49,6 +49,7 @@ pub(crate) enum Mode {
     Terminal,
     Tunnel,
     Sftp,
+    Exec,
 }
 
 fn option(args: &mut Vec<OsString>, value: impl Into<OsString>) {
@@ -149,10 +150,20 @@ fn jump_host(value: &str) -> Result<String> {
     Ok(format!("{user}{address}{port}"))
 }
 
+#[cfg(test)]
 pub(crate) fn connection_args(
     host: &Host,
     mode: Mode,
     policy: Option<&Path>,
+) -> Result<Vec<OsString>> {
+    connection_args_with_options(host, mode, policy, false)
+}
+
+pub(crate) fn connection_args_with_options(
+    host: &Host,
+    mode: Mode,
+    policy: Option<&Path>,
+    askpass_enabled: bool,
 ) -> Result<Vec<OsString>> {
     host.validate()?;
     let address = endpoint(&host.address)?;
@@ -161,7 +172,7 @@ pub(crate) fn connection_args(
         args.extend([OsString::from("-F"), policy.as_os_str().to_owned()]);
     }
     let interactive = mode == Mode::Terminal;
-    for value in policy_options(interactive) {
+    for value in policy_options(interactive, askpass_enabled) {
         option(&mut args, value);
     }
     // Never reuse/detach a multiplexed process: this owner must own its child.
@@ -200,20 +211,21 @@ pub(crate) fn connection_args(
             option(&mut args, "GatewayPorts=no");
         }
         Mode::Sftp => args.extend([OsString::from("-b"), OsString::from("-")]),
+        Mode::Exec => args.push("-T".into()),
     }
     args.push("--".into());
     args.push(address.into());
     Ok(args)
 }
 
-fn policy_options(interactive: bool) -> Vec<&'static str> {
+fn policy_options(interactive: bool, askpass_enabled: bool) -> Vec<&'static str> {
     vec![
         if interactive {
             "StrictHostKeyChecking=ask"
         } else {
             "StrictHostKeyChecking=yes"
         },
-        if interactive {
+        if interactive || askpass_enabled {
             "BatchMode=no"
         } else {
             "BatchMode=yes"
@@ -234,13 +246,23 @@ fn policy_options(interactive: bool) -> Vec<&'static str> {
 // OpenSSH propagates -F to its internally spawned -J process, but not -o.
 // Keep policy before the trusted user config (OpenSSH uses first value wins).
 // Never change known_hosts, disable verification, or embed host data in config.
+#[cfg(test)]
 pub(crate) fn jump_policy(
     host: &Host,
     mode: Mode,
     options: &SshOptions,
 ) -> Result<Option<TempPath>> {
+    jump_policy_with_askpass(host, mode, options, false)
+}
+
+pub(crate) fn jump_policy_with_askpass(
+    host: &Host,
+    mode: Mode,
+    options: &SshOptions,
+    askpass_enabled: bool,
+) -> Result<Option<TempPath>> {
     // Validate *before* any file creation or child spawn.
-    connection_args(host, mode, None)?;
+    connection_args_with_options(host, mode, None, askpass_enabled)?;
     let trust_options = options.policy_options()?;
     if host.jump_host.is_none() && options.known_hosts_file.is_none() {
         return Ok(None);
@@ -250,7 +272,7 @@ pub(crate) fn jump_policy(
         .suffix(".conf")
         .tempfile()?;
     writeln!(file, "Host *")?;
-    for value in policy_options(mode == Mode::Terminal) {
+    for value in policy_options(mode == Mode::Terminal, askpass_enabled) {
         writeln!(file, "    {}", value.replace('=', " "))?;
     }
     for value in trust_options {
@@ -264,17 +286,27 @@ pub(crate) fn jump_policy(
     Ok(Some(file.into_temp_path()))
 }
 
+#[cfg(test)]
 pub(crate) fn tunnel_args(
     host: &Host,
     forward: &PortForward,
     policy: Option<&Path>,
+) -> Result<Vec<OsString>> {
+    tunnel_args_with_askpass(host, forward, policy, false)
+}
+
+pub(crate) fn tunnel_args_with_askpass(
+    host: &Host,
+    forward: &PortForward,
+    policy: Option<&Path>,
+    askpass_enabled: bool,
 ) -> Result<Vec<OsString>> {
     forward.validate()?;
     ensure!(
         forward.host_id == host.id,
         "Port forward belongs to a different host"
     );
-    let mut args = connection_args(host, Mode::Tunnel, policy)?;
+    let mut args = connection_args_with_options(host, Mode::Tunnel, policy, askpass_enabled)?;
     let (flag, spec) = match forward.kind {
         ForwardKind::Dynamic => ("-D", format!("127.0.0.1:{}", forward.bind_port)),
         ForwardKind::Local | ForwardKind::Remote => {
@@ -546,5 +578,18 @@ mod tests {
         };
         let args = connection_args(&explicit, Mode::Terminal, None).unwrap();
         assert!(args.windows(2).any(|pair| pair == ["-o", "User=deploy"]));
+    }
+
+    #[test]
+    fn askpass_enables_batch_mode_no_without_relaxing_host_key_checking() {
+        for mode in [Mode::Sftp, Mode::Tunnel, Mode::Exec] {
+            let args = connection_args_with_options(&host(), mode, None, true).unwrap();
+            assert!(args.contains(&OsString::from("BatchMode=no")));
+            assert!(args.contains(&OsString::from("StrictHostKeyChecking=yes")));
+            assert!(!args.iter().any(|arg| arg.to_string_lossy().contains("secret")));
+        }
+        let exec_args = connection_args_with_options(&host(), Mode::Exec, None, false).unwrap();
+        assert!(exec_args.contains(&OsString::from("-T")));
+        assert!(exec_args.contains(&OsString::from("BatchMode=yes")));
     }
 }
