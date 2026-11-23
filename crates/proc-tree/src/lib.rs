@@ -26,6 +26,7 @@ impl TreeChild {
             // CREATE_NO_WINDOW | CREATE_SUSPENDED
             command.creation_flags(0x0800_0000 | 0x0000_0004);
         }
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut child = command.spawn().context("Could not spawn owned process")?;
         #[cfg(windows)]
         {
@@ -303,7 +304,9 @@ mod windows_job {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Read};
+    #[cfg(windows)]
+    use std::io::{BufRead, BufReader};
+    use std::io::Read;
     use std::process::Stdio;
     use std::sync::mpsc;
 
@@ -385,9 +388,18 @@ mod tests {
         let bytes = eof_within(stdout, Duration::from_secs(5));
         assert!(String::from_utf8_lossy(&bytes).contains(MARKER));
         exited(&mut child);
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(windows)]
         assert!(child.io_bytes().is_some_and(|total| total > 0));
         assert!(child.try_wait().unwrap().unwrap().success());
+        child.kill_tree().unwrap();
+        child.kill_tree().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_io_bytes_reads_proc_io_while_child_is_alive() {
+        let mut child = piped("hold");
+        assert!(child.io_bytes().is_some_and(|total| total > 0));
         child.kill_tree().unwrap();
         child.kill_tree().unwrap();
     }

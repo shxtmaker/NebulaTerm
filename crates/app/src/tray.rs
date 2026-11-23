@@ -5,15 +5,20 @@
 
 use core_model::i18n::{Lang, tr};
 use std::collections::HashSet;
+#[cfg(windows)]
+use std::sync::atomic::AtomicIsize;
+#[cfg(windows)]
+use std::sync::mpsc;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicIsize, Ordering},
-    mpsc::{self, Receiver},
+    atomic::{AtomicBool, Ordering},
+    mpsc::Receiver,
 };
 use std::thread::JoinHandle;
 
 /// 托盘菜单或点击触发的控制指令。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum TrayCommand {
     Show,
     NewWindow,
@@ -22,6 +27,7 @@ pub enum TrayCommand {
 
 /// 托盘菜单的本地化文本集合。
 #[derive(Debug, Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct TrayLabels {
     pub tooltip: String,
     pub show: String,
@@ -44,6 +50,7 @@ impl TrayLabels {
 pub struct TrayController {
     rx: Mutex<Receiver<TrayCommand>>,
     labels: Arc<Mutex<TrayLabels>>,
+    #[cfg(windows)]
     tray_hwnd: Arc<AtomicIsize>,
     stopped: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -52,13 +59,13 @@ pub struct TrayController {
 impl TrayController {
     /// 启动专用 Win32 托盘消息线程并注册系统托盘图标。
     pub fn start(lang: Lang) -> anyhow::Result<Self> {
-        let (tx, rx) = mpsc::channel();
-        let labels = Arc::new(Mutex::new(TrayLabels::for_lang(lang)));
-        let tray_hwnd = Arc::new(AtomicIsize::new(0));
-        let stopped = Arc::new(AtomicBool::new(false));
-
         #[cfg(windows)]
-        let handle = {
+        {
+            let (tx, rx) = mpsc::channel();
+            let labels = Arc::new(Mutex::new(TrayLabels::for_lang(lang)));
+            let tray_hwnd = Arc::new(AtomicIsize::new(0));
+            let stopped = Arc::new(AtomicBool::new(false));
+
             let labels_ref = Arc::clone(&labels);
             let hwnd_ref = Arc::clone(&tray_hwnd);
             let stopped_ref = Arc::clone(&stopped);
@@ -69,31 +76,29 @@ impl TrayController {
                     win32_tray::run_tray_loop(tx, labels_ref, hwnd_ref, stopped_ref, ready_tx);
                 })?;
             match ready_rx.recv() {
-                Ok(Ok(())) => Some(handle),
+                Ok(Ok(())) => Ok(Self {
+                    rx: Mutex::new(rx),
+                    labels,
+                    tray_hwnd,
+                    stopped,
+                    thread: Mutex::new(Some(handle)),
+                }),
                 Ok(Err(err)) => {
                     let _ = handle.join();
-                    return Err(err);
+                    Err(err)
                 }
                 Err(_) => {
                     let _ = handle.join();
-                    anyhow::bail!("Tray thread exited before initialization completed");
+                    anyhow::bail!("Tray thread exited before initialization completed")
                 }
             }
-        };
+        }
 
         #[cfg(not(windows))]
-        let handle = {
-            let _ = tx;
-            None
-        };
-
-        Ok(Self {
-            rx: Mutex::new(rx),
-            labels,
-            tray_hwnd,
-            stopped,
-            thread: Mutex::new(handle),
-        })
+        {
+            let _ = lang;
+            anyhow::bail!("System tray is only supported on Windows")
+        }
     }
 
     /// 非阻塞轮询来自托盘线程的控制指令。
@@ -170,6 +175,7 @@ pub fn show_window(hwnd: isize) {
 }
 
 /// 将字符串编码为带结尾 NUL 的定长 UTF-16 缓冲区。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
     let mut buf = [0u16; N];
     if N == 0 {

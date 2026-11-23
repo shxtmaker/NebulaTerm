@@ -8,7 +8,9 @@ use anyhow::bail;
 use anyhow::{Context, Result, ensure};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
+#[cfg(windows)]
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -1324,27 +1326,20 @@ pub fn launch_rdp_session(
     }
 
     #[cfg(windows)]
-    let child = Command::new("mstsc.exe")
-        .arg(rdp_path.as_os_str())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .inspect_err(|_| {
-            if let Some(target) = &cmdkey_target {
-                let _ = delete_cmdkey(target);
-            }
-        })
-        .context("Launch mstsc.exe for RDP session")?;
-
-    #[cfg(not(windows))]
-    let child = {
-        let _ = (&rdp_path, &cmdkey_target);
-        bail!("Native mstsc.exe RDP launch is only supported on Windows");
-    };
-
-    #[cfg(windows)]
     {
+        let child = Command::new("mstsc.exe")
+            .arg(rdp_path.as_os_str())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .inspect_err(|_| {
+                if let Some(target) = &cmdkey_target {
+                    let _ = delete_cmdkey(target);
+                }
+            })
+            .context("Launch mstsc.exe for RDP session")?;
+
         let pid = child.id();
         Ok(RdpSessionHandle {
             child,
@@ -1352,6 +1347,12 @@ pub fn launch_rdp_session(
             _rdp_file: rdp_path,
             cmdkey_target,
         })
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (&rdp_path, &cmdkey_target);
+        bail!("Native mstsc.exe RDP launch is only supported on Windows")
     }
 }
 

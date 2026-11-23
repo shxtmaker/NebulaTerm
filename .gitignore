@@ -2,4 +2,5 @@
 /.local
 /.tools
 /NVIDIA Corporation
+dist/
 *.pdb
