@@ -57,23 +57,27 @@ pub fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stat
         .text_color(rgb(0xffffff))
 }
 
-pub fn field(label: &'static str, state: &Entity<InputState>) -> Div {
+pub fn field(label: impl Into<SharedString>, state: &Entity<InputState>) -> Div {
     div()
         .flex()
         .flex_col()
         .gap_2()
         .w_full()
-        .child(div().text_xs().text_color(theme::muted()).child(label))
+        .child(div().text_xs().text_color(theme::muted()).child(label.into()))
         .child(Input::new(state))
 }
 
-pub fn text_area(label: &'static str, state: &Entity<InputState>, height: f32) -> Div {
+pub fn text_area(
+    label: impl Into<SharedString>,
+    state: &Entity<InputState>,
+    height: f32,
+) -> Div {
     div()
         .flex()
         .flex_col()
         .gap_2()
         .w_full()
-        .child(div().text_xs().text_color(theme::muted()).child(label))
+        .child(div().text_xs().text_color(theme::muted()).child(label.into()))
         .child(Input::new(state).h(px(height)))
 }
 
@@ -103,7 +107,10 @@ pub fn badge(value: impl Into<SharedString>, color: Hsla) -> Div {
         .child(value.into())
 }
 
-pub fn section_title(title: &'static str, subtitle: &'static str) -> Div {
+pub fn section_title(
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+) -> Div {
     div()
         .flex()
         .flex_col()
@@ -112,12 +119,17 @@ pub fn section_title(title: &'static str, subtitle: &'static str) -> Div {
             div()
                 .text_2xl()
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
+                .child(title.into()),
         )
-        .child(div().text_sm().text_color(theme::muted()).child(subtitle))
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme::muted())
+                .child(subtitle.into()),
+        )
 }
 
-pub fn empty(title: &'static str, detail: &'static str) -> Div {
+pub fn empty(title: impl Into<SharedString>, detail: impl Into<SharedString>) -> Div {
     div()
         .flex()
         .flex_col()
@@ -126,13 +138,18 @@ pub fn empty(title: &'static str, detail: &'static str) -> Div {
         .gap_3()
         .p_12()
         .w_full()
-        .child(div().text_lg().font_weight(FontWeight::MEDIUM).child(title))
+        .child(
+            div()
+                .text_lg()
+                .font_weight(FontWeight::MEDIUM)
+                .child(title.into()),
+        )
         .child(
             div()
                 .text_sm()
                 .text_color(theme::muted())
                 .max_w(px(430.))
                 .text_center()
-                .child(detail),
+                .child(detail.into()),
         )
 }
