@@ -46,7 +46,7 @@ impl Process {
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
         if is_cancelled(cancel.as_deref()) {
-            bail!("Qoder request cancelled");
+            bail!("AI CLI request cancelled");
         }
         command
             .stdout(Stdio::piped())
@@ -57,7 +57,7 @@ impl Process {
                 Stdio::null()
             });
         let owned = proc_tree::TreeChild::spawn(&mut command).context(
-            "Could not launch trusted Qoder executable (select its native executable path)",
+            "Could not launch AI CLI executable (select a valid native executable or shim)",
         )?;
         let (sender, events) = mpsc::sync_channel(32);
         let mut process = Self {
@@ -68,7 +68,7 @@ impl Process {
         };
         if is_cancelled(cancel.as_deref()) {
             process.cleanup()?;
-            bail!("Qoder request cancelled");
+            bail!("AI CLI request cancelled");
         }
         let stdout = process
             .owned
@@ -229,12 +229,12 @@ pub(crate) fn capture_cancellable(
 ) -> Result<String> {
     const MAX_PROBE_BYTES: usize = 512 * 1024;
     if is_cancelled(cancel) {
-        bail!("Qoder request cancelled");
+        bail!("AI CLI request cancelled");
     }
     let mut process = Process::spawn(command, None)?;
     if is_cancelled(cancel) {
         process.cleanup()?;
-        bail!("Qoder request cancelled");
+        bail!("AI CLI request cancelled");
     }
     let deadline = Instant::now() + timeout;
     let mut exit = None;
@@ -246,9 +246,9 @@ pub(crate) fn capture_cancellable(
     loop {
         if is_cancelled(cancel) {
             process.cleanup()?;
-            bail!("Qoder request cancelled");
+            bail!("AI CLI request cancelled");
         }
-        ensure!(Instant::now() < deadline, "Qoder probe timed out");
+        ensure!(Instant::now() < deadline, "AI CLI probe timed out");
         if exit.is_none() {
             exit = process.try_wait()?;
             if exit.is_some() {
@@ -261,14 +261,14 @@ pub(crate) fn capture_cancellable(
         if let Some(at) = exited_at {
             ensure!(
                 at.elapsed() < DRAIN_TIMEOUT,
-                "Qoder probe pipes did not close after exit"
+                "AI CLI probe pipes did not close after exit"
             );
         }
         match process.events.recv_timeout(POLL) {
             Ok(IoEvent::Data(stream, bytes)) => {
                 ensure!(
                     stdout.len() + stderr.len() + bytes.len() <= MAX_PROBE_BYTES,
-                    "Qoder probe exceeded output limit"
+                    "AI CLI probe exceeded output limit"
                 );
                 match stream {
                     Stream::Stdout => stdout.extend(bytes),
@@ -284,21 +284,21 @@ pub(crate) fn capture_cancellable(
                 thread::sleep(POLL)
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                bail!("Qoder probe readers stopped unexpectedly")
+                bail!("AI CLI probe readers stopped unexpectedly")
             }
         }
     }
     if is_cancelled(cancel) {
         process.cleanup()?;
-        bail!("Qoder request cancelled");
+        bail!("AI CLI request cancelled");
     }
     process.cleanup()?;
-    let stdout = String::from_utf8(stdout).context("Qoder probe stdout is not UTF-8")?;
-    let stderr = String::from_utf8(stderr).context("Qoder probe stderr is not UTF-8")?;
-    let status = exit.context("Qoder probe did not exit")?;
+    let stdout = String::from_utf8(stdout).context("AI CLI probe stdout is not UTF-8")?;
+    let stderr = String::from_utf8(stderr).context("AI CLI probe stderr is not UTF-8")?;
+    let status = exit.context("AI CLI probe did not exit")?;
     ensure!(
         status.success(),
-        "Qoder probe exited with {status}: {}",
+        "AI CLI probe exited with {status}: {}",
         crate::redact_context(&stderr)
     );
     Ok(if stdout.trim().is_empty() {

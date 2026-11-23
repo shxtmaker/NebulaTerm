@@ -1,6 +1,6 @@
 use qoder_ai::{
-    AiEvent, AiRequest, PINNED_QODER_ARCHIVE_SHA256, QoderClient, resolve_controlled_qoder_cli,
-    sha256_file,
+    AiClient, AiEvent, AiRequest, CliAdapterKind, PromptDeliveryMode, QoderClient,
+    resolve_cli_selection, resolve_controlled_qoder_cli, validate_cli_executable,
 };
 use std::ffi::OsString;
 use std::fs;
@@ -38,15 +38,17 @@ impl Drop for TempDir {
     }
 }
 
-fn copy_fixture_with_cfg(
+fn copy_fixture_as(
     dir: &Path,
+    target_name: Option<&str>,
     probe_delay_ms: Option<u64>,
     record_file: Option<&Path>,
+    mode: Option<&str>,
 ) -> PathBuf {
     let source = PathBuf::from(env!("CARGO_BIN_EXE_mock_qoder_fixture"));
-    let file_name = source
-        .file_name()
-        .expect("CARGO_BIN_EXE_mock_qoder_fixture has file name");
+    let file_name = target_name
+        .map(OsString::from)
+        .unwrap_or_else(|| source.file_name().expect("fixture file name").to_os_string());
     let target = dir.join(file_name);
     fs::copy(&source, &target).expect("copy mock_qoder_fixture");
 
@@ -59,8 +61,19 @@ fn copy_fixture_with_cfg(
     if let Some(record) = record_file {
         cfg_lines.push(format!("record_file={}", record.display()));
     }
+    if let Some(mode) = mode {
+        cfg_lines.push(format!("mode={mode}"));
+    }
     fs::write(PathBuf::from(cfg_path), cfg_lines.join("\n")).expect("write fixture cfg");
     target
+}
+
+fn copy_fixture_with_cfg(
+    dir: &Path,
+    probe_delay_ms: Option<u64>,
+    record_file: Option<&Path>,
+) -> PathBuf {
+    copy_fixture_as(dir, None, probe_delay_ms, record_file, None)
 }
 
 fn sample_request() -> AiRequest {
@@ -70,47 +83,30 @@ fn sample_request() -> AiRequest {
     }
 }
 
-fn write_manifest(dir: &Path, archive_sha256: &str, executable_sha256: &str) {
-    let manifest = serde_json::json!({
-        "version": "mock-qoder-fixture 0.0.0",
-        "archive_sha256": archive_sha256,
-        "executable_sha256": executable_sha256,
-    });
-    fs::write(
-        dir.join("qodercli-manifest.json"),
-        serde_json::to_vec_pretty(&manifest).expect("serialize manifest"),
-    )
-    .expect("write manifest");
-}
-
-#[cfg(windows)]
-fn make_dir_link(link: &Path, target: &Path) {
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
-        .output()
-        .expect("invoke mklink /J");
-    assert!(
-        status.status.success(),
-        "mklink /J failed: {}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-}
-
-#[cfg(unix)]
-fn make_dir_link(link: &Path, target: &Path) {
-    std::os::unix::fs::symlink(target, link).expect("create symlink");
-}
-
-#[cfg(windows)]
-fn remove_dir_link(link: &Path) {
-    let _ = fs::remove_dir(link);
-}
-
-#[cfg(unix)]
-fn remove_dir_link(link: &Path) {
-    let _ = fs::remove_file(link);
+fn drain_job(client: &AiClient) -> (String, Option<bool>, Vec<AiEvent>) {
+    let mut job = client
+        .start_cancellable(sample_request(), Arc::new(AtomicBool::new(false)))
+        .expect("start_cancellable succeeds");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut text = String::new();
+    let mut finished_success = None;
+    let mut all_events = Vec::new();
+    loop {
+        while let Some(event) = job.try_recv() {
+            match &event {
+                AiEvent::Text(chunk) => text.push_str(chunk),
+                AiEvent::Finished { success } => finished_success = Some(*success),
+                AiEvent::Status(_) | AiEvent::Error(_) => {}
+            }
+            all_events.push(event);
+        }
+        if finished_success.is_some() && job.is_finished() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "mock AI CLI job timed out");
+        thread::sleep(Duration::from_millis(10));
+    }
+    (text, finished_success, all_events)
 }
 
 #[test]
@@ -203,29 +199,15 @@ fn uncancelled_run_completes_and_records_nonzero_prompt_bytes() {
     let fixture = copy_fixture_with_cfg(dir.path(), None, Some(&record_file));
     let client = QoderClient::new(fixture, dir.path().join("isolation"));
 
-    let mut job = client
-        .start_cancellable(sample_request(), Arc::new(AtomicBool::new(false)))
-        .expect("uncancelled start succeeds");
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut text = String::new();
-    let mut finished_success = None;
-    loop {
-        while let Some(event) = job.try_recv() {
-            match event {
-                AiEvent::Text(chunk) => text.push_str(&chunk),
-                AiEvent::Finished { success } => finished_success = Some(success),
-                AiEvent::Status(_) | AiEvent::Error(_) => {}
-            }
-        }
-        if finished_success.is_some() && job.is_finished() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "mock Qoder job timed out");
-        thread::sleep(Duration::from_millis(10));
-    }
-
+    let (text, finished_success, events) = drain_job(&client);
     assert_eq!(finished_success, Some(true));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AiEvent::Finished { .. }))
+            .count(),
+        1
+    );
     assert!(text.contains("LOCAL MOCK FIXTURE"), "unexpected text: {text}");
     assert!(record_file.exists(), "record file should be written");
     let recorded: usize = fs::read_to_string(&record_file)
@@ -237,11 +219,91 @@ fn uncancelled_run_completes_and_records_nonzero_prompt_bytes() {
 }
 
 #[test]
-fn controlled_qoder_cli_resolution_and_relative_path_rejection() {
-    let dir = TempDir::new("controlled-cli");
+fn multi_adapter_end_to_end_runs_claude_codex_gemini_and_plaintext() {
+    let dir = TempDir::new("multi-adapter");
+
+    #[cfg(windows)]
+    let names = [
+        ("claude.exe", "claude", CliAdapterKind::ClaudeStreamJson),
+        ("codex.exe", "codex", CliAdapterKind::CodexJson),
+        ("gemini.exe", "gemini", CliAdapterKind::GeminiStreamJson),
+        ("opencode.exe", "plaintext", CliAdapterKind::PlainText),
+    ];
+    #[cfg(not(windows))]
+    let names = [
+        ("claude", "claude", CliAdapterKind::ClaudeStreamJson),
+        ("codex", "codex", CliAdapterKind::CodexJson),
+        ("gemini", "gemini", CliAdapterKind::GeminiStreamJson),
+        ("opencode", "plaintext", CliAdapterKind::PlainText),
+    ];
+
+    for (bin_name, mode, expected_adapter) in names {
+        let bin_dir = dir.path().join(mode);
+        fs::create_dir_all(&bin_dir).unwrap();
+        let record_file = bin_dir.join("recorded.txt");
+        let exe = copy_fixture_as(&bin_dir, Some(bin_name), None, Some(&record_file), Some(mode));
+
+        let detected = validate_cli_executable(&exe).expect("validate_cli_executable");
+        assert_eq!(detected.adapter, expected_adapter);
+        assert!(
+            detected
+                .version
+                .as_deref()
+                .is_some_and(|v| v.contains(mode)),
+            "unexpected version for {mode}: {:?}",
+            detected.version
+        );
+
+        let client = AiClient::from_detected(&detected, dir.path().join(format!("iso-{mode}")));
+        let (text, finished_success, events) = drain_job(&client);
+        assert_eq!(finished_success, Some(true), "mode={mode}, events={events:?}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AiEvent::Finished { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            text.contains(&format!("({mode})")),
+            "expected mode tag in response for {mode}, got: {text}"
+        );
+        assert!(record_file.exists(), "prompt bytes must be recorded for {mode}");
+    }
+
+    // Also verify custom PlainText CLI with PositionalArg prompt delivery
+    #[cfg(windows)]
+    let custom_name = "my-custom-cli.exe";
+    #[cfg(not(windows))]
+    let custom_name = "my-custom-cli";
+
+    let custom_dir = dir.path().join("custom");
+    fs::create_dir_all(&custom_dir).unwrap();
+    let custom_record = custom_dir.join("recorded.txt");
+    let custom_exe = copy_fixture_as(
+        &custom_dir,
+        Some(custom_name),
+        None,
+        Some(&custom_record),
+        Some("plaintext"),
+    );
+    let custom_detected = resolve_cli_selection("custom", Some(&custom_exe), None).unwrap();
+    assert_eq!(custom_detected.adapter, CliAdapterKind::PlainText);
+
+    let custom_client = AiClient::from_detected(&custom_detected, dir.path().join("iso-custom"))
+        .with_prompt_mode(PromptDeliveryMode::PositionalArg);
+    let (text, finished_success, _) = drain_job(&custom_client);
+    assert_eq!(finished_success, Some(true));
+    assert!(text.contains("(plaintext)"));
+    assert!(custom_record.exists());
+}
+
+#[test]
+fn unlocked_qoder_resolution_works_without_pinned_manifest_and_rejects_relative_paths() {
+    let dir = TempDir::new("unlocked-cli");
     let data_dir = dir.path().join("data");
     let qoder_dir = data_dir.join("tools").join("qoder");
-    fs::create_dir_all(&qoder_dir).expect("create controlled tools dir");
+    fs::create_dir_all(&qoder_dir).expect("create local tools dir");
 
     #[cfg(windows)]
     let binary_name = "qodercli.exe";
@@ -250,114 +312,19 @@ fn controlled_qoder_cli_resolution_and_relative_path_rejection() {
 
     let binary = qoder_dir.join(binary_name);
     let source = PathBuf::from(env!("CARGO_BIN_EXE_mock_qoder_fixture"));
-    fs::copy(&source, &binary).expect("copy binary into controlled dir");
-    let valid_sha = sha256_file(&binary).expect("hash controlled binary");
-    write_manifest(&qoder_dir, PINNED_QODER_ARCHIVE_SHA256, &valid_sha);
+    fs::copy(&source, &binary).expect("copy binary into local tools dir");
 
-    // 1. Valid manifest & binary resolves default "qodercli" to controlled binary.
+    // Without any pinned SHA-256 manifest, local tools/qoder/qodercli is still resolved.
     assert_eq!(
         resolve_controlled_qoder_cli(Path::new("qodercli"), &data_dir),
         binary
     );
 
-    // 2. Non-default configured path is returned unchanged.
-    assert_eq!(
-        resolve_controlled_qoder_cli(Path::new("qodercli.exe"), &data_dir),
-        PathBuf::from("qodercli.exe")
-    );
+    // Custom configured path is returned unchanged.
     let custom = dir.path().join("custom").join(binary_name);
     assert_eq!(resolve_controlled_qoder_cli(&custom, &data_dir), custom);
 
-    // 3. Tampered binary is rejected.
-    fs::write(&binary, b"tampered executable bytes").expect("tamper binary");
-    assert_eq!(
-        resolve_controlled_qoder_cli(Path::new("qodercli"), &data_dir),
-        PathBuf::from("qodercli")
-    );
-    fs::copy(&source, &binary).expect("restore binary");
-
-    // 4. Mismatched archive_sha256 or invalid executable_sha256 is rejected.
-    write_manifest(&qoder_dir, &"0".repeat(64), &valid_sha);
-    assert_eq!(
-        resolve_controlled_qoder_cli(Path::new("qodercli"), &data_dir),
-        PathBuf::from("qodercli")
-    );
-    write_manifest(&qoder_dir, PINNED_QODER_ARCHIVE_SHA256, "not-64-hex");
-    assert_eq!(
-        resolve_controlled_qoder_cli(Path::new("qodercli"), &data_dir),
-        PathBuf::from("qodercli")
-    );
-    write_manifest(
-        &qoder_dir,
-        PINNED_QODER_ARCHIVE_SHA256,
-        &"z".repeat(64),
-    );
-    assert_eq!(
-        resolve_controlled_qoder_cli(Path::new("qodercli"), &data_dir),
-        PathBuf::from("qodercli")
-    );
-    write_manifest(&qoder_dir, PINNED_QODER_ARCHIVE_SHA256, &valid_sha);
-    assert_eq!(
-        resolve_controlled_qoder_cli(Path::new("qodercli"), &data_dir),
-        binary
-    );
-
-    // 5. Symlink / Windows reparse point directory must be rejected.
-    let real_target = dir.path().join("real_qoder");
-    fs::create_dir_all(&real_target).expect("create real target");
-    let target_bin = real_target.join(binary_name);
-    fs::copy(&source, &target_bin).expect("copy target bin");
-    write_manifest(&real_target, PINNED_QODER_ARCHIVE_SHA256, &valid_sha);
-
-    let linked_data_dir = dir.path().join("linked_data");
-    fs::create_dir_all(linked_data_dir.join("tools")).expect("create linked tools parent");
-    let qoder_link = linked_data_dir.join("tools").join("qoder");
-    make_dir_link(&qoder_link, &real_target);
-    assert_eq!(
-        resolve_controlled_qoder_cli(Path::new("qodercli"), &linked_data_dir),
-        PathBuf::from("qodercli")
-    );
-    remove_dir_link(&qoder_link);
-
-    let real_tools = dir.path().join("real_tools");
-    fs::create_dir_all(real_tools.join("qoder")).expect("create real_tools/qoder");
-    fs::copy(&source, real_tools.join("qoder").join(binary_name)).expect("copy tools bin");
-    write_manifest(
-        &real_tools.join("qoder"),
-        PINNED_QODER_ARCHIVE_SHA256,
-        &valid_sha,
-    );
-    let tools_linked_data = dir.path().join("tools_linked_data");
-    fs::create_dir_all(&tools_linked_data).expect("create tools_linked_data");
-    let tools_link = tools_linked_data.join("tools");
-    make_dir_link(&tools_link, &real_tools);
-    assert_eq!(
-        resolve_controlled_qoder_cli(Path::new("qodercli"), &tools_linked_data),
-        PathBuf::from("qodercli")
-    );
-    remove_dir_link(&tools_link);
-
-    let data_link = dir.path().join("data_link");
-    make_dir_link(&data_link, &data_dir);
-    assert_eq!(
-        resolve_controlled_qoder_cli(Path::new("qodercli"), &data_link),
-        PathBuf::from("qodercli")
-    );
-    remove_dir_link(&data_link);
-
-    // 5b. Missing or malformed manifest is rejected.
-    fs::write(qoder_dir.join("qodercli-manifest.json"), b"{not json").expect("corrupt manifest");
-    assert_eq!(
-        resolve_controlled_qoder_cli(Path::new("qodercli"), &data_dir),
-        PathBuf::from("qodercli")
-    );
-    fs::remove_file(qoder_dir.join("qodercli-manifest.json")).expect("remove manifest");
-    assert_eq!(
-        resolve_controlled_qoder_cli(Path::new("qodercli"), &data_dir),
-        PathBuf::from("qodercli")
-    );
-
-    // 6. Relative multi-component paths & "." / ".." are rejected by QoderClient.
+    // Relative multi-component paths & "." / ".." are rejected by AiClient.
     let iso = dir.path().join("iso");
     for relative in [
         ".tools/qoder/qodercli.exe",
@@ -366,7 +333,7 @@ fn controlled_qoder_cli_resolution_and_relative_path_rejection() {
         ".",
         "..",
     ] {
-        let client = QoderClient::new(PathBuf::from(relative), iso.clone());
+        let client = AiClient::new(PathBuf::from(relative), iso.clone());
         let probe_err = client
             .probe()
             .err()

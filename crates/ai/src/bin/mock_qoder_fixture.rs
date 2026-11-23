@@ -1,5 +1,5 @@
-//! Local test double for the Qoder CLI stream protocol. Never contacts Qoder.
-//! Used only to exercise the app's success path without an account session.
+//! Local test double for AI CLI stream and plain-text protocols. Never contacts external services.
+//! Used only to exercise the crate's success and cancellation paths without an account session.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -9,6 +9,7 @@ use std::time::Duration;
 struct FixtureConfig {
     probe_delay_ms: Option<u64>,
     record_file: Option<PathBuf>,
+    mode: Option<String>,
 }
 
 fn load_config() -> FixtureConfig {
@@ -54,6 +55,11 @@ fn parse_config(contents: &str) -> FixtureConfig {
                     config.record_file = Some(PathBuf::from(value));
                 }
             }
+            "mode" => {
+                if !value.is_empty() {
+                    config.mode = Some(value.to_ascii_lowercase());
+                }
+            }
             _ => {}
         }
     }
@@ -71,7 +77,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-v") {
         maybe_delay_probe(&config);
-        println!("mock-qoder-fixture 0.0.0 (local test double, not Qoder)");
+        let label = config.mode.as_deref().unwrap_or("qoder");
+        println!("mock-{label}-fixture 0.0.0 (local test double)");
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -85,26 +92,78 @@ fn main() {
         );
         return;
     }
+
     let mut prompt = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut prompt);
+    if prompt.is_empty() {
+        if let Some(last) = args.last().filter(|arg| !arg.starts_with('-')) {
+            prompt = last.as_bytes().to_vec();
+        }
+    }
     if let Some(record_file) = &config.record_file {
         if let Some(parent) = record_file.parent().filter(|p| !p.as_os_str().is_empty()) {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::write(record_file, prompt.len().to_string());
     }
+
     let answer = format!(
-        "LOCAL MOCK FIXTURE - not real Qoder inference. Received {} prompt bytes. Checklist: verify backups, review disk growth, confirm monitoring alerts.",
+        "LOCAL MOCK FIXTURE ({}) - received {} prompt bytes. Checklist: verify backups, review disk growth, confirm monitoring alerts.",
+        config.mode.as_deref().unwrap_or("qoder"),
         prompt.len()
     );
-    let init = serde_json::json!({"type":"system","subtype":"init","tools":[]});
-    let assistant = serde_json::json!({"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":answer}]}});
-    let result =
-        serde_json::json!({"type":"result","subtype":"success","is_error":false,"result":answer});
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    for record in [init, assistant, result] {
-        let _ = writeln!(out, "{record}");
-        let _ = out.flush();
+
+    match config.mode.as_deref() {
+        Some("claude") => {
+            let records = [
+                serde_json::json!({"type":"system","subtype":"init","tools":["Bash","Read"]}),
+                serde_json::json!({"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":answer}]}}),
+                serde_json::json!({"type":"result","subtype":"success","is_error":false,"result":answer}),
+            ];
+            for record in records {
+                let _ = writeln!(out, "{record}");
+                let _ = out.flush();
+            }
+        }
+        Some("codex") => {
+            let records = [
+                serde_json::json!({"type":"thread.started","thread_id":"th-mock"}),
+                serde_json::json!({"type":"turn.started"}),
+                serde_json::json!({"type":"item.completed","item":{"id":"it-1","type":"agent_message","text":answer}}),
+                serde_json::json!({"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":8}}),
+            ];
+            for record in records {
+                let _ = writeln!(out, "{record}");
+                let _ = out.flush();
+            }
+        }
+        Some("gemini") => {
+            let records = [
+                serde_json::json!({"type":"init","session_id":"gem-mock","model":"gemini-2.5-pro"}),
+                serde_json::json!({"type":"message","role":"assistant","content":answer}),
+                serde_json::json!({"type":"result","status":"success","response":answer}),
+            ];
+            for record in records {
+                let _ = writeln!(out, "{record}");
+                let _ = out.flush();
+            }
+        }
+        Some("plaintext") => {
+            let _ = writeln!(out, "{answer}");
+            let _ = out.flush();
+        }
+        _ => {
+            let records = [
+                serde_json::json!({"type":"system","subtype":"init","tools":[]}),
+                serde_json::json!({"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":answer}]}}),
+                serde_json::json!({"type":"result","subtype":"success","is_error":false,"result":answer}),
+            ];
+            for record in records {
+                let _ = writeln!(out, "{record}");
+                let _ = out.flush();
+            }
+        }
     }
 }
