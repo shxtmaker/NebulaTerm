@@ -1,8 +1,8 @@
 #[path = "editor.rs"]
 pub mod editor;
 
-use crate::{shell::Workspace, theme, widgets::*};
-use core_model::i18n::tr_code;
+use crate::{icons::AppIcon, shell::Workspace, theme, widgets::*};
+use core_model::i18n::{Lang, tr};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputState};
 use ssh_transport::{AskpassSecret, RemoteEntry, SftpClient};
@@ -79,6 +79,7 @@ enum JobStatus {
 }
 
 impl JobStatus {
+    #[allow(dead_code)]
     fn label(self) -> &'static str {
         match self {
             Self::Queued => "queued",
@@ -87,6 +88,17 @@ impl JobStatus {
             Self::DoneWithRefreshIssue => "completed (refresh issue)",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn display_label(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Queued => tr(lang, "files.job_queued"),
+            Self::Running => tr(lang, "files.job_running"),
+            Self::Done => tr(lang, "files.job_done"),
+            Self::DoneWithRefreshIssue => tr(lang, "files.job_done_refresh_issue"),
+            Self::Failed => tr(lang, "files.job_failed"),
+            Self::Cancelled => tr(lang, "files.job_cancelled"),
         }
     }
 
@@ -156,23 +168,47 @@ pub struct FilesState {
 }
 
 impl FilesState {
-    pub fn new(window: &mut Window, cx: &mut App) -> Self {
+    pub fn new(lang: Lang, window: &mut Window, cx: &mut App) -> Self {
         let local_path = std::env::var_os("USERPROFILE")
             .or_else(|| std::env::var_os("HOME"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         let mut state = Self {
-            host_id: None, remote_path: input(".", "Remote directory", window, cx), local_path,
-            local_entries: Vec::new(), remote_entries: Vec::new(), selected_local: None, selected_remote: None,
-            name: input("", "New name", window, cx), loaded_remote_path: String::new(), loaded_host: None,
-            status: "Select an SSH host and open a directory. SFTP uses verified host keys and key, agent, or saved password authentication.".into(), rx: None,
-            queue: Vec::new(), next_job: 0,
-            editor: None, editor_seq: 0,
+            host_id: None,
+            remote_path: input(".", tr(lang, "files.remote_dir_placeholder"), window, cx),
+            local_path,
+            local_entries: Vec::new(),
+            remote_entries: Vec::new(),
+            selected_local: None,
+            selected_remote: None,
+            name: input("", tr(lang, "files.new_name_placeholder"), window, cx),
+            loaded_remote_path: String::new(),
+            loaded_host: None,
+            status: tr(lang, "files.initial_status").into(),
+            rx: None,
+            queue: Vec::new(),
+            next_job: 0,
+            editor: None,
+            editor_seq: 0,
         };
         if let Err(error) = state.refresh_local() {
             state.status = error.to_string();
         }
         state
+    }
+
+    pub fn set_language(&mut self, lang: Lang, window: &mut Window, cx: &mut App) {
+        let remote_ph = tr(lang, "files.remote_dir_placeholder").to_owned();
+        let name_ph = tr(lang, "files.new_name_placeholder").to_owned();
+        self.remote_path
+            .update(cx, |s, cx| s.set_placeholder(remote_ph, window, cx));
+        self.name
+            .update(cx, |s, cx| s.set_placeholder(name_ph, window, cx));
+        if self.status == tr(Lang::En, "files.initial_status")
+            || self.status == tr(Lang::Zh, "files.initial_status")
+        {
+            self.status = tr(lang, "files.initial_status").into();
+        }
     }
 
     fn refresh_local(&mut self) -> anyhow::Result<()> {
@@ -265,11 +301,12 @@ struct FileViewState<'a> {
 }
 
 /// 将异步 SFTP 结果拆分为主操作与目录刷新状态，统一更新队列、视图缓存与审计结果。
-fn apply_file_result(
+fn apply_file_result_for_lang(
     queue: &mut [TransferJob],
     job_id: u64,
     view: FileViewState<'_>,
     result: FileResult,
+    lang: Lang,
 ) -> (&'static str, bool) {
     let selected_matches = view
         .host_id
@@ -289,17 +326,19 @@ fn apply_file_result(
                 *view.loaded_remote_path = result.path;
                 *view.loaded_host = Some(result.host_binding);
                 *view.selected_remote = None;
-                *view.status = format!(
-                    "{} completed · {} entries",
-                    result.operation,
-                    view.remote_entries.len()
-                );
+                *view.status = match lang {
+                    Lang::Zh => format!("{} 已完成 · 共 {} 项", result.operation, view.remote_entries.len()),
+                    Lang::En => format!("{} completed · {} entries", result.operation, view.remote_entries.len()),
+                };
             } else {
                 *view.selected_remote = None;
-                *view.status = format!(
-                    "{} completed for an outdated host; directory listing discarded",
-                    result.operation
-                );
+                *view.status = match lang {
+                    Lang::Zh => format!("{} 已完成，但当前主机已切换，旧目录列表已忽略", result.operation),
+                    Lang::En => format!(
+                        "{} completed for an outdated host; directory listing discarded",
+                        result.operation
+                    ),
+                };
             }
             ("completed", true)
         }
@@ -307,16 +346,25 @@ fn apply_file_result(
             if is_cancelled_error(&error) {
                 if let Some(job) = job {
                     job.status = JobStatus::Cancelled;
-                    job.detail = "Stopped by user; the process tree was terminated.".into();
+                    job.detail = match lang {
+                        Lang::Zh => "已被用户中止，后台传输进程已终止。".into(),
+                        Lang::En => "Stopped by user; the process tree was terminated.".into(),
+                    };
                 }
-                *view.status = format!("{} cancelled", result.operation);
+                *view.status = match lang {
+                    Lang::Zh => format!("{} 已取消", result.operation),
+                    Lang::En => format!("{} cancelled", result.operation),
+                };
                 ("cancelled", false)
             } else {
                 if let Some(job) = job {
                     job.status = JobStatus::Failed;
                     job.detail = format!("{error:#}");
                 }
-                *view.status = format!("{} failed: {error:#}", result.operation);
+                *view.status = match lang {
+                    Lang::Zh => format!("{} 失败：{error:#}", result.operation),
+                    Lang::En => format!("{} failed: {error:#}", result.operation),
+                };
                 ("failed", false)
             }
         }
@@ -334,17 +382,19 @@ fn apply_file_result(
                 *view.loaded_remote_path = result.path;
                 *view.loaded_host = Some(result.host_binding);
                 *view.selected_remote = None;
-                *view.status = format!(
-                    "{} completed · {} entries",
-                    result.operation,
-                    view.remote_entries.len()
-                );
+                *view.status = match lang {
+                    Lang::Zh => format!("{} 已完成 · 共 {} 项", result.operation, view.remote_entries.len()),
+                    Lang::En => format!("{} completed · {} entries", result.operation, view.remote_entries.len()),
+                };
             } else {
                 *view.selected_remote = None;
-                *view.status = format!(
-                    "{} completed · remote listing discarded because selected host changed",
-                    result.operation
-                );
+                *view.status = match lang {
+                    Lang::Zh => format!("{} 已完成 · 所选主机已切换，目录列表未覆盖", result.operation),
+                    Lang::En => format!(
+                        "{} completed · remote listing discarded because selected host changed",
+                        result.operation
+                    ),
+                };
             }
             ("completed", true)
         }
@@ -362,18 +412,30 @@ fn apply_file_result(
             if let Some(job) = job {
                 job.status = JobStatus::DoneWithRefreshIssue;
                 job.detail = if refresh_cancelled {
-                    "completed; refresh cancelled".into()
+                    match lang {
+                        Lang::Zh => "操作已完成；目录刷新已取消".into(),
+                        Lang::En => "completed; refresh cancelled".into(),
+                    }
                 } else {
-                    format!("completed; refresh failed: {refresh_err:#}")
+                    match lang {
+                        Lang::Zh => format!("操作已完成；目录刷新失败：{refresh_err:#}"),
+                        Lang::En => format!("completed; refresh failed: {refresh_err:#}"),
+                    }
                 };
             }
             *view.status = if refresh_cancelled {
-                format!("{} completed; refresh cancelled", result.operation)
+                match lang {
+                    Lang::Zh => format!("{} 已完成；目录刷新已取消", result.operation),
+                    Lang::En => format!("{} completed; refresh cancelled", result.operation),
+                }
             } else {
-                format!(
-                    "{} completed; refresh failed: {refresh_err:#}",
-                    result.operation
-                )
+                match lang {
+                    Lang::Zh => format!("{} 已完成；目录刷新失败：{refresh_err:#}", result.operation),
+                    Lang::En => format!(
+                        "{} completed; refresh failed: {refresh_err:#}",
+                        result.operation
+                    ),
+                }
             };
             if changes_remote {
                 view.remote_entries.clear();
@@ -392,7 +454,10 @@ fn apply_file_result(
                 job.status = JobStatus::Done;
                 job.detail.clear();
             }
-            *view.status = format!("{} completed", result.operation);
+            *view.status = match lang {
+                Lang::Zh => format!("{} 已完成", result.operation),
+                Lang::En => format!("{} completed", result.operation),
+            };
             if changes_remote {
                 view.remote_entries.clear();
                 view.loaded_remote_path.clear();
@@ -407,25 +472,44 @@ fn apply_file_result(
             if is_cancelled_error(&error) {
                 if let Some(job) = job {
                     job.status = JobStatus::Cancelled;
-                    job.detail = "Stopped by user; the process tree was terminated.".into();
+                    job.detail = match lang {
+                        Lang::Zh => "已被用户中止，后台传输进程已终止。".into(),
+                        Lang::En => "Stopped by user; the process tree was terminated.".into(),
+                    };
                 }
-                *view.status = format!("{} cancelled", result.operation);
+                *view.status = match lang {
+                    Lang::Zh => format!("{} 已取消", result.operation),
+                    Lang::En => format!("{} cancelled", result.operation),
+                };
                 ("cancelled", false)
             } else {
                 if let Some(job) = job {
                     job.status = JobStatus::Failed;
                     job.detail = format!("{error:#}");
                 }
-                *view.status = format!("{} failed: {error:#}", result.operation);
+                *view.status = match lang {
+                    Lang::Zh => format!("{} 失败：{error:#}", result.operation),
+                    Lang::En => format!("{} failed: {error:#}", result.operation),
+                };
                 ("failed", false)
             }
         }
     }
 }
 
+#[allow(dead_code)]
+fn apply_file_result(
+    queue: &mut [TransferJob],
+    job_id: u64,
+    view: FileViewState<'_>,
+    result: FileResult,
+) -> (&'static str, bool) {
+    apply_file_result_for_lang(queue, job_id, view, result, Lang::En)
+}
+
 /// 同步已加载的 SFTP 主机绑定与当前工作区主机列表；配置变化或删除时清除过期列表并取消失效队列任务。
 #[allow(clippy::too_many_arguments)]
-fn sync_sftp_host_state(
+fn sync_sftp_host_state_for_lang(
     hosts: &[core_model::Host],
     host_id: &mut Option<String>,
     loaded_host: &mut Option<SftpHostBinding>,
@@ -434,6 +518,7 @@ fn sync_sftp_host_state(
     selected_remote: &mut Option<usize>,
     queue: &mut [TransferJob],
     status: &mut String,
+    lang: Lang,
 ) {
     let mut invalidated = false;
     if let Some(binding) = loaded_host.as_ref() {
@@ -459,15 +544,47 @@ fn sync_sftp_host_state(
     for job in queue.iter_mut() {
         if job.status == JobStatus::Queued && !hosts.iter().any(|host| host.id == job.host.id) {
             job.status = JobStatus::Cancelled;
-            job.detail = "Host was removed before start.".into();
+            job.detail = match lang {
+                Lang::Zh => "任务启动前目标主机已被删除。".into(),
+                Lang::En => "Host was removed before start.".into(),
+            };
         }
     }
     if removed_selected {
-        *status = "Selected SFTP host was removed. Choose another host and reload.".into();
+        *status = match lang {
+            Lang::Zh => "当前选中的 SFTP 主机已被移除，请选择其他主机并重新加载。".into(),
+            Lang::En => "Selected SFTP host was removed. Choose another host and reload.".into(),
+        };
     } else if invalidated {
-        *status =
-            "Host configuration changed. Reload the remote directory before accessing files.".into();
+        *status = match lang {
+            Lang::Zh => "主机连接配置已变更，请重新加载远程目录后再访问文件。".into(),
+            Lang::En => "Host configuration changed. Reload the remote directory before accessing files.".into(),
+        };
     }
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
+fn sync_sftp_host_state(
+    hosts: &[core_model::Host],
+    host_id: &mut Option<String>,
+    loaded_host: &mut Option<SftpHostBinding>,
+    loaded_remote_path: &mut String,
+    remote_entries: &mut Vec<RemoteEntry>,
+    selected_remote: &mut Option<usize>,
+    queue: &mut [TransferJob],
+    status: &mut String,
+) {
+    sync_sftp_host_state_for_lang(
+        hosts,
+        host_id,
+        loaded_host,
+        loaded_remote_path,
+        remote_entries,
+        selected_remote,
+        queue,
+        status,
+        Lang::En,
+    );
 }
 
 impl Workspace {
@@ -490,7 +607,8 @@ impl Workspace {
     }
 
     pub fn sync_sftp_host_config(&mut self) {
-        sync_sftp_host_state(
+        let lang = self.lang();
+        sync_sftp_host_state_for_lang(
             &self.data.hosts,
             &mut self.files.host_id,
             &mut self.files.loaded_host,
@@ -499,16 +617,18 @@ impl Workspace {
             &mut self.files.selected_remote,
             &mut self.files.queue,
             &mut self.files.status,
+            lang,
         );
     }
 
     pub fn poll_files(&mut self, cx: &mut Context<Self>) {
         if let Some(job_result) = self.files.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            let lang = self.lang();
             self.files.rx = None;
             let result = job_result.result;
             let host_id = result.host_binding.id.clone();
             let operation = result.operation.clone();
-            let (audit_outcome, refresh_local) = apply_file_result(
+            let (audit_outcome, refresh_local) = apply_file_result_for_lang(
                 &mut self.files.queue,
                 job_result.job_id,
                 FileViewState {
@@ -521,11 +641,13 @@ impl Workspace {
                     status: &mut self.files.status,
                 },
                 result,
+                lang,
             );
             if refresh_local && let Err(error) = self.files.refresh_local() {
-                self.files
-                    .status
-                    .push_str(&format!(" · Local refresh failed: {error}"));
+                self.files.status.push_str(&match lang {
+                    Lang::Zh => format!(" · 本地目录刷新失败：{error}"),
+                    Lang::En => format!(" · Local refresh failed: {error}"),
+                });
             }
             self.record(Some(host_id), "sftp", &operation, audit_outcome);
             self.sync_sftp_host_config();
@@ -545,6 +667,7 @@ impl Workspace {
         if self.files.rx.is_some() {
             return;
         }
+        let lang = self.lang();
         let Some(job) = self
             .files
             .queue
@@ -563,8 +686,14 @@ impl Workspace {
             Ok(secret) => secret,
             Err(error) => {
                 job.status = JobStatus::Failed;
-                job.detail = format!("Failed to load saved password: {error:#}");
-                self.files.status = format!("{operation} failed: {error:#}");
+                job.detail = match lang {
+                    Lang::Zh => format!("读取已保存密码失败：{error:#}"),
+                    Lang::En => format!("Failed to load saved password: {error:#}"),
+                };
+                self.files.status = match lang {
+                    Lang::Zh => format!("{operation} 失败：{error:#}"),
+                    Lang::En => format!("{operation} failed: {error:#}"),
+                };
                 self.record(Some(host.id), "sftp", &operation, "failed");
                 self.pump_queue(cx);
                 cx.notify();
@@ -575,7 +704,11 @@ impl Workspace {
         let action = job.action.take().unwrap_or(JobAction::List);
         let (tx, rx) = mpsc::channel();
         self.files.rx = Some(rx);
-        self.files.status = format!("{operation} · {} · working...", host.label);
+        self.files.status = format!(
+            "{operation} · {} · {}",
+            host.label,
+            tr(lang, "files.job_running")
+        );
         let options = self.transport_options();
         std::thread::spawn(move || {
             let client = SftpClient::new(host, options)
@@ -620,6 +753,7 @@ impl Workspace {
     }
 
     fn enqueue_sftp(&mut self, operation: String, action: JobAction, cx: &mut Context<Self>) {
+        let lang = self.lang();
         let Some(host) = self
             .files
             .host_id
@@ -627,12 +761,12 @@ impl Workspace {
             .and_then(|id| self.data.hosts.iter().find(|host| &host.id == id))
             .cloned()
         else {
-            self.message("Select an SFTP host first.", true, cx);
+            self.message(tr(lang, "files.select_host_first"), true, cx);
             return;
         };
         let path = self.files.remote_path.read(cx).value().to_string();
         if path.trim().is_empty() {
-            self.message("Enter a remote directory.", true, cx);
+            self.message(tr(lang, "files.enter_remote_dir"), true, cx);
             return;
         }
         self.files.next_job += 1;
@@ -650,7 +784,11 @@ impl Workspace {
     }
 
     fn run_sftp_list(&mut self, cx: &mut Context<Self>) {
-        self.enqueue_sftp("List directory".into(), JobAction::List, cx);
+        let label = match self.lang() {
+            Lang::Zh => "列出远程目录",
+            Lang::En => "List directory",
+        };
+        self.enqueue_sftp(label.into(), JobAction::List, cx);
     }
 
     fn run_sftp(
@@ -671,6 +809,7 @@ impl Workspace {
     }
 
     fn remote_ready(&mut self, cx: &mut Context<Self>) -> Option<SftpTarget> {
+        let lang = self.lang();
         let Some(host) = self
             .files
             .host_id
@@ -678,13 +817,13 @@ impl Workspace {
             .and_then(|id| self.data.hosts.iter().find(|host| &host.id == id))
             .cloned()
         else {
-            self.message("Select an existing SFTP host first.", true, cx);
+            self.message(tr(lang, "files.select_host_first"), true, cx);
             return None;
         };
         if self.files.loaded_host.as_ref() != Some(&SftpHostBinding::from_host(&host))
             || self.files.loaded_remote_path != self.files.remote_path.read(cx).value().as_str()
         {
-            self.message("Open the selected remote directory and wait for it to load before modifying files.", true, cx);
+            self.message(tr(lang, "files.wait_directory_load"), true, cx);
             None
         } else {
             Some(SftpTarget {
@@ -695,12 +834,13 @@ impl Workspace {
     }
 
     fn sftp_target_ready(&mut self, target: &SftpTarget, cx: &mut Context<Self>) -> bool {
+        let lang = self.lang();
         let Some(current) = self.remote_ready(cx) else {
             return false;
         };
         // A different, fully loaded directory must not inherit an earlier confirmation.
         if current != *target {
-            self.message("The SFTP host or directory changed while the dialog was open. Retry the operation.", true, cx);
+            self.message(tr(lang, "files.host_changed_retry"), true, cx);
             false
         } else {
             true
@@ -721,13 +861,18 @@ impl Workspace {
         if !self.sftp_target_ready(&target, cx) {
             return;
         }
+        let lang = self.lang();
+        let host_prefix = match lang {
+            Lang::Zh => "目标主机",
+            Lang::En => "Host",
+        };
         let description = format!(
-            "Host: {} · {}:{}\n\n{description}",
+            "{host_prefix}: {} · {}:{}\n\n{description}",
             target.host.label,
             target.host.destination(),
             target.host.port
         );
-        let confirmed = confirm_dialog(window, cx, &description);
+        let confirmed = confirm_dialog(lang, window, cx, &description);
         cx.spawn_in(window, async move |this, cx| {
             if confirmed.await {
                 let _ = this.update(cx, |this, cx| {
@@ -741,6 +886,7 @@ impl Workspace {
     }
 
     fn upload_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
         let Some(target) = self.remote_ready(cx) else {
             return;
         };
@@ -750,21 +896,33 @@ impl Workspace {
             .and_then(|i| self.files.local_entries.get(i))
             .cloned()
         else {
-            self.message("Select a local file first.", true, cx);
+            self.message(tr(lang, "files.select_local_first"), true, cx);
             return;
         };
         if entry.is_dir {
             let remote = remote_join(&target.path, &entry.name);
             let remote_parent = target.path.clone();
-            self.confirm_transfer(
-                target,
-                format!("Upload folder {}", entry.name),
-                true,
-                &format!(
+            let op = match lang {
+                Lang::Zh => format!("上传文件夹 {}", entry.name),
+                Lang::En => format!("Upload folder {}", entry.name),
+            };
+            let desc = match lang {
+                Lang::Zh => format!(
+                    "确定将本地目录 {} 及其全部子目录递归上传到远程路径 {}？已存在的同名文件将被覆盖。",
+                    entry.path.display(),
+                    remote
+                ),
+                Lang::En => format!(
                     "Recursively upload {} including all subfolders to {} on the selected host? Existing destination files will be overwritten.",
                     entry.path.display(),
                     remote
                 ),
+            };
+            self.confirm_transfer(
+                target,
+                op,
+                true,
+                &desc,
                 move |client| client.upload_dir_into(&entry.path, &remote_parent),
                 window,
                 cx,
@@ -772,15 +930,27 @@ impl Workspace {
             return;
         }
         let remote = remote_join(&target.path, &entry.name);
-        self.confirm_transfer(
-            target,
-            format!("Upload {}", entry.name),
-            true,
-            &format!(
+        let op = match lang {
+            Lang::Zh => format!("上传 {}", entry.name),
+            Lang::En => format!("Upload {}", entry.name),
+        };
+        let desc = match lang {
+            Lang::Zh => format!(
+                "确定将本地文件 {} 上传到远程路径 {}？已存在的同名文件将被覆盖。",
+                entry.path.display(),
+                remote
+            ),
+            Lang::En => format!(
                 "Upload {} to {} on the selected host? An existing destination file will be overwritten.",
                 entry.path.display(),
                 remote
             ),
+        };
+        self.confirm_transfer(
+            target,
+            op,
+            true,
+            &desc,
             move |client| client.upload(&entry.path, &remote),
             window,
             cx,
@@ -788,6 +958,7 @@ impl Workspace {
     }
 
     fn download_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
         let Some(target) = self.remote_ready(cx) else {
             return;
         };
@@ -796,25 +967,35 @@ impl Workspace {
             .selected_remote
             .and_then(|i| self.files.remote_entries.get(i))
         else {
-            self.message("Select a remote file first.", true, cx);
+            self.message(tr(lang, "files.select_remote_first"), true, cx);
             return;
         };
         if entry.is_dir {
             let name = entry.name.clone();
             let remote = remote_join(&target.path, &name);
-            let operation = format!("Download folder {name}");
-            let selected = pick_path(cx, "Choose download destination folder", true);
+            let operation = match lang {
+                Lang::Zh => format!("下载文件夹 {name}"),
+                Lang::En => format!("Download folder {name}"),
+            };
+            let selected = pick_path(cx, tr(lang, "files.download_dest_prompt"), true);
             cx.spawn_in(window, async move |this, cx| match selected.await {
                 Ok(Some(local)) => {
                     let _ = this.update_in(cx, |this, window, cx| {
+                        let desc = match this.lang() {
+                            Lang::Zh => format!(
+                                "确定将远程目录 {remote} 递归下载到本地目录 {}？将在目标目录中创建 {name} 子目录，已存在的文件可能被覆盖。",
+                                local.display()
+                            ),
+                            Lang::En => format!(
+                                "Recursively download {remote} into {}? A subfolder named {name} will be created and existing destination files may be overwritten.",
+                                local.display()
+                            ),
+                        };
                         this.confirm_transfer(
                             target,
                             operation,
                             false,
-                            &format!(
-                                "Recursively download {remote} into {}? A subfolder named {name} will be created and existing destination files may be overwritten.",
-                                local.display()
-                            ),
+                            &desc,
                             move |client| client.download_tree(&remote, &local),
                             window,
                             cx,
@@ -824,7 +1005,15 @@ impl Workspace {
                 Ok(None) => {}
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.message(format!("Could not choose a download destination: {error:#}"), true, cx);
+                        let lang = this.lang();
+                        this.message(
+                            match lang {
+                                Lang::Zh => format!("选择下载保存目录失败：{error:#}"),
+                                Lang::En => format!("Could not choose a download destination: {error:#}"),
+                            },
+                            true,
+                            cx,
+                        );
                     });
                 }
             })
@@ -833,21 +1022,30 @@ impl Workspace {
         }
         let name = entry.name.clone();
         let remote = remote_join(&target.path, &name);
-        let operation = format!("Download {name}");
-        // Keep this target across both the save chooser and the confirmation.
+        let operation = match lang {
+            Lang::Zh => format!("下载 {name}"),
+            Lang::En => format!("Download {name}"),
+        };
         let selected = save_path(cx, &self.files.local_path, &name);
         cx.spawn_in(window, async move |this, cx| {
             match selected.await {
                 Ok(Some(local)) => {
                     let _ = this.update_in(cx, |this, window, cx| {
+                        let desc = match this.lang() {
+                            Lang::Zh => format!(
+                                "确定从所选主机下载 {remote} 到本地路径 {}？已存在的同名文件将被覆盖。",
+                                local.display()
+                            ),
+                            Lang::En => format!(
+                                "Download {remote} from the selected host to {}? An existing destination file will be overwritten.",
+                                local.display()
+                            ),
+                        };
                         this.confirm_transfer(
                             target,
                             operation,
                             false,
-                            &format!(
-                                "Download {remote} from the selected host to {}? An existing destination file will be overwritten.",
-                                local.display()
-                            ),
+                            &desc,
                             move |client| client.download(&remote, &local),
                             window,
                             cx,
@@ -857,7 +1055,15 @@ impl Workspace {
                 Ok(None) => {}
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.message(format!("Could not choose a download destination: {error:#}"), true, cx);
+                        let lang = this.lang();
+                        this.message(
+                            match lang {
+                                Lang::Zh => format!("选择下载保存路径失败：{error:#}"),
+                                Lang::En => format!("Could not choose a download destination: {error:#}"),
+                            },
+                            true,
+                            cx,
+                        );
                     });
                 }
             }
@@ -871,6 +1077,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.lang();
         let Some(target) = self.remote_ready(cx) else {
             return;
         };
@@ -880,7 +1087,7 @@ impl Workspace {
                 || name.contains(['/', '\\', '\n', '\r', '\0'])
                 || matches!(name.as_str(), "." | ".."))
         {
-            self.message("Enter a single valid file or directory name.", true, cx);
+            self.message(tr(lang, "files.enter_valid_name"), true, cx);
             return;
         }
         let destination = remote_join(&target.path, &name);
@@ -890,38 +1097,62 @@ impl Workspace {
                 .selected_remote
                 .and_then(|i| self.files.remote_entries.get(i))
             else {
-                self.message("Select a remote item first.", true, cx);
+                self.message(tr(lang, "files.select_remote_item"), true, cx);
                 return;
             };
             let source = remote_join(&target.path, &entry.name);
             let is_dir = entry.is_dir;
             if delete {
+                let op = match lang {
+                    Lang::Zh => format!("删除 {source}"),
+                    Lang::En => format!("Remove {source}"),
+                };
+                let desc = match lang {
+                    Lang::Zh => format!("确定从远程主机永久删除 {source}？（若是目录须为空目录）"),
+                    Lang::En => format!("Permanently remove {source} from the remote host? Directories must be empty."),
+                };
                 self.confirm_transfer(
                     target,
-                    format!("Remove {source}"),
+                    op,
                     true,
-                    &format!("Permanently remove {source} from the remote host? Directories must be empty."),
+                    &desc,
                     move |client| client.remove(&source, is_dir),
                     window,
                     cx,
                 );
             } else {
+                let op = match lang {
+                    Lang::Zh => format!("重命名 {source}"),
+                    Lang::En => format!("Rename {source}"),
+                };
+                let desc = match lang {
+                    Lang::Zh => format!("确定在远程主机上将 {source} 重命名为 {destination}？"),
+                    Lang::En => format!("Rename {source} to {destination} on the remote host?"),
+                };
                 self.confirm_transfer(
                     target,
-                    format!("Rename {source}"),
+                    op,
                     true,
-                    &format!("Rename {source} to {destination} on the remote host?"),
+                    &desc,
                     move |client| client.rename(&source, &destination),
                     window,
                     cx,
                 );
             }
         } else {
+            let op = match lang {
+                Lang::Zh => format!("创建目录 {destination}"),
+                Lang::En => format!("Create {destination}"),
+            };
+            let desc = match lang {
+                Lang::Zh => format!("确定在远程主机上创建目录 {destination}？"),
+                Lang::En => format!("Create directory {destination} on the remote host?"),
+            };
             self.confirm_transfer(
                 target,
-                format!("Create {destination}"),
+                op,
                 true,
-                &format!("Create directory {destination} on the remote host?"),
+                &desc,
                 move |client| client.mkdir(&destination),
                 window,
                 cx,
@@ -930,7 +1161,8 @@ impl Workspace {
     }
 
     fn choose_local_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = pick_path(cx, "Choose a local folder", true);
+        let lang = self.lang();
+        let selected = pick_path(cx, tr(lang, "files.choose_folder_prompt"), true);
         cx.spawn_in(window, async move |this, cx| match selected.await {
             Ok(Some(path)) => {
                 let _ = this.update(cx, |this, cx| {
@@ -944,8 +1176,12 @@ impl Workspace {
             Ok(None) => {}
             Err(error) => {
                 let _ = this.update(cx, |this, cx| {
+                    let lang = this.lang();
                     this.message(
-                        format!("Could not choose a local folder: {error:#}"),
+                        match lang {
+                            Lang::Zh => format!("选择本地文件夹失败：{error:#}"),
+                            Lang::En => format!("Could not choose a local folder: {error:#}"),
+                        },
                         true,
                         cx,
                     );
@@ -956,12 +1192,13 @@ impl Workspace {
     }
 
     fn handle_external_drop(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let lang = self.lang();
         let Some(target) = self.remote_ready(cx) else {
             return;
         };
         let plans = plan_dropped_uploads(paths, &target.path);
         if plans.is_empty() {
-            self.message("No valid local files or folders were dropped.", true, cx);
+            self.message(tr(lang, "files.no_valid_drop"), true, cx);
             return;
         }
         let count = plans.len();
@@ -969,28 +1206,39 @@ impl Workspace {
             let local_path = plan.local_path;
             let remote_target = plan.remote_target;
             if plan.is_dir {
+                let op = match lang {
+                    Lang::Zh => format!("上传文件夹 {}", plan.name),
+                    Lang::En => format!("Upload folder {}", plan.name),
+                };
                 self.run_sftp(
-                    format!("Upload folder {}", plan.name),
+                    op,
                     true,
                     move |client| client.upload_dir_into(&local_path, &remote_target),
                     cx,
                 );
             } else {
+                let op = match lang {
+                    Lang::Zh => format!("上传 {}", plan.name),
+                    Lang::En => format!("Upload {}", plan.name),
+                };
                 self.run_sftp(
-                    format!("Upload {}", plan.name),
+                    op,
                     true,
                     move |client| client.upload(&local_path, &remote_target),
                     cx,
                 );
             }
         }
-        self.files.status = format!("Queued {count} dropped item(s) for upload to {}", target.path);
+        self.files.status = match lang {
+            Lang::Zh => format!("已将 {count} 个拖入条目加入上传队列，目标路径：{}", target.path),
+            Lang::En => format!("Queued {count} dropped item(s) for upload to {}", target.path),
+        };
         cx.notify();
     }
 
     pub fn render_files(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Div {
         self.sync_sftp_host_config();
-        let lang = &self.data.preferences.language;
+        let lang = self.lang();
         let sftp_hosts: Vec<_> = self
             .data
             .hosts
@@ -998,162 +1246,674 @@ impl Workspace {
             .filter(|host| host.protocol.supports_sftp())
             .cloned()
             .collect();
-        div().relative().flex().flex_col().size_full()
-            .child(div().p_6().child(section_title("SFTP", "Move files between your computer and your infrastructure.")))
-            .child(div().px_6().pb_4().flex().flex_wrap().gap_2()
-                .children(sftp_hosts.iter().enumerate().map(|(index, host)| {
-                    let id = host.id.clone();
-                    button(("sftp-host", index), host.label.clone()).when(self.files.host_id.as_ref() == Some(&host.id), |b| b.border_color(theme::accent()).text_color(theme::accent()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.running_job() {
-                                this.files.host_id = Some(id.clone());
-                                this.files.remote_entries.clear();
-                                this.files.loaded_host = None;
-                                this.files.loaded_remote_path.clear();
-                                this.files.selected_remote = None;
-                                cx.notify();
-                            }
-                        }))
-                })))
-            .when(sftp_hosts.is_empty(), |body| body.child(empty("No SSH hosts", "Add an SSH host in Vaults first. SFTP and remote editing require SSH hosts.")))
-            .child(div().flex().flex_1().min_h_0().border_t_1().border_color(theme::border())
-                .child(div().w(relative(0.5)).flex().flex_col().min_w_0()
-                    .child(div().p_4().flex().flex_col().gap_3().border_b_1().border_color(theme::border())
-                        .child(div().flex().justify_between().child(badge("LOCAL", theme::muted()))
-                            .child(button("choose-local-folder", "Choose folder").on_click(cx.listener(|this, _, window, cx| this.choose_local_folder(window, cx)))))
-                        .child(div().text_xs().text_color(theme::muted()).truncate().child(self.files.local_path.to_string_lossy().into_owned())))
-                    .child(button("local-parent", "↑ Parent directory").on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(parent) = this.files.local_path.parent() { this.files.local_path = parent.to_path_buf(); if let Err(error) = this.files.refresh_local() { this.message(error.to_string(), true, cx); } cx.notify(); }
-                    })))
-                    .child(div().id("local-files-scroll").overflow_y_scroll().flex_1().min_h_0().children(self.files.local_entries.iter().enumerate().map(|(index, entry)| {
-                        let path = entry.path.clone();
-                        let is_dir = entry.is_dir;
-                        div().id(("local-file", index)).flex().items_center().gap_2().p_3().cursor_pointer()
-                            .bg(if self.files.selected_local == Some(index) { theme::elevated() } else { theme::background() }).hover(|s| s.bg(theme::panel()))
-                            .child(div().text_color(if is_dir { theme::accent() } else { theme::muted() }).child(if is_dir { "□" } else { "·" }))
-                            .child(div().flex_1().truncate().child(entry.name.clone()))
-                            .child(div().text_xs().text_color(theme::muted()).child(if is_dir { "Folder".into() } else { format!("{} B", entry.size) }))
-                            .when(is_dir, |body| body.child(button(("local-open", index), "Open").on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation(); this.files.local_path = path.clone(); if let Err(error) = this.files.refresh_local() { this.message(error.to_string(), true, cx); } cx.notify();
-                            }))))
-                            .on_click(cx.listener(move |this, _, _, cx| { this.files.selected_local = Some(index); cx.notify(); }))
-                    }))))
-                .child(div().id("remote-drop-zone").w(relative(0.5)).flex().flex_col().min_w_0().border_l_1().border_color(theme::border())
-                    .drag_over::<ExternalPaths>(|style, _, _, _| style.border_2().border_color(theme::accent()).bg(theme::elevated()))
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                        this.handle_external_drop(paths.paths(), cx);
-                    }))
-                    .child(div().p_4().flex().flex_col().gap_3().border_b_1().border_color(theme::border())
-                        .child(div().flex().items_center().justify_between().gap_2()
-                            .child(badge("REMOTE", theme::accent()))
-                            .child(div().text_xs().text_color(theme::muted()).child("Drop files here to upload")))
-                        .child(div().flex().gap_2().child(div().flex_1().child(Input::new(&self.files.remote_path))).child(primary("remote-go", "Go").on_click(cx.listener(|this, _, _, cx| this.run_sftp_list(cx))))))
-                    .child(button("remote-parent", "↑ Parent directory").on_click(cx.listener(|this, _, window, cx| {
-                        if this.running_job() { return; }
-                        let current = this.files.remote_path.read(cx).value().to_string();
-                        let parent = if current == "/" { "/".into() } else { remote_join(&current, "..") };
-                        this.files.remote_path.update(cx, |state, cx| state.set_value(parent, window, cx));
-                        this.run_sftp_list(cx);
-                    })))
-                    .child(div().id("remote-files-scroll").overflow_y_scroll().flex_1().min_h_0().children(self.files.remote_entries.iter().enumerate().map(|(index, entry)| {
-                        let path = remote_join(&self.files.loaded_remote_path, &entry.name);
-                        let edit_path = path.clone();
-                        let edit_label = tr_code(lang, "common.edit").to_owned();
-                        div().id(("remote-file", index)).flex().items_center().gap_2().p_3().cursor_pointer()
-                            .bg(if self.files.selected_remote == Some(index) { theme::elevated() } else { theme::background() }).hover(|s| s.bg(theme::panel()))
-                            .child(div().text_color(if entry.is_dir { theme::accent() } else { theme::muted() }).child(if entry.is_dir { "□" } else { "·" }))
-                            .child(div().flex_1().truncate().child(entry.name.clone()))
-                            .child(div().text_xs().text_color(theme::muted()).child(entry.size.map(|size| format!("{size} B")).unwrap_or_default()))
-                            .when(!entry.is_dir, |body| body.child(button(("remote-edit", index), edit_label).on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                if let Some(target) = this.remote_ready(cx) {
-                                    this.open_remote_file_editor(target.host, edit_path.clone(), window, cx);
-                                }
-                            }))))
-                            .when(entry.is_dir, |body| body.child(button(("remote-open", index), "Open").on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation(); if this.running_job() { return; }
-                                this.files.remote_path.update(cx, |state, cx| state.set_value(path.clone(), window, cx)); this.run_sftp_list(cx);
-                            }))))
-                            .on_click(cx.listener(move |this, _, _, cx| { this.files.selected_remote = Some(index); cx.notify(); }))
-                    })))))
-            .child(div().p_4().flex().flex_col().gap_3().border_t_1().border_color(theme::border())
-                .child(div().flex().flex_wrap().items_center().gap_2()
-                    .child(primary("upload-file", format!("{}  →", tr_code(lang, "files.upload"))).on_click(cx.listener(|this, _, window, cx| this.upload_file(window, cx))))
-                    .child(button("download-file", format!("←  {}", tr_code(lang, "files.download"))).on_click(cx.listener(|this, _, window, cx| this.download_file(window, cx))))
-                    .child(div().w(px(155.)).child(Input::new(&self.files.name)))
-                    .child(button("remote-mkdir", tr_code(lang, "files.new_folder").to_owned()).on_click(cx.listener(|this, _, window, cx| this.modify_remote(false, false, window, cx))))
-                    .child(button("remote-rename", tr_code(lang, "files.rename").to_owned()).on_click(cx.listener(|this, _, window, cx| this.modify_remote(true, false, window, cx))))
-                    .child(button("remote-delete", tr_code(lang, "files.delete").to_owned()).text_color(theme::red()).on_click(cx.listener(|this, _, window, cx| this.modify_remote(false, true, window, cx)))))
-                .when(!self.files.queue.is_empty(), |body| body.child(self.render_transfer_queue(cx)))
-                .child(div().text_xs().text_color(theme::muted()).child(self.files.status.clone())))
+
+        let table_header = |col_name: &str, col_size: &str, col_action: &str| {
+            div()
+                .h(px(30.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .bg(theme::sidebar())
+                .border_b_1()
+                .border_color(theme::border())
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::muted())
+                .child(div().flex_1().min_w_0().child(col_name.to_owned()))
+                .child(div().w(px(88.)).flex_shrink_0().text_right().child(col_size.to_owned()))
+                .child(div().w(px(84.)).flex_shrink_0().text_right().child(col_action.to_owned()))
+        };
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(
+                div()
+                    .px_6()
+                    .pt_6()
+                    .pb_4()
+                    .child(page_header(
+                        AppIcon::FolderOpen,
+                        tr(lang, "files.title").to_owned(),
+                        tr(lang, "files.subtitle").to_owned(),
+                    )),
+            )
+            .when(!sftp_hosts.is_empty(), |root| {
+                root.child(
+                    div().px_6().pb_4().flex().flex_wrap().gap_2().children(
+                        sftp_hosts.iter().enumerate().map(|(index, host)| {
+                            let id = host.id.clone();
+                            let active = self.files.host_id.as_ref() == Some(&host.id);
+                            icon_button(("sftp-host", index), AppIcon::Server, host.label.clone())
+                                .when(active, |b| {
+                                    b.bg(theme::accent_soft())
+                                        .border_color(theme::accent())
+                                        .text_color(theme::accent())
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.running_job() {
+                                        this.files.host_id = Some(id.clone());
+                                        this.files.remote_entries.clear();
+                                        this.files.loaded_host = None;
+                                        this.files.loaded_remote_path.clear();
+                                        this.files.selected_remote = None;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                    ),
+                )
+            })
+            .when(sftp_hosts.is_empty(), |body| {
+                body.child(empty_with_icon(
+                    AppIcon::Server,
+                    tr(lang, "files.no_ssh_hosts").to_owned(),
+                    tr(lang, "files.no_ssh_hosts_detail").to_owned(),
+                ))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .w(relative(0.5))
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .p_4()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .border_b_1()
+                                    .border_color(theme::border())
+                                    .child(
+                                        div()
+                                            .h(px(32.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(icon_badge(
+                                                AppIcon::HardDrive,
+                                                tr(lang, "files.local_pane").to_owned(),
+                                                theme::muted(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        compact_icon_button(
+                                                            "local-parent",
+                                                            AppIcon::FolderUp,
+                                                            tr(lang, "files.parent_dir").to_owned(),
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(parent) = this.files.local_path.parent() {
+                                                                this.files.local_path = parent.to_path_buf();
+                                                                if let Err(error) = this.files.refresh_local() {
+                                                                    this.message(error.to_string(), true, cx);
+                                                                }
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                    )
+                                                    .child(
+                                                        compact_icon_button(
+                                                            "choose-local-folder",
+                                                            AppIcon::FolderOpen,
+                                                            tr(lang, "files.choose_folder").to_owned(),
+                                                        )
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.choose_local_folder(window, cx)
+                                                        })),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(34.))
+                                            .px_3()
+                                            .rounded_md()
+                                            .bg(theme::panel())
+                                            .border_1()
+                                            .border_color(theme::border())
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family("Consolas")
+                                                    .text_color(theme::text())
+                                                    .truncate()
+                                                    .child(
+                                                        self.files
+                                                            .local_path
+                                                            .to_string_lossy()
+                                                            .into_owned(),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            .child(table_header(
+                                tr(lang, "files.col_name"),
+                                tr(lang, "files.col_size"),
+                                tr(lang, "files.col_action"),
+                            ))
+                            .child(
+                                div()
+                                    .id("local-files-scroll")
+                                    .overflow_y_scroll()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .children(self.files.local_entries.iter().enumerate().map(
+                                        |(index, entry)| {
+                                            let path = entry.path.clone();
+                                            let is_dir = entry.is_dir;
+                                            let selected = self.files.selected_local == Some(index);
+                                            div()
+                                                .id(("local-file", index))
+                                                .h(px(38.))
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .px_3()
+                                                .border_b_1()
+                                                .border_color(theme::subtle_border())
+                                                .cursor_pointer()
+                                                .bg(if selected {
+                                                    theme::elevated()
+                                                } else {
+                                                    theme::background()
+                                                })
+                                                .hover(|s| s.bg(theme::panel()))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_color(if is_dir {
+                                                            theme::accent()
+                                                        } else {
+                                                            theme::muted()
+                                                        })
+                                                        .child(crate::icons::icon(
+                                                            if is_dir {
+                                                                AppIcon::Folder
+                                                            } else {
+                                                                AppIcon::File
+                                                            },
+                                                            15.,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_sm()
+                                                        .child(entry.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(88.))
+                                                        .flex_shrink_0()
+                                                        .text_right()
+                                                        .text_xs()
+                                                        .text_color(theme::muted())
+                                                        .child(if is_dir {
+                                                            tr(lang, "files.folder_type").to_owned()
+                                                        } else {
+                                                            editor::format_byte_size(entry.size as usize)
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(84.))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .justify_end()
+                                                        .when(is_dir, |cell| {
+                                                            cell.child(
+                                                                compact_icon_button(
+                                                                    ("local-open", index),
+                                                                    AppIcon::FolderOpen,
+                                                                    tr(lang, "common.open").to_owned(),
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.files.local_path = path.clone();
+                                                                        if let Err(error) =
+                                                                            this.files.refresh_local()
+                                                                        {
+                                                                            this.message(
+                                                                                error.to_string(),
+                                                                                true,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            )
+                                                        }),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.files.selected_local = Some(index);
+                                                    cx.notify();
+                                                }))
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("remote-drop-zone")
+                            .w(relative(0.5))
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .border_l_1()
+                            .border_color(theme::border())
+                            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                                style
+                                    .border_2()
+                                    .border_color(theme::accent())
+                                    .bg(theme::elevated())
+                            })
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                                this.handle_external_drop(paths.paths(), cx);
+                            }))
+                            .child(
+                                div()
+                                    .p_4()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .border_b_1()
+                                    .border_color(theme::border())
+                                    .child(
+                                        div()
+                                            .h(px(32.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(icon_badge(
+                                                AppIcon::Server,
+                                                tr(lang, "files.remote_pane").to_owned(),
+                                                theme::accent(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_right()
+                                                    .text_xs()
+                                                    .text_color(theme::muted())
+                                                    .child(tr(lang, "files.drop_hint").to_owned()),
+                                            )
+                                            .child(
+                                                compact_icon_button(
+                                                    "remote-parent",
+                                                    AppIcon::FolderUp,
+                                                    tr(lang, "files.parent_dir").to_owned(),
+                                                )
+                                                .on_click(cx.listener(
+                                                    |this, _, window, cx| {
+                                                        if this.running_job() {
+                                                            return;
+                                                        }
+                                                        let current =
+                                                            this.files.remote_path.read(cx).value().to_string();
+                                                        let parent = if current == "/" {
+                                                            "/".into()
+                                                        } else {
+                                                            remote_join(&current, "..")
+                                                        };
+                                                        this.files.remote_path.update(cx, |state, cx| {
+                                                            state.set_value(parent, window, cx)
+                                                        });
+                                                        this.run_sftp_list(cx);
+                                                    },
+                                                )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(34.))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(Input::new(&self.files.remote_path)),
+                                            )
+                                            .child(
+                                                primary_icon_button(
+                                                    "remote-go",
+                                                    AppIcon::ArrowRight,
+                                                    tr(lang, "common.go").to_owned(),
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.run_sftp_list(cx)
+                                                })),
+                                            ),
+                                    ),
+                            )
+                            .child(table_header(
+                                tr(lang, "files.col_name"),
+                                tr(lang, "files.col_size"),
+                                tr(lang, "files.col_action"),
+                            ))
+                            .child(
+                                div()
+                                    .id("remote-files-scroll")
+                                    .overflow_y_scroll()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .children(self.files.remote_entries.iter().enumerate().map(
+                                        |(index, entry)| {
+                                            let path =
+                                                remote_join(&self.files.loaded_remote_path, &entry.name);
+                                            let edit_path = path.clone();
+                                            let edit_label = tr(lang, "files.edit_file").to_owned();
+                                            let open_label = tr(lang, "common.open").to_owned();
+                                            let selected = self.files.selected_remote == Some(index);
+                                            div()
+                                                .id(("remote-file", index))
+                                                .h(px(38.))
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .px_3()
+                                                .border_b_1()
+                                                .border_color(theme::subtle_border())
+                                                .cursor_pointer()
+                                                .bg(if selected {
+                                                    theme::elevated()
+                                                } else {
+                                                    theme::background()
+                                                })
+                                                .hover(|s| s.bg(theme::panel()))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_color(if entry.is_dir {
+                                                            theme::accent()
+                                                        } else {
+                                                            theme::muted()
+                                                        })
+                                                        .child(crate::icons::icon(
+                                                            if entry.is_dir {
+                                                                AppIcon::Folder
+                                                            } else {
+                                                                AppIcon::File
+                                                            },
+                                                            15.,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_sm()
+                                                        .child(entry.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(88.))
+                                                        .flex_shrink_0()
+                                                        .text_right()
+                                                        .text_xs()
+                                                        .text_color(theme::muted())
+                                                        .child(if entry.is_dir {
+                                                            tr(lang, "files.folder_type").to_owned()
+                                                        } else {
+                                                            entry
+                                                                .size
+                                                                .map(|size| {
+                                                                    editor::format_byte_size(
+                                                                        size as usize,
+                                                                    )
+                                                                })
+                                                                .unwrap_or_default()
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(84.))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .justify_end()
+                                                        .when(!entry.is_dir, |cell| {
+                                                            cell.child(
+                                                                compact_icon_button(
+                                                                    ("remote-edit", index),
+                                                                    AppIcon::FileCode,
+                                                                    edit_label,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        cx.stop_propagation();
+                                                                        if let Some(target) =
+                                                                            this.remote_ready(cx)
+                                                                        {
+                                                                            this.open_remote_file_editor(
+                                                                                target.host,
+                                                                                edit_path.clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                )),
+                                                            )
+                                                        })
+                                                        .when(entry.is_dir, |cell| {
+                                                            cell.child(
+                                                                compact_icon_button(
+                                                                    ("remote-open", index),
+                                                                    AppIcon::FolderOpen,
+                                                                    open_label,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        cx.stop_propagation();
+                                                                        if this.running_job() {
+                                                                            return;
+                                                                        }
+                                                                        this.files.remote_path.update(
+                                                                            cx,
+                                                                            |state, cx| {
+                                                                                state.set_value(
+                                                                                    path.clone(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                )
+                                                                            },
+                                                                        );
+                                                                        this.run_sftp_list(cx);
+                                                                    },
+                                                                )),
+                                                            )
+                                                        }),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.files.selected_remote = Some(index);
+                                                    cx.notify();
+                                                }))
+                                        },
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .bg(theme::sidebar())
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                primary_icon_button(
+                                    "upload-file",
+                                    AppIcon::Upload,
+                                    tr(lang, "files.upload").to_owned(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.upload_file(window, cx)
+                                })),
+                            )
+                            .child(
+                                icon_button(
+                                    "download-file",
+                                    AppIcon::Download,
+                                    tr(lang, "files.download").to_owned(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.download_file(window, cx)
+                                })),
+                            )
+                            .child(div().w(px(1.)).h(px(20.)).mx_1().bg(theme::border()))
+                            .child(div().w(px(190.)).child(Input::new(&self.files.name)))
+                            .child(
+                                icon_button(
+                                    "remote-mkdir",
+                                    AppIcon::FolderPlus,
+                                    tr(lang, "files.new_folder").to_owned(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.modify_remote(false, false, window, cx)
+                                })),
+                            )
+                            .child(
+                                icon_button(
+                                    "remote-rename",
+                                    AppIcon::Pencil,
+                                    tr(lang, "files.rename").to_owned(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.modify_remote(true, false, window, cx)
+                                })),
+                            )
+                            .child(
+                                danger_icon_button(
+                                    "remote-delete",
+                                    AppIcon::Trash2,
+                                    tr(lang, "files.delete").to_owned(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.modify_remote(false, true, window, cx)
+                                })),
+                            ),
+                    )
+                    .when(!self.files.queue.is_empty(), |body| {
+                        body.child(self.render_transfer_queue(cx))
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .child(self.files.status.clone()),
+                    ),
+            )
             .when_some(self.files.editor.as_ref(), |body, editor| {
                 body.child(self.render_remote_file_editor(editor, cx))
             })
     }
 
     fn render_transfer_queue(&self, cx: &mut Context<Self>) -> Div {
-        let rows =
-            self.files.queue.iter().enumerate().map(|(index, job)| {
-                let id = job.id;
-                let cancellable = matches!(job.status, JobStatus::Queued | JobStatus::Running);
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(theme::panel())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .child(job.label.clone()),
-                    )
-                    .child(
+        let lang = self.lang();
+        let rows = self.files.queue.iter().enumerate().map(|(index, job)| {
+            let id = job.id;
+            let cancellable = matches!(job.status, JobStatus::Queued | JobStatus::Running);
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2p5()
+                .py_1p5()
+                .rounded_md()
+                .bg(theme::panel())
+                .border_1()
+                .border_color(theme::subtle_border())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .child(job.label.clone()),
+                )
+                .child(badge(job.status.display_label(lang), job.status.color()))
+                .when(!job.detail.is_empty(), |row| {
+                    row.child(
                         div()
                             .text_xs()
-                            .text_color(job.status.color())
-                            .child(job.status.label()),
+                            .text_color(theme::muted())
+                            .max_w(px(260.))
+                            .truncate()
+                            .child(job.detail.clone()),
                     )
-                    .when(!job.detail.is_empty(), |row| {
-                        row.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::muted())
-                                .max_w(px(260.))
-                                .truncate()
-                                .child(job.detail.clone()),
+                })
+                .when(cancellable, |row| {
+                    row.child(
+                        compact_icon_button(
+                            ("cancel-transfer", index),
+                            AppIcon::Close,
+                            tr(lang, "common.cancel").to_owned(),
                         )
-                    })
-                    .when(cancellable, |row| {
-                        row.child(button(("cancel-transfer", index), "Cancel").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                if let Some(job) =
-                                    this.files.queue.iter_mut().find(|job| job.id == id)
-                                {
-                                    match job.status {
-                                        JobStatus::Queued => {
-                                            job.status = JobStatus::Cancelled;
-                                            job.detail = "Removed from queue before start.".into();
-                                        }
-                                        JobStatus::Running => {
-                                            job.cancel.store(true, Ordering::Release);
-                                        }
-                                        _ => {}
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let lang = this.lang();
+                            if let Some(job) =
+                                this.files.queue.iter_mut().find(|job| job.id == id)
+                            {
+                                match job.status {
+                                    JobStatus::Queued => {
+                                        job.status = JobStatus::Cancelled;
+                                        job.detail = match lang {
+                                            Lang::Zh => "在启动前从队列中移除。".into(),
+                                            Lang::En => "Removed from queue before start.".into(),
+                                        };
                                     }
+                                    JobStatus::Running => {
+                                        job.cancel.store(true, Ordering::Release);
+                                    }
+                                    _ => {}
                                 }
-                                cx.notify();
-                            }),
-                        ))
-                    })
-            });
+                            }
+                            cx.notify();
+                        })),
+                    )
+                })
+        });
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1p5()
             .child(
                 div()
                     .flex()
@@ -1162,16 +1922,24 @@ impl Workspace {
                     .child(
                         div()
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::muted())
-                            .child(format!("TRANSFERS · {}", self.files.queue.len())),
+                            .child(format!(
+                                "{} · {}",
+                                tr(lang, "files.transfers_title"),
+                                self.files.queue.len()
+                            )),
                     )
                     .child(
-                        button("clear-finished-transfers", "Clear finished").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.files.queue.retain(|job| !job.status.finished());
-                                cx.notify();
-                            },
-                        )),
+                        compact_icon_button(
+                            "clear-finished-transfers",
+                            AppIcon::Trash2,
+                            tr(lang, "files.clear_finished").to_owned(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.files.queue.retain(|job| !job.status.finished());
+                            cx.notify();
+                        })),
                     ),
             )
             .child(

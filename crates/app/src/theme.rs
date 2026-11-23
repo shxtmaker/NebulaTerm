@@ -7,6 +7,22 @@ static LIGHT_MODE: AtomicBool = AtomicBool::new(false);
 static WALLPAPER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WALLPAPER_OPACITY_BITS: AtomicU32 = AtomicU32::new(0);
 
+/// 返回符合当前操作系统的 UI 字体名称，优先保证中文与英文混排基线对齐。
+pub fn ui_font() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "Microsoft YaHei UI"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ".SystemUIFont"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "Noto Sans CJK SC"
+    }
+}
+
 /// 返回当前是否处于浅色主题模式。
 pub fn is_light_mode() -> bool {
     LIGHT_MODE.load(Ordering::Acquire)
@@ -98,12 +114,21 @@ pub fn elevated() -> Hsla {
     with_surface_alpha(hex, 0.92)
 }
 
+pub fn hover() -> Hsla {
+    let hex = if is_light_mode() { 0xdce0ee } else { 0x2c2f3c };
+    with_surface_alpha(hex, 0.94)
+}
+
 pub fn border() -> Hsla {
     if is_light_mode() {
         rgb(0xd0d4e2).into()
     } else {
         rgb(0x30323e).into()
     }
+}
+
+pub fn subtle_border() -> Hsla {
+    border().opacity(0.65)
 }
 
 pub fn text() -> Hsla {
@@ -130,12 +155,20 @@ pub fn accent() -> Hsla {
     }
 }
 
+pub fn accent_soft() -> Hsla {
+    accent().opacity(if is_light_mode() { 0.12 } else { 0.18 })
+}
+
 pub fn green() -> Hsla {
     if is_light_mode() {
         rgb(0x15803d).into()
     } else {
         rgb(0x6bd4a2).into()
     }
+}
+
+pub fn green_soft() -> Hsla {
+    green().opacity(if is_light_mode() { 0.12 } else { 0.16 })
 }
 
 pub fn amber() -> Hsla {
@@ -146,11 +179,27 @@ pub fn amber() -> Hsla {
     }
 }
 
+pub fn amber_soft() -> Hsla {
+    amber().opacity(if is_light_mode() { 0.12 } else { 0.16 })
+}
+
 pub fn red() -> Hsla {
     if is_light_mode() {
         rgb(0xc81e3a).into()
     } else {
         rgb(0xf0808a).into()
+    }
+}
+
+pub fn red_soft() -> Hsla {
+    red().opacity(if is_light_mode() { 0.10 } else { 0.16 })
+}
+
+pub fn blue() -> Hsla {
+    if is_light_mode() {
+        rgb(0x0284c7).into()
+    } else {
+        rgb(0x5bc0de).into()
     }
 }
 

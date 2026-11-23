@@ -1,5 +1,5 @@
-use crate::{shell::Workspace, theme, widgets::*};
-use core_model::{Host, i18n::tr_code};
+use crate::{icons::AppIcon, shell::Workspace, theme, widgets::*};
+use core_model::{Host, i18n::tr};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputState};
 use ssh_transport::SftpClient;
@@ -107,11 +107,7 @@ impl Workspace {
     ) {
         if let Some(existing) = &self.files.editor {
             if existing.is_dirty(cx) {
-                self.message(
-                    tr_code(&self.data.preferences.language, "files.unsaved_changes"),
-                    true,
-                    cx,
-                );
+                self.message(tr(self.lang(), "files.unsaved_changes"), true, cx);
                 return;
             }
             if let Some(cancel) = &existing.cancel {
@@ -119,15 +115,17 @@ impl Workspace {
             }
         }
 
+        let ui_lang = self.lang();
         ensure_plain_text_language_registered();
-        let lang = editor_language_for_path(&remote_path);
+        let syntax_lang = editor_language_for_path(&remote_path);
         let file_name = remote_file_name(&remote_path);
+        let loading_placeholder = tr(ui_lang, "files.editor_loading").to_owned();
         let content = cx.new(|cx| {
             InputState::new(window, cx)
-                .code_editor(lang)
+                .code_editor(syntax_lang)
                 .line_number(true)
                 .soft_wrap(false)
-                .placeholder("Loading remote file...")
+                .placeholder(loading_placeholder)
         });
         cx.observe(&content, |_, _, cx| cx.notify()).detach();
 
@@ -146,7 +144,7 @@ impl Workspace {
             saving: false,
             pending_confirm: None,
             error: None,
-            status: format!("Loading {remote_path}..."),
+            status: format!("{} {remote_path}...", tr(ui_lang, "common.loading")),
             request_id,
             cancel: Some(cancel.clone()),
         });
@@ -164,6 +162,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let ui_lang = self.lang();
         let askpass = match self.host_askpass(&host) {
             Ok(secret) => secret,
             Err(error) => {
@@ -172,7 +171,7 @@ impl Workspace {
                 {
                     editor.loading = false;
                     editor.error = Some(format!("{error:#}"));
-                    editor.status = "Failed to load saved credentials.".into();
+                    editor.status = tr(ui_lang, "files.editor_load_cred_failed").into();
                 }
                 cx.notify();
                 return;
@@ -193,6 +192,7 @@ impl Workspace {
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
+                let ui_lang = this.lang();
                 let Some(editor) = &mut this.files.editor else {
                     return;
                 };
@@ -209,7 +209,7 @@ impl Workspace {
                         editor.saved_content = text.clone();
                         editor.error = None;
                         editor.pending_confirm = None;
-                        editor.status = format!("Loaded {remote_path}");
+                        editor.status = format!("{} {remote_path}", tr(ui_lang, "files.editor_loaded"));
                         let content_entity = editor.content.clone();
                         content_entity.update(cx, |state, cx| {
                             state.set_value(text, window, cx);
@@ -219,7 +219,8 @@ impl Workspace {
                     Err(error) => {
                         let msg = format!("{error:#}");
                         editor.error = Some(msg.clone());
-                        editor.status = format!("Load failed: {msg}");
+                        editor.status =
+                            format!("{}: {msg}", tr(ui_lang, "files.editor_load_failed"));
                         this.record(Some(host_id), "sftp.edit_open", &remote_path, "failed");
                     }
                 }
@@ -247,6 +248,7 @@ impl Workspace {
     }
 
     fn execute_reload_remote_file_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ui_lang = self.lang();
         self.files.editor_seq = self.files.editor_seq.wrapping_add(1);
         let request_id = self.files.editor_seq;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -262,7 +264,11 @@ impl Workspace {
             editor.error = None;
             editor.request_id = request_id;
             editor.cancel = Some(cancel.clone());
-            editor.status = format!("Reloading {}...", editor.remote_path);
+            editor.status = format!(
+                "{} {}...",
+                tr(ui_lang, "files.editor_reloading"),
+                editor.remote_path
+            );
             (editor.host.clone(), editor.remote_path.clone())
         };
         cx.notify();
@@ -270,6 +276,7 @@ impl Workspace {
     }
 
     pub fn save_remote_file_editor(&mut self, cx: &mut Context<Self>) {
+        let ui_lang = self.lang();
         let (host, remote_path, text, request_id) = {
             let Some(editor) = &mut self.files.editor else {
                 return;
@@ -281,7 +288,11 @@ impl Workspace {
             editor.saving = true;
             editor.pending_confirm = None;
             editor.error = None;
-            editor.status = format!("Saving {}...", editor.remote_path);
+            editor.status = format!(
+                "{} {}...",
+                tr(ui_lang, "files.editor_saving"),
+                editor.remote_path
+            );
             (
                 editor.host.clone(),
                 editor.remote_path.clone(),
@@ -299,7 +310,7 @@ impl Workspace {
                 {
                     editor.saving = false;
                     editor.error = Some(format!("{error:#}"));
-                    editor.status = "Failed to load saved credentials.".into();
+                    editor.status = tr(ui_lang, "files.editor_load_cred_failed").into();
                 }
                 cx.notify();
                 return;
@@ -326,6 +337,7 @@ impl Workspace {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                let ui_lang = this.lang();
                 let Some(editor) = &mut this.files.editor else {
                     return;
                 };
@@ -342,14 +354,16 @@ impl Workspace {
                         editor.line_ending = detect_line_ending(&saved_text);
                         editor.saved_content = saved_text;
                         editor.error = None;
-                        editor.status = format!("Saved {remote_path}");
+                        editor.status =
+                            format!("{} {remote_path}", tr(ui_lang, "files.editor_saved"));
                         this.record(Some(host_id), "sftp.edit_save", &remote_path, "saved");
                         this.refresh_current_remote_if_matching(&host, &remote_path, cx);
                     }
                     Err(error) => {
                         let msg = format!("{error:#}");
                         editor.error = Some(msg.clone());
-                        editor.status = format!("Save failed: {msg}");
+                        editor.status =
+                            format!("{}: {msg}", tr(ui_lang, "files.editor_save_failed"));
                         this.record(Some(host_id), "sftp.edit_save", &remote_path, "failed");
                     }
                 }
@@ -385,7 +399,7 @@ impl Workspace {
         editor: &RemoteFileEditor,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let lang = &self.data.preferences.language;
+        let lang = self.lang();
         let dirty = editor.is_dirty(cx);
         let line_count = editor.line_count(cx);
         let title = if dirty {
@@ -393,10 +407,10 @@ impl Workspace {
         } else {
             editor.file_name.clone()
         };
-        let save_label = tr_code(lang, "files.save_file");
-        let reload_label = tr_code(lang, "common.refresh");
-        let close_label = tr_code(lang, "common.close");
-        let unsaved_label = tr_code(lang, "files.unsaved_changes");
+        let save_label = tr(lang, "files.save_file").to_owned();
+        let reload_label = tr(lang, "common.refresh").to_owned();
+        let close_label = tr(lang, "common.close").to_owned();
+        let unsaved_label = tr(lang, "files.unsaved_changes").to_owned();
         let busy = editor.loading || editor.saving;
 
         div()
@@ -432,7 +446,11 @@ impl Workspace {
                             .bg(theme::sidebar())
                             .border_b_1()
                             .border_color(theme::border())
-                            .child(badge("EDIT", theme::accent()))
+                            .child(icon_badge(
+                                AppIcon::FileCode,
+                                tr(lang, "files.editor_badge").to_owned(),
+                                theme::accent(),
+                            ))
                             .child(
                                 div()
                                     .flex()
@@ -451,7 +469,11 @@ impl Workspace {
                                                     .child(title),
                                             )
                                             .when(dirty, |row| {
-                                                row.child(badge(unsaved_label, theme::amber()))
+                                                row.child(icon_badge(
+                                                    AppIcon::TriangleAlert,
+                                                    unsaved_label,
+                                                    theme::amber(),
+                                                ))
                                             }),
                                     )
                                     .child(
@@ -466,72 +488,89 @@ impl Workspace {
                                     ),
                             )
                             .child(
-                                button("editor-reload", reload_label)
+                                icon_button("editor-reload", AppIcon::RefreshCw, reload_label)
                                     .when(busy, |b| b.text_color(theme::muted()))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.reload_remote_file_editor(window, cx);
                                     })),
                             )
                             .child(
-                                primary("editor-save", save_label)
-                                    .when(busy, |b| b.bg(theme::elevated()).border_color(theme::border()))
+                                primary_icon_button("editor-save", AppIcon::Save, save_label)
+                                    .when(busy, |b| {
+                                        b.bg(theme::elevated()).border_color(theme::border())
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.save_remote_file_editor(cx);
                                     })),
                             )
                             .child(
-                                button("editor-close", close_label).on_click(cx.listener(
-                                    |this, _, _, cx| {
+                                icon_button("editor-close", AppIcon::Close, close_label).on_click(
+                                    cx.listener(|this, _, _, cx| {
                                         this.request_close_remote_file_editor(cx);
-                                    },
-                                )),
+                                    }),
+                                ),
                             ),
                     )
                     .when_some(editor.pending_confirm, |body, pending| {
                         let prompt = match pending {
-                            PendingEditorAction::Close => {
-                                "You have unsaved changes. Discard changes and close the editor?"
-                            }
-                            PendingEditorAction::Reload => {
-                                "You have unsaved changes. Discard local edits and reload from server?"
-                            }
+                            PendingEditorAction::Close => tr(lang, "files.editor_discard_close"),
+                            PendingEditorAction::Reload => tr(lang, "files.editor_discard_reload"),
                         };
                         let confirm_text = match pending {
-                            PendingEditorAction::Close => "Discard & Close",
-                            PendingEditorAction::Reload => "Discard & Reload",
+                            PendingEditorAction::Close => tr(lang, "files.editor_confirm_close"),
+                            PendingEditorAction::Reload => tr(lang, "files.editor_confirm_reload"),
                         };
                         body.child(
                             div()
                                 .px_5()
                                 .py_3()
-                                .bg(theme::elevated())
+                                .bg(theme::amber_soft())
                                 .border_b_1()
                                 .border_color(theme::amber())
                                 .flex()
                                 .items_center()
                                 .gap_3()
-                                .child(div().flex_1().text_sm().text_color(theme::amber()).child(prompt))
-                                .child(button("editor-confirm-cancel", "Keep editing").on_click(
-                                    cx.listener(|this, _, _, cx| {
+                                .child(
+                                    div()
+                                        .text_color(theme::amber())
+                                        .child(crate::icons::icon(AppIcon::TriangleAlert, 16.)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_sm()
+                                        .text_color(theme::amber())
+                                        .child(prompt.to_owned()),
+                                )
+                                .child(
+                                    compact_icon_button(
+                                        "editor-confirm-cancel",
+                                        AppIcon::Pencil,
+                                        tr(lang, "files.editor_keep_editing").to_owned(),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(editor) = &mut this.files.editor {
                                             editor.pending_confirm = None;
                                         }
                                         cx.notify();
-                                    }),
-                                ))
+                                    })),
+                                )
                                 .child(
-                                    button("editor-confirm-discard", confirm_text)
-                                        .text_color(theme::red())
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            match pending {
-                                                PendingEditorAction::Close => {
-                                                    this.force_close_remote_file_editor(cx);
-                                                }
-                                                PendingEditorAction::Reload => {
-                                                    this.execute_reload_remote_file_editor(window, cx);
-                                                }
+                                    compact_danger_button(
+                                        "editor-confirm-discard",
+                                        AppIcon::Trash2,
+                                        confirm_text.to_owned(),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        match pending {
+                                            PendingEditorAction::Close => {
+                                                this.force_close_remote_file_editor(cx);
                                             }
-                                        })),
+                                            PendingEditorAction::Reload => {
+                                                this.execute_reload_remote_file_editor(window, cx);
+                                            }
+                                        }
+                                    })),
                                 ),
                         )
                     })
@@ -540,7 +579,7 @@ impl Workspace {
                             div()
                                 .px_5()
                                 .py_2()
-                                .bg(theme::elevated())
+                                .bg(theme::red_soft())
                                 .border_b_1()
                                 .border_color(theme::red())
                                 .text_xs()
@@ -558,11 +597,11 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .h(px(28.))
                             .flex()
                             .items_center()
                             .gap_4()
                             .px_5()
-                            .py_2()
                             .bg(theme::sidebar())
                             .border_t_1()
                             .border_color(theme::border())
@@ -571,7 +610,10 @@ impl Workspace {
                             .child("UTF-8")
                             .child(editor.line_ending)
                             .child(format_byte_size(editor.byte_size))
-                            .child(format!("{line_count} lines"))
+                            .child(format!(
+                                "{line_count} {}",
+                                tr(lang, "files.editor_lines_unit")
+                            ))
                             .child(div().flex_1().truncate().child(editor.status.clone())),
                     ),
             )

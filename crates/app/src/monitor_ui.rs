@@ -7,7 +7,11 @@
 //! - `RemoteProcessModal`: 按 CPU % 降序展示远程进程，支持搜索过滤、一键复制 PID，
 //!   以及带显式二次确认（`SIGTERM` / `SIGKILL`）的远程进程终止操作。
 
-use crate::{theme, widgets::*};
+use crate::{
+    icons::{AppIcon, icon},
+    theme,
+    widgets::*,
+};
 use core_model::{
     Host,
     i18n::{Lang, tr},
@@ -15,7 +19,7 @@ use core_model::{
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, IntoElement, ParentElement, PathBuilder, Pixels,
     Point, Render, SharedString, Styled, Task, Window, canvas, div, fill, point, prelude::*, px,
-    rgb, size,
+    size,
 };
 use gpui_component::input::{Input, InputState};
 use ssh_transport::{
@@ -218,6 +222,7 @@ type SampleBatchOutcome = (
 /// 独立或内嵌的远程进程管理器弹窗实体。
 pub struct RemoteProcessModal {
     pub lang: Lang,
+    last_placeholder_lang: Lang,
     processes: Vec<RemoteProcess>,
     target: Option<RemoteMonitorTarget>,
     search: Option<Entity<InputState>>,
@@ -232,6 +237,7 @@ impl RemoteProcessModal {
     pub fn new(lang: Lang) -> Self {
         Self {
             lang,
+            last_placeholder_lang: lang,
             processes: Vec::new(),
             target: None,
             search: None,
@@ -334,6 +340,11 @@ impl RemoteProcessModal {
 impl Render for RemoteProcessModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let search_entity = self.ensure_search_input(window, cx);
+        if self.last_placeholder_lang != self.lang {
+            self.last_placeholder_lang = self.lang;
+            let ph = tr(self.lang, "process.search").to_owned();
+            search_entity.update(cx, |state, cx| state.set_placeholder(ph, window, cx));
+        }
         let query = search_entity.read(cx).value().to_string();
         let filtered: Vec<RemoteProcess> = filter_processes(&self.processes, &query)
             .into_iter()
@@ -355,9 +366,9 @@ impl Render for RemoteProcessModal {
             .child(
                 div()
                     .id("remote-process-modal-card")
-                    .w(px(760.))
+                    .w(px(800.))
                     .max_w_full()
-                    .h(px(560.))
+                    .h(px(580.))
                     .max_h_full()
                     .bg(theme::panel())
                     .border_1()
@@ -374,25 +385,33 @@ impl Render for RemoteProcessModal {
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .gap_2p5()
+                            .child(div().text_color(theme::accent()).child(icon(AppIcon::Cpu, 18.)))
                             .child(
                                 div()
                                     .text_lg()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(tr(lang, "process.title").to_owned()),
                             )
-                            .child(badge(format!("{} procs", filtered.len()), theme::accent()))
+                            .child(badge(
+                                format!("{} {}", filtered.len(), tr(lang, "process.procs_unit")),
+                                theme::accent(),
+                            ))
                             .child(div().flex_1())
                             .child(
-                                button("proc-refresh", tr(lang, "common.refresh").to_owned())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(cb) = this.on_refresh_requested.clone() {
-                                            cb(cx);
-                                        }
-                                    })),
+                                compact_icon_button(
+                                    "proc-refresh",
+                                    AppIcon::RefreshCw,
+                                    tr(lang, "common.refresh").to_owned(),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(cb) = this.on_refresh_requested.clone() {
+                                        cb(cx);
+                                    }
+                                })),
                             )
                             .child(
-                                button("proc-close", tr(lang, "common.close").to_owned()).on_click(
+                                square_icon_button("proc-close", AppIcon::Close, 28.).on_click(
                                     cx.listener(|this, _, window, cx| {
                                         if let Some(cb) = this.on_close.clone() {
                                             cb(window, cx);
@@ -402,17 +421,27 @@ impl Render for RemoteProcessModal {
                             ),
                     )
                     .child(
-                        div()
-                            .w_full()
-                            .child(Input::new(&search_entity).cleanable(true)),
+                        div().w_full().child(
+                            Input::new(&search_entity)
+                                .prefix(
+                                    div()
+                                        .text_color(theme::muted())
+                                        .child(icon(AppIcon::Search, 14.)),
+                                )
+                                .cleanable(true),
+                        ),
                     )
                     .when_some(self.status_message.as_ref(), |el, (msg, is_err)| {
                         el.child(
                             div()
                                 .px_3()
-                                .py_1()
+                                .py_1p5()
                                 .rounded_md()
-                                .bg(theme::elevated())
+                                .bg(if *is_err {
+                                    theme::red_soft()
+                                } else {
+                                    theme::green_soft()
+                                })
                                 .text_xs()
                                 .text_color(if *is_err { theme::red() } else { theme::green() })
                                 .child(msg.clone()),
@@ -426,7 +455,7 @@ impl Render for RemoteProcessModal {
                             div()
                                 .p_3()
                                 .rounded_lg()
-                                .bg(theme::elevated())
+                                .bg(theme::red_soft())
                                 .border_1()
                                 .border_color(theme::red())
                                 .flex()
@@ -434,9 +463,13 @@ impl Render for RemoteProcessModal {
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
                                         .text_sm()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::red())
+                                        .child(icon(AppIcon::TriangleAlert, 15.))
                                         .child(format!(
                                             "{} PID {pid} ({user})",
                                             tr(lang, "process.kill_confirm")
@@ -445,6 +478,7 @@ impl Render for RemoteProcessModal {
                                 .child(
                                     div()
                                         .text_xs()
+                                        .font_family("Consolas")
                                         .text_color(theme::muted())
                                         .child(cmd),
                                 )
@@ -455,49 +489,70 @@ impl Render for RemoteProcessModal {
                                         .gap_2()
                                         .justify_end()
                                         .child(
-                                            button("kill-cancel", tr(lang, "common.cancel").to_owned())
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.pending_kill = None;
-                                                    cx.notify();
-                                                })),
+                                            compact_icon_button(
+                                                "kill-cancel",
+                                                AppIcon::Close,
+                                                tr(lang, "common.cancel").to_owned(),
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pending_kill = None;
+                                                cx.notify();
+                                            })),
                                         )
                                         .child(
-                                            button("kill-sigterm", "SIGTERM")
-                                                .border_color(theme::amber())
-                                                .text_color(theme::amber())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.execute_kill(pid, RemoteSignal::Term, cx);
-                                                })),
+                                            compact_icon_button(
+                                                "kill-sigterm",
+                                                AppIcon::Power,
+                                                tr(lang, "process.sigterm").to_owned(),
+                                            )
+                                            .border_color(theme::amber())
+                                            .text_color(theme::amber())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.execute_kill(pid, RemoteSignal::Term, cx);
+                                            })),
                                         )
                                         .child(
-                                            button("kill-sigkill", tr(lang, "process.force_kill").to_owned())
-                                                .bg(theme::red())
-                                                .border_color(theme::red())
-                                                .text_color(rgb(0xFFFFFF))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.execute_kill(pid, RemoteSignal::Kill, cx);
-                                                })),
+                                            compact_primary_button(
+                                                "kill-sigkill",
+                                                AppIcon::Power,
+                                                tr(lang, "process.force_kill").to_owned(),
+                                            )
+                                            .bg(theme::red())
+                                            .border_color(theme::red())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.execute_kill(pid, RemoteSignal::Kill, cx);
+                                            })),
                                         ),
                                 ),
                         )
                     })
                     .child(
                         div()
+                            .h(px(30.))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_2()
                             .px_3()
-                            .py_1()
+                            .bg(theme::sidebar())
+                            .rounded_t_md()
                             .border_b_1()
                             .border_color(theme::border())
                             .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme::muted())
-                            .child(div().w(px(64.)).child(tr(lang, "process.pid").to_owned()))
-                            .child(div().w(px(84.)).child(tr(lang, "process.user").to_owned()))
-                            .child(div().w(px(64.)).child(tr(lang, "process.cpu").to_owned()))
-                            .child(div().w(px(64.)).child(tr(lang, "process.mem").to_owned()))
-                            .child(div().flex_1().child(tr(lang, "process.command").to_owned()))
-                            .child(div().w(px(140.))),
+                            .child(div().w(px(64.)).flex_shrink_0().child(tr(lang, "process.pid").to_owned()))
+                            .child(div().w(px(84.)).flex_shrink_0().child(tr(lang, "process.user").to_owned()))
+                            .child(div().w(px(64.)).flex_shrink_0().child(tr(lang, "process.cpu").to_owned()))
+                            .child(div().w(px(64.)).flex_shrink_0().child(tr(lang, "process.mem").to_owned()))
+                            .child(div().flex_1().min_w_0().child(tr(lang, "process.command").to_owned()))
+                            .child(
+                                div()
+                                    .w(px(148.))
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .child(tr(lang, "process.col_action").to_owned()),
+                            ),
                     )
                     .child(
                         div()
@@ -516,7 +571,7 @@ impl Render for RemoteProcessModal {
                                         .text_sm()
                                         .text_color(theme::muted())
                                         .child(if has_target {
-                                            "No matching remote processes"
+                                            tr(lang, "process.no_matching")
                                         } else {
                                             tr(lang, "monitor.unavailable")
                                         }),
@@ -535,30 +590,34 @@ impl Render for RemoteProcessModal {
                                 };
                                 div()
                                     .id(("proc-row", idx))
+                                    .h(px(36.))
                                     .flex()
                                     .items_center()
                                     .gap_2()
                                     .px_3()
-                                    .py_1p5()
                                     .rounded_md()
                                     .bg(theme::background())
-                                    .hover(|s| s.bg(theme::elevated()))
+                                    .hover(|s| s.bg(theme::hover()))
                                     .text_xs()
                                     .child(
                                         div()
                                             .w(px(64.))
+                                            .flex_shrink_0()
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .child(pid_str.clone()),
                                     )
                                     .child(
                                         div()
                                             .w(px(84.))
+                                            .flex_shrink_0()
+                                            .truncate()
                                             .text_color(theme::muted())
                                             .child(proc_item.user.clone()),
                                     )
                                     .child(
                                         div()
                                             .w(px(64.))
+                                            .flex_shrink_0()
                                             .text_color(if proc_item.cpu_percent >= 50.0 {
                                                 theme::red()
                                             } else if proc_item.cpu_percent >= 15.0 {
@@ -571,6 +630,7 @@ impl Render for RemoteProcessModal {
                                     .child(
                                         div()
                                             .w(px(64.))
+                                            .flex_shrink_0()
                                             .text_color(theme::text())
                                             .child(format!("{:.1}%", proc_item.mem_percent)),
                                     )
@@ -578,61 +638,54 @@ impl Render for RemoteProcessModal {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .overflow_hidden()
+                                            .truncate()
                                             .text_color(theme::text())
                                             .child(cmd_preview),
                                     )
                                     .child(
                                         div()
-                                            .w(px(140.))
+                                            .w(px(148.))
+                                            .flex_shrink_0()
                                             .flex()
                                             .items_center()
                                             .justify_end()
-                                            .gap_1()
+                                            .gap_1p5()
                                             .child(
-                                                div()
-                                                    .id(("copy-pid", idx))
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .border_1()
-                                                    .border_color(theme::border())
-                                                    .bg(theme::panel())
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(theme::elevated()))
-                                                    .child(tr(lang, "common.copy").to_owned())
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                pid_str.clone(),
-                                                            ),
-                                                        );
-                                                        this.status_message = Some((
-                                                            format!("PID {pid} copied"),
-                                                            false,
-                                                        ));
-                                                        cx.notify();
-                                                    })),
+                                                compact_icon_button(
+                                                    ("copy-pid", idx),
+                                                    AppIcon::Copy,
+                                                    tr(lang, "common.copy").to_owned(),
+                                                )
+                                                .h(px(24.))
+                                                .px_2()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(pid_str.clone()),
+                                                    );
+                                                    this.status_message = Some((
+                                                        format!(
+                                                            "{} {pid}",
+                                                            tr(this.lang, "process.pid_copied")
+                                                        ),
+                                                        false,
+                                                    ));
+                                                    cx.notify();
+                                                })),
                                             )
                                             .child(
-                                                div()
-                                                    .id(("kill-pid", idx))
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .border_1()
-                                                    .border_color(theme::red())
-                                                    .bg(theme::panel())
-                                                    .text_color(theme::red())
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(theme::elevated()))
-                                                    .child(tr(lang, "process.kill").to_owned())
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.pending_kill = Some(PendingKill {
-                                                            process: proc_for_kill.clone(),
-                                                        });
-                                                        cx.notify();
-                                                    })),
+                                                compact_danger_button(
+                                                    ("kill-pid", idx),
+                                                    AppIcon::Power,
+                                                    tr(lang, "process.kill").to_owned(),
+                                                )
+                                                .h(px(24.))
+                                                .px_2()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.pending_kill = Some(PendingKill {
+                                                        process: proc_for_kill.clone(),
+                                                    });
+                                                    cx.notify();
+                                                })),
                                             ),
                                     )
                             })),
@@ -644,6 +697,7 @@ impl Render for RemoteProcessModal {
 /// 实时系统资源监控视图（本地 Win32/PDH 与活跃 SSH 远程 `/proc` 监控）。
 pub struct ResourceMonitorView {
     pub lang: Lang,
+    compact: bool,
     mode: MonitorMode,
     visible: bool,
     paused: bool,
@@ -705,6 +759,7 @@ impl ResourceMonitorView {
 
         Self {
             lang,
+            compact: false,
             mode: MonitorMode::Local,
             visible: true,
             paused: false,
@@ -727,6 +782,13 @@ impl ResourceMonitorView {
         self.process_modal
             .update(cx, |modal, cx| modal.set_language(lang, cx));
         cx.notify();
+    }
+
+    pub fn set_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
+        if self.compact != compact {
+            self.compact = compact;
+            cx.notify();
+        }
     }
 
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -922,7 +984,93 @@ impl Render for ResourceMonitorView {
             .remote_target
             .as_ref()
             .map(|t| t.host.label.clone())
-            .unwrap_or_else(|| "No SSH Host".into());
+            .unwrap_or_else(|| tr(lang, "monitor.no_ssh_host").into());
+
+        let cpu_card = metric_chart_card(
+            AppIcon::Cpu,
+            tr(lang, "monitor.cpu"),
+            format!("{:.1}%", latest.cpu_percent),
+            format!(
+                "{} {} · {}",
+                ring.len(),
+                tr(lang, "monitor.samples_unit"),
+                tr(lang, "monitor.interval_1_5s")
+            ),
+            vec![(cpu_series, 100.0, theme::accent())],
+        );
+        let mem_card = metric_chart_card(
+            AppIcon::MemoryStick,
+            tr(lang, "monitor.memory"),
+            format!("{mem_pct:.1}%"),
+            format!(
+                "{} / {} · {} {} / {} ({swap_pct:.0}%)",
+                format_bytes(latest.mem_used_bytes),
+                format_bytes(latest.mem_total_bytes),
+                tr(lang, "monitor.swap_label"),
+                format_bytes(latest.swap_used_bytes),
+                format_bytes(latest.swap_total_bytes),
+            ),
+            vec![(mem_series, 100.0, theme::green())],
+        );
+        let net_card = metric_chart_card(
+            AppIcon::Network,
+            tr(lang, "monitor.network"),
+            format!(
+                "↓ {}  ↑ {}",
+                format_rate(latest.net_rx_bytes_per_sec),
+                format_rate(latest.net_tx_bytes_per_sec),
+            ),
+            format!(
+                "{} {}/s",
+                tr(lang, "monitor.peak_scale"),
+                format_bytes(net_max as u64)
+            ),
+            vec![
+                (rx_series, net_max, theme::green()),
+                (tx_series, net_max, theme::amber()),
+            ],
+        );
+        let disk_card = metric_chart_card(
+            AppIcon::HardDrive,
+            tr(lang, "monitor.disk"),
+            format!(
+                "{} {}  {} {}",
+                tr(lang, "monitor.disk_read_short"),
+                format_rate(latest.disk_read_bytes_per_sec),
+                tr(lang, "monitor.disk_write_short"),
+                format_rate(latest.disk_write_bytes_per_sec),
+            ),
+            format!(
+                "{} {} / {} ({disk_pct:.1}%)",
+                tr(lang, "monitor.root_fs"),
+                format_bytes(latest.disk_used_bytes),
+                format_bytes(latest.disk_total_bytes),
+            ),
+            vec![
+                (disk_r_series, disk_max, theme::accent()),
+                (disk_w_series, disk_max, theme::amber()),
+            ],
+        );
+
+        let charts_container = if self.compact {
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(cpu_card)
+                .child(mem_card)
+                .child(net_card)
+                .child(disk_card)
+        } else {
+            div()
+                .grid()
+                .grid_cols(2)
+                .gap_4()
+                .child(cpu_card)
+                .child(mem_card)
+                .child(net_card)
+                .child(disk_card)
+        };
 
         div()
             .id("resource-monitor-root")
@@ -939,19 +1087,31 @@ impl Render for ResourceMonitorView {
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap_2p5()
                     .flex_wrap()
                     .child(
                         div()
-                            .text_xl()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(tr(lang, "monitor.title").to_owned()),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_color(theme::accent()).child(icon(AppIcon::Activity, 18.)))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(tr(lang, "monitor.title").to_owned()),
+                            ),
                     )
-                    .child(badge(
+                    .child(icon_badge(
                         if self.mode == MonitorMode::Local {
-                            "LOCAL".to_owned()
+                            AppIcon::HardDrive
                         } else {
-                            format!("REMOTE · {remote_label}")
+                            AppIcon::Server
+                        },
+                        if self.mode == MonitorMode::Local {
+                            tr(lang, "monitor.local").to_owned()
+                        } else {
+                            format!("{} · {remote_label}", tr(lang, "monitor.remote"))
                         },
                         if self.mode == MonitorMode::Local {
                             theme::green()
@@ -961,46 +1121,47 @@ impl Render for ResourceMonitorView {
                     ))
                     .child(div().flex_1())
                     .child(
-                        button("mon-local", "Local")
-                            .bg(if self.mode == MonitorMode::Local {
-                                theme::elevated()
-                            } else {
-                                theme::panel()
-                            })
-                            .border_color(if self.mode == MonitorMode::Local {
-                                theme::accent()
-                            } else {
-                                theme::border()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_mode(MonitorMode::Local, cx);
-                            })),
+                        compact_icon_button(
+                            "mon-local",
+                            AppIcon::HardDrive,
+                            tr(lang, "monitor.local").to_owned(),
+                        )
+                        .when(self.mode == MonitorMode::Local, |b| {
+                            b.bg(theme::accent_soft())
+                                .border_color(theme::accent())
+                                .text_color(theme::accent())
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_mode(MonitorMode::Local, cx);
+                        })),
                     )
                     .child(
-                        button("mon-remote", "Remote")
-                            .bg(if self.mode == MonitorMode::Remote {
-                                theme::elevated()
-                            } else {
-                                theme::panel()
-                            })
-                            .border_color(if self.mode == MonitorMode::Remote {
-                                theme::accent()
-                            } else {
-                                theme::border()
-                            })
-                            .text_color(if has_remote {
-                                theme::text()
-                            } else {
-                                theme::muted()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_mode(MonitorMode::Remote, cx);
-                            })),
+                        compact_icon_button(
+                            "mon-remote",
+                            AppIcon::Server,
+                            tr(lang, "monitor.remote").to_owned(),
+                        )
+                        .when(self.mode == MonitorMode::Remote, |b| {
+                            b.bg(theme::accent_soft())
+                                .border_color(theme::accent())
+                                .text_color(theme::accent())
+                        })
+                        .when(!has_remote && self.mode != MonitorMode::Remote, |b| {
+                            b.text_color(theme::muted())
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_mode(MonitorMode::Remote, cx);
+                        })),
                     )
                     .child(
-                        button(
+                        compact_icon_button(
                             "mon-pause",
-                            if self.paused { "Resume" } else { "Pause" },
+                            if self.paused { AppIcon::Play } else { AppIcon::Pause },
+                            if self.paused {
+                                tr(lang, "monitor.resume").to_owned()
+                            } else {
+                                tr(lang, "monitor.pause").to_owned()
+                            },
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.paused = !this.paused;
@@ -1011,31 +1172,41 @@ impl Render for ResourceMonitorView {
                         })),
                     )
                     .child(
-                        button("mon-refresh", tr(lang, "monitor.refresh").to_owned()).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.trigger_sample(cx);
-                            }),
-                        ),
+                        compact_icon_button(
+                            "mon-refresh",
+                            AppIcon::RefreshCw,
+                            tr(lang, "common.refresh").to_owned(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_sample(cx);
+                        })),
                     )
                     .child(
-                        primary("mon-processes", tr(lang, "process.title").to_owned()).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.open_processes_modal(cx);
-                            }),
-                        ),
+                        compact_primary_button(
+                            "mon-processes",
+                            AppIcon::Cpu,
+                            tr(lang, "process.title").to_owned(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_processes_modal(cx);
+                        })),
                     ),
             )
             .when_some(self.last_error.as_ref(), |el, err| {
                 el.child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
                         .px_3()
                         .py_2()
                         .rounded_md()
-                        .bg(theme::panel())
+                        .bg(theme::red_soft())
                         .border_1()
-                        .border_color(theme::red())
+                        .border_color(theme::red().opacity(0.45))
                         .text_xs()
                         .text_color(theme::red())
+                        .child(icon(AppIcon::TriangleAlert, 14.))
                         .child(err.clone()),
                 )
             })
@@ -1048,64 +1219,7 @@ impl Render for ResourceMonitorView {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_4()
-                            .child(metric_chart_card(
-                                tr(lang, "monitor.cpu"),
-                                format!("{:.1}%", latest.cpu_percent),
-                                format!("{} samples · 1.5s interval", ring.len()),
-                                vec![(cpu_series, 100.0, theme::accent())],
-                            ))
-                            .child(metric_chart_card(
-                                tr(lang, "monitor.memory"),
-                                format!("{mem_pct:.1}%"),
-                                format!(
-                                    "{} / {} · Swap {} / {} ({swap_pct:.0}%)",
-                                    format_bytes(latest.mem_used_bytes),
-                                    format_bytes(latest.mem_total_bytes),
-                                    format_bytes(latest.swap_used_bytes),
-                                    format_bytes(latest.swap_total_bytes),
-                                ),
-                                vec![(mem_series, 100.0, theme::green())],
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_4()
-                            .child(metric_chart_card(
-                                tr(lang, "monitor.network"),
-                                format!(
-                                    "↓ {}  ↑ {}",
-                                    format_rate(latest.net_rx_bytes_per_sec),
-                                    format_rate(latest.net_tx_bytes_per_sec),
-                                ),
-                                format!("Peak scale {}/s", format_bytes(net_max as u64)),
-                                vec![
-                                    (rx_series, net_max, theme::green()),
-                                    (tx_series, net_max, theme::amber()),
-                                ],
-                            ))
-                            .child(metric_chart_card(
-                                tr(lang, "monitor.disk"),
-                                format!(
-                                    "R {}  W {}",
-                                    format_rate(latest.disk_read_bytes_per_sec),
-                                    format_rate(latest.disk_write_bytes_per_sec),
-                                ),
-                                format!(
-                                    "Root {} / {} ({disk_pct:.1}%)",
-                                    format_bytes(latest.disk_used_bytes),
-                                    format_bytes(latest.disk_total_bytes),
-                                ),
-                                vec![
-                                    (disk_r_series, disk_max, theme::accent()),
-                                    (disk_w_series, disk_max, theme::amber()),
-                                ],
-                            )),
-                    )
+                    .child(charts_container)
                     .child(
                         div()
                             .p_4()
@@ -1117,7 +1231,7 @@ impl Render for ResourceMonitorView {
                             .flex_col()
                             .gap_3()
                             .child(usage_bar_row(
-                                "RAM",
+                                tr(lang, "monitor.ram_label"),
                                 mem_pct,
                                 format!(
                                     "{} / {}",
@@ -1127,7 +1241,7 @@ impl Render for ResourceMonitorView {
                                 theme::green(),
                             ))
                             .child(usage_bar_row(
-                                "Swap",
+                                tr(lang, "monitor.swap_label"),
                                 swap_pct,
                                 format!(
                                     "{} / {}",
@@ -1137,7 +1251,7 @@ impl Render for ResourceMonitorView {
                                 theme::amber(),
                             ))
                             .child(usage_bar_row(
-                                "Disk",
+                                tr(lang, "monitor.disk_label"),
                                 disk_pct,
                                 format!(
                                     "{} / {}",
@@ -1155,6 +1269,7 @@ impl Render for ResourceMonitorView {
 }
 
 fn metric_chart_card(
+    kind: AppIcon,
     title: &str,
     primary_value: impl Into<SharedString>,
     subtitle: impl Into<SharedString>,
@@ -1174,10 +1289,19 @@ fn metric_chart_card(
         .child(
             div()
                 .flex()
-                .items_baseline()
+                .items_center()
                 .justify_between()
                 .gap_2()
-                .child(div().text_xs().text_color(theme::muted()).child(title.to_owned()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .child(div().text_color(theme::accent()).child(icon(kind, 14.)))
+                        .child(title.to_owned()),
+                )
                 .child(
                     div()
                         .text_base()
@@ -1190,6 +1314,7 @@ fn metric_chart_card(
             div()
                 .text_xs()
                 .text_color(theme::muted())
+                .truncate()
                 .child(subtitle.into()),
         )
         .child(

@@ -3,6 +3,7 @@
 mod assistant;
 mod files;
 mod hosts;
+mod icons;
 mod library;
 mod shell;
 mod terminal;
@@ -11,7 +12,7 @@ mod tray;
 mod updater;
 mod widgets;
 
-use core_model::i18n::Lang;
+use core_model::i18n::{Lang, tr};
 use gpui::{prelude::*, *};
 use gpui_component::Root;
 use std::cell::{Cell, RefCell};
@@ -93,12 +94,13 @@ fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> a
     let workspace_for_init = Rc::clone(&workspace_cell);
     let shared_for_close = Rc::clone(shared);
 
+    let window_lang = Lang::from_code(&data.preferences.language);
     let window_handle = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(960.), px(640.))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Qshell — AI SSH".into()),
+                title: Some(tr(window_lang, "app.window_title").into()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -222,7 +224,7 @@ fn main() {
     if let Err(error) = run() {
         eprintln!("Qshell could not start: {error:#}");
         rfd::MessageDialog::new()
-            .set_title("Qshell — startup error")
+            .set_title(tr(Lang::default(), "app.startup_error"))
             .set_description(format!("{error:#}"))
             .set_level(rfd::MessageLevel::Error)
             .show();
@@ -255,7 +257,7 @@ fn run() -> anyhow::Result<()> {
     }));
 
     Application::new()
-        .with_assets(gpui_component_assets::Assets)
+        .with_assets(icons::AppAssets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
             cx.set_global(AppShellController {

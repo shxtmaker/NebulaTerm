@@ -1,13 +1,20 @@
 use anyhow::{Result, bail, ensure};
 use core_model::{
-    ForwardKind, HostProtocol, KeyReference, PortForward, Preferences, Snippet,
-    i18n::tr_code, validate_key, validate_snippet,
+    ForwardKind, HostProtocol, KeyReference, PortForward, Snippet,
+    i18n::{
+        Lang, audit_action_label, audit_outcome_label, display_group_name,
+        localize_validation_error, tr,
+    },
+    validate_key, validate_snippet,
 };
 use gpui::{prelude::*, *};
-use gpui_component::input::{Input, InputState};
-use std::{collections::HashMap, path::PathBuf};
+use gpui_component::input::InputState;
+use std::collections::HashMap;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use crate::{
+    icons::{AppIcon, icon},
     shell::{Page, Workspace},
     theme,
     widgets::*,
@@ -54,17 +61,28 @@ fn value(state: &Entity<InputState>, cx: &App) -> String {
     state.read(cx).value().trim().to_owned()
 }
 
-fn port_number(text: &str, label: &str) -> Result<u16> {
+fn port_number_for_lang(text: &str, label: &str, lang: Lang) -> Result<u16> {
     let port = text.parse::<u16>().ok().filter(|port| *port != 0);
-    port.ok_or_else(|| anyhow::anyhow!("{label} must be between 1 and 65535."))
+    port.ok_or_else(|| {
+        anyhow::anyhow!(match lang {
+            Lang::Zh => format!("{label} 必须为 1 到 65535 之间的数字。"),
+            Lang::En => format!("{label} must be between 1 and 65535."),
+        })
+    })
 }
 
+#[cfg(test)]
+fn port_number(text: &str, label: &str) -> Result<u16> {
+    port_number_for_lang(text, label, Lang::En)
+}
+
+#[cfg(test)]
 fn parse_preferences(
-    previous: &Preferences,
+    previous: &core_model::Preferences,
     cli: &str,
     font: &str,
     scrollback: &str,
-) -> Result<Preferences> {
+) -> Result<core_model::Preferences> {
     let cli = cli.trim();
     ensure!(
         !cli.is_empty() && !cli.chars().any(char::is_control),
@@ -110,7 +128,7 @@ fn parse_preferences(
         (100..=100_000).contains(&scrollback),
         "Scrollback must be from 100 to 100000 lines."
     );
-    Ok(Preferences {
+    Ok(core_model::Preferences {
         qoder_executable: path,
         terminal_font_size: font,
         terminal_scrollback: scrollback,
@@ -127,11 +145,11 @@ fn auto_start_forwards_for_host(forwards: &[PortForward], host_id: &str) -> Vec<
         .collect()
 }
 
-fn kind_label(kind: ForwardKind) -> &'static str {
+fn kind_label_for_lang(kind: ForwardKind, lang: Lang) -> &'static str {
     match kind {
-        ForwardKind::Local => "Local",
-        ForwardKind::Remote => "Remote",
-        ForwardKind::Dynamic => "Dynamic SOCKS",
+        ForwardKind::Local => tr(lang, "tunnel.local"),
+        ForwardKind::Remote => tr(lang, "tunnel.remote"),
+        ForwardKind::Dynamic => tr(lang, "tunnel.dynamic"),
     }
 }
 
@@ -142,7 +160,7 @@ fn card() -> Div {
         .gap_3()
         .p_5()
         .w_full()
-        .rounded_lg()
+        .rounded_xl()
         .bg(theme::panel())
         .border_1()
         .border_color(theme::border())
@@ -156,7 +174,7 @@ fn hint(text: impl Into<SharedString>) -> Div {
 }
 
 impl LibraryEditor {
-    fn item(&self, cx: &App) -> Result<LibraryItem> {
+    fn item(&self, lang: Lang, cx: &App) -> Result<LibraryItem> {
         let id = self.original_id.clone().unwrap_or_else(core_model::new_id);
         match &self.form {
             LibraryForm::Key { name, path } => {
@@ -165,7 +183,9 @@ impl LibraryEditor {
                     name: value(name, cx),
                     private_key_path: value(path, cx).into(),
                 };
-                validate_key(&key.name, &key.private_key_path)?;
+                if let Err(err) = validate_key(&key.name, &key.private_key_path) {
+                    bail!("{}", localize_validation_error(lang, &err.to_string()));
+                }
                 Ok(LibraryItem::Key(key))
             }
             LibraryForm::Snippet {
@@ -173,14 +193,16 @@ impl LibraryEditor {
                 group,
                 command,
             } => {
-                // Preserve the command, including newlines and indentation.
+                // 保留命令正文里的换行与缩进。
                 let snippet = Snippet {
                     id,
                     name: value(name, cx),
                     group: value(group, cx),
                     command: command.read(cx).value().to_string(),
                 };
-                validate_snippet(&snippet.name, &snippet.command)?;
+                if let Err(err) = validate_snippet(&snippet.name, &snippet.command) {
+                    bail!("{}", localize_validation_error(lang, &err.to_string()));
+                }
                 Ok(LibraryItem::Snippet(Snippet {
                     group: if snippet.group.is_empty() {
                         "Personal".into()
@@ -204,7 +226,11 @@ impl LibraryEditor {
                     name: value(name, cx),
                     host_id: value(host, cx),
                     kind: *kind,
-                    bind_port: port_number(&value(bind, cx), "Bind port")?,
+                    bind_port: port_number_for_lang(
+                        &value(bind, cx),
+                        tr(lang, "tunnel.bind_port"),
+                        lang,
+                    )?,
                     target_address: if *kind == ForwardKind::Dynamic {
                         String::new()
                     } else {
@@ -213,14 +239,26 @@ impl LibraryEditor {
                     target_port: if *kind == ForwardKind::Dynamic {
                         0
                     } else {
-                        port_number(&value(port, cx), "Target port")?
+                        port_number_for_lang(
+                            &value(port, cx),
+                            tr(lang, "tunnel.target_port"),
+                            lang,
+                        )?
                     },
                     auto_start: *auto_start,
                 };
-                forward.validate()?;
+                if let Err(err) = forward.validate() {
+                    bail!("{}", localize_validation_error(lang, &err.to_string()));
+                }
                 Ok(LibraryItem::Forward(forward))
             }
-            LibraryForm::Delete { .. } => bail!("This item is awaiting deletion confirmation."),
+            LibraryForm::Delete { .. } => bail!(
+                "{}",
+                match lang {
+                    Lang::Zh => "该条目正等待删除确认。",
+                    Lang::En => "This item is awaiting deletion confirmation.",
+                }
+            ),
         }
     }
 }
@@ -233,12 +271,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.lang();
         if page == Page::Forwards && id.as_ref().is_some_and(|id| self.tunnels.contains_key(id)) {
-            self.message(
-                "Stop the owned forwarding process before editing its definition.",
-                true,
-                cx,
-            );
+            self.message(tr(lang, "tunnel.stop_before_edit"), true, cx);
             return;
         }
         let form = match page {
@@ -247,13 +282,13 @@ impl Workspace {
                     .as_ref()
                     .and_then(|id| self.data.keys.iter().find(|item| &item.id == id));
                 if id.is_some() && item.is_none() {
-                    self.message("This key reference no longer exists.", true, cx);
+                    self.message(tr(lang, "key.missing_err"), true, cx);
                     return;
                 }
                 LibraryForm::Key {
                     name: input(
                         item.map_or("", |item| &item.name),
-                        "Workstation key",
+                        tr(lang, "key.name_placeholder"),
                         window,
                         cx,
                     ),
@@ -261,7 +296,7 @@ impl Workspace {
                         &item
                             .map(|item| item.private_key_path.to_string_lossy().into_owned())
                             .unwrap_or_default(),
-                        "Absolute private key path",
+                        tr(lang, "key.path_placeholder"),
                         window,
                         cx,
                     ),
@@ -272,20 +307,20 @@ impl Workspace {
                     .as_ref()
                     .and_then(|id| self.data.snippets.iter().find(|item| &item.id == id));
                 if id.is_some() && item.is_none() {
-                    self.message("This snippet no longer exists.", true, cx);
+                    self.message(tr(lang, "snippet.missing_err"), true, cx);
                     return;
                 }
                 let command = item.map_or("", |item| item.command.as_str()).to_owned();
                 LibraryForm::Snippet {
                     name: input(
                         item.map_or("", |item| &item.name),
-                        "Inspect disk usage",
+                        tr(lang, "snippet.name_placeholder"),
                         window,
                         cx,
                     ),
                     group: input(
                         item.map_or("Personal", |item| &item.group),
-                        "Personal",
+                        tr(lang, "host.group_placeholder"),
                         window,
                         cx,
                     ),
@@ -293,7 +328,7 @@ impl Workspace {
                         InputState::new(window, cx)
                             .multi_line(true)
                             .rows(8)
-                            .placeholder("Enter shell commands")
+                            .placeholder(tr(lang, "snippet.command_placeholder"))
                             .default_value(command)
                     }),
                 }
@@ -303,19 +338,19 @@ impl Workspace {
                     .as_ref()
                     .and_then(|id| self.data.forwards.iter().find(|item| &item.id == id));
                 if id.is_some() && item.is_none() {
-                    self.message("This forwarding definition no longer exists.", true, cx);
+                    self.message(tr(lang, "tunnel.missing_err"), true, cx);
                     return;
                 }
                 LibraryForm::Forward {
                     name: input(
                         item.map_or("", |item| &item.name),
-                        "Database tunnel",
+                        tr(lang, "tunnel.name_placeholder"),
                         window,
                         cx,
                     ),
                     host: input(
                         item.map_or("", |item| &item.host_id),
-                        "Choose a host below or enter its ID",
+                        tr(lang, "tunnel.host_placeholder"),
                         window,
                         cx,
                     ),
@@ -353,27 +388,32 @@ impl Workspace {
     }
 
     fn save_library_item(&mut self, cx: &mut Context<Self>) {
+        let lang = self.lang();
         let Some(editor) = &self.library_editor else {
             return;
         };
         let editing = editor.original_id.is_some();
-        let result = editor.item(cx).and_then(|item| {
+        let result = editor.item(lang, cx).and_then(|item| {
             if let LibraryItem::Forward(forward) = &item {
                 ensure!(
                     !self.tunnels.contains_key(&forward.id),
-                    "Stop this forwarding process before saving changes."
+                    "{}",
+                    tr(lang, "tunnel.stop_before_save")
                 );
                 let host = self
                     .data
                     .hosts
                     .iter()
                     .find(|host| host.id == forward.host_id)
-                    .ok_or_else(|| anyhow::anyhow!("Choose one of the saved SSH hosts."))?;
+                    .ok_or_else(|| anyhow::anyhow!("{}", tr(lang, "tunnel.choose_ssh_host_err")))?;
                 ensure!(
                     host.protocol == HostProtocol::Ssh,
-                    "Port forwarding requires an SSH host."
+                    "{}",
+                    tr(lang, "tunnel.require_ssh_err")
                 );
-                host.validate()?;
+                if let Err(err) = host.validate() {
+                    bail!("{}", localize_validation_error(lang, &err.to_string()));
+                }
             }
             Ok(item)
         });
@@ -423,16 +463,12 @@ impl Workspace {
         };
         if editing && !exists {
             self.data = previous;
-            self.message(
-                "This item was removed while being edited. Cancel and create a new item instead.",
-                true,
-                cx,
-            );
+            self.message(tr(lang, "library.edited_gone"), true, cx);
             return;
         }
         if self.persist(cx) {
             self.library_editor = None;
-            self.message("Saved in your local vault.", false, cx);
+            self.message(tr(lang, "common.saved_vault"), false, cx);
             self.record(
                 host,
                 action,
@@ -461,6 +497,7 @@ impl Workspace {
     }
 
     fn delete_library_item(&mut self, cx: &mut Context<Self>) {
+        let lang = self.lang();
         let Some(editor) = &self.library_editor else {
             return;
         };
@@ -498,15 +535,11 @@ impl Workspace {
         };
         if self.persist(cx) {
             self.library_editor = None;
-            self.message(
-                "Local record removed. External files were not changed.",
-                false,
-                cx,
-            );
+            self.message(tr(lang, "library.removed_notice"), false, cx);
             self.record(host, action, &id, "removed");
         } else {
             self.data = previous;
-            // A stopped process stays stopped even when saving the deletion fails.
+            // 删除持久化失败时，已停止的进程仍保持停止状态。
         }
     }
 
@@ -529,11 +562,15 @@ impl Workspace {
         if forwards.is_empty() {
             return;
         }
+        let lang = self.lang();
         let askpass = match self.host_askpass(host) {
             Ok(secret) => secret,
             Err(error) => {
                 self.message(
-                    format!("Auto-start tunnels skipped; failed to load credentials: {error:#}"),
+                    match lang {
+                        Lang::Zh => format!("已跳过自动启动隧道：读取凭据失败：{error:#}"),
+                        Lang::En => format!("Auto-start tunnels skipped; failed to load credentials: {error:#}"),
+                    },
                     true,
                     cx,
                 );
@@ -587,13 +624,19 @@ impl Workspace {
 
         if !failures.is_empty() {
             self.message(
-                format!("Auto-start tunnel error: {}", failures.join("; ")),
+                match lang {
+                    Lang::Zh => format!("自动启动隧道失败：{}", failures.join("; ")),
+                    Lang::En => format!("Auto-start tunnel error: {}", failures.join("; ")),
+                },
                 true,
                 cx,
             );
         } else if started > 0 {
             self.message(
-                format!("Started {started} auto-bound tunnel(s) for {}.", host.label),
+                match lang {
+                    Lang::Zh => format!("已为 {} 自动启动 {started} 条端口转发隧道。", host.label),
+                    Lang::En => format!("Started {started} auto-bound tunnel(s) for {}.", host.label),
+                },
                 false,
                 cx,
             );
@@ -610,6 +653,7 @@ impl Workspace {
         if still_open {
             return;
         }
+        let lang = self.lang();
         let ids: Vec<String> = self
             .data
             .forwards
@@ -622,7 +666,10 @@ impl Workspace {
                 if let Err(error) = tunnel.stop() {
                     self.tunnels.insert(id, tunnel);
                     self.message(
-                        format!("Could not stop auto-bound tunnel: {error:#}"),
+                        match lang {
+                            Lang::Zh => format!("无法停止自动绑定的隧道：{error:#}"),
+                            Lang::En => format!("Could not stop auto-bound tunnel: {error:#}"),
+                        },
                         true,
                         cx,
                     );
@@ -650,12 +697,9 @@ impl Workspace {
     }
 
     fn start_library_tunnel(&mut self, id: &str, cx: &mut Context<Self>) {
+        let lang = self.lang();
         if self.tunnels.contains_key(id) {
-            self.message(
-                "This definition already owns a forwarding process. Stop it before restarting.",
-                true,
-                cx,
-            );
+            self.message(tr(lang, "tunnel.already_running"), true, cx);
             return;
         }
         let Some(forward) = self
@@ -674,26 +718,23 @@ impl Workspace {
             .find(|host| host.id == forward.host_id)
             .cloned()
         else {
-            self.message(
-                "The SSH host was removed. Edit this forwarding definition first.",
-                true,
-                cx,
-            );
+            self.message(tr(lang, "tunnel.host_removed_err"), true, cx);
             return;
         };
         let askpass = match self.host_askpass(&host) {
             Ok(secret) => secret,
             Err(error) => {
                 self.message(
-                    format!("Could not load saved password for tunnel: {error:#}"),
+                    match lang {
+                        Lang::Zh => format!("读取隧道关联主机的密码失败：{error:#}"),
+                        Lang::En => format!("Could not load saved password for tunnel: {error:#}"),
+                    },
                     true,
                     cx,
                 );
                 return;
             }
         };
-        // Transport only validates and spawns here; it never waits for SSH authentication.
-        // is_running is a process check, not proof of authentication or listener readiness.
         let result = ssh_transport::Tunnel::start_with_askpass(
             &host,
             &forward,
@@ -711,7 +752,7 @@ impl Workspace {
         match result {
             Ok(tunnel) => {
                 self.tunnels.insert(id.to_owned(), tunnel);
-                self.message("Forwarding process started. Authentication and listener readiness are not verified.", false, cx);
+                self.message(tr(lang, "tunnel.started_notice"), false, cx);
                 self.record(
                     Some(host.id),
                     "forward.start",
@@ -720,11 +761,12 @@ impl Workspace {
                 );
             }
             Err(error) => {
+                let detail = qoder_ai::redact_context(&format!("{error:#}"));
                 self.message(
-                    format!(
-                        "Forwarding did not start: {}",
-                        qoder_ai::redact_context(&format!("{error:#}"))
-                    ),
+                    match lang {
+                        Lang::Zh => format!("端口转发启动失败：{detail}"),
+                        Lang::En => format!("Forwarding did not start: {detail}"),
+                    },
                     true,
                     cx,
                 );
@@ -734,12 +776,16 @@ impl Workspace {
     }
 
     fn stop_library_tunnel(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let lang = self.lang();
         let Some(tunnel) = self.tunnels.get_mut(id) else {
             return true;
         };
         if let Err(error) = tunnel.stop() {
             self.message(
-                format!("Could not stop the forwarding process: {error:#}"),
+                match lang {
+                    Lang::Zh => format!("停止转发进程失败：{error:#}"),
+                    Lang::En => format!("Could not stop the forwarding process: {error:#}"),
+                },
                 true,
                 cx,
             );
@@ -752,12 +798,13 @@ impl Workspace {
             .iter()
             .find(|item| item.id == id)
             .map(|item| item.host_id.clone());
-        self.message("Owned forwarding process stopped.", false, cx);
+        self.message(tr(lang, "tunnel.stopped_notice"), false, cx);
         self.record(host, "forward.stop", id, "stopped");
         true
     }
 
     fn library_tunnel_states(&mut self, cx: &mut Context<Self>) -> HashMap<String, bool> {
+        let lang = self.lang();
         let mut states = HashMap::new();
         let mut exited = Vec::new();
         for (id, tunnel) in &mut self.tunnels {
@@ -766,15 +813,12 @@ impl Workspace {
                     states.insert(id.clone(), true);
                 }
                 Ok(false) => exited.push((id.clone(), None)),
-                Err(error) => {
-                    // Keep ownership if termination fails; never offer a second Start.
-                    match tunnel.stop() {
-                        Ok(()) => exited.push((id.clone(), Some(format!("{error:#}")))),
-                        Err(_) => {
-                            states.insert(id.clone(), false);
-                        }
+                Err(error) => match tunnel.stop() {
+                    Ok(()) => exited.push((id.clone(), Some(format!("{error:#}")))),
+                    Err(_) => {
+                        states.insert(id.clone(), false);
                     }
-                }
+                },
             }
         }
         for (id, error) in exited {
@@ -786,8 +830,12 @@ impl Workspace {
                 .find(|item| item.id == id)
                 .map(|item| item.host_id.clone());
             if let Some(error) = error {
+                let detail = qoder_ai::redact_context(&error);
                 self.message(
-                    format!("Forwarding stopped: {}", qoder_ai::redact_context(&error)),
+                    match lang {
+                        Lang::Zh => format!("端口转发已退出：{detail}"),
+                        Lang::En => format!("Forwarding stopped: {detail}"),
+                    },
                     true,
                     cx,
                 );
@@ -799,80 +847,94 @@ impl Workspace {
         states
     }
 
-    fn save_library_settings(&mut self, cx: &mut Context<Self>) {
-        let result = parse_preferences(
-            &self.data.preferences,
-            &value(&self.setting_cli, cx),
-            &value(&self.setting_font, cx),
-            &value(&self.setting_scrollback, cx),
-        );
-        match result {
-            Ok(preferences) => {
-                let previous = self.data.preferences.clone();
-                self.data.preferences = preferences;
-                if self.persist(cx) {
-                    self.message(
-                        "Settings saved. Terminal settings apply to new sessions.",
-                        false,
-                        cx,
-                    );
-                    self.record(
-                        None,
-                        "settings.save",
-                        "Terminal and isolated AI preferences",
-                        "saved",
-                    );
-                } else {
-                    self.data.preferences = previous;
-                }
-            }
-            Err(error) => self.message(error.to_string(), true, cx),
-        }
-    }
-
     fn render_library_editor(&self, cx: &mut Context<Self>) -> Div {
+        let lang = self.lang();
         let Some(editor) = &self.library_editor else {
             return div();
         };
         let deleting = matches!(editor.form, LibraryForm::Delete { .. });
-        let title = if deleting {
-            "Remove saved item?"
+        let (title, header_icon) = if deleting {
+            (tr(lang, "library.editor_delete"), AppIcon::Trash2)
         } else if editor.original_id.is_some() {
-            "Edit saved item"
+            (
+                tr(lang, "library.editor_edit"),
+                match editor.page {
+                    Page::Keys => AppIcon::KeyRound,
+                    Page::Snippets => AppIcon::Zap,
+                    _ => AppIcon::Network,
+                },
+            )
         } else {
-            "Create a new item"
+            (
+                tr(lang, "library.editor_create"),
+                match editor.page {
+                    Page::Keys => AppIcon::KeyRound,
+                    Page::Snippets => AppIcon::Zap,
+                    _ => AppIcon::Network,
+                },
+            )
         };
-        let mut body = div().flex().flex_col().w_full().min_w_0().gap_5();
+        let mut body = div().flex().flex_col().w_full().min_w_0().gap_4();
         match &editor.form {
             LibraryForm::Key { name, path } => {
-                body = body.child(field("KEY NAME", name)).child(field("EXTERNAL PRIVATE KEY PATH", path))
-                    .child(button("choose-private-key", "Choose private key file...").on_click(cx.listener(|this, _, window, cx| {
-                        let Some(LibraryEditor { form: LibraryForm::Key { path: field, .. }, .. }) = &this.library_editor else { return; };
-                        let field = field.downgrade();
-                        let selected = pick_path(cx, "Select key", false);
-                        cx.spawn_in(window, async move |this, cx| {
-                            match selected.await {
+                body = body
+                    .child(field(tr(lang, "key.name").to_owned(), name))
+                    .child(field(tr(lang, "key.path").to_owned(), path))
+                    .child(
+                        icon_button(
+                            "choose-private-key",
+                            AppIcon::FolderOpen,
+                            tr(lang, "key.choose_file").to_owned(),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let Some(LibraryEditor {
+                                form: LibraryForm::Key { path: field, .. },
+                                ..
+                            }) = &this.library_editor
+                            else {
+                                return;
+                            };
+                            let lang = this.lang();
+                            let field = field.downgrade();
+                            let selected = pick_path(cx, tr(lang, "host.select_key_prompt"), false);
+                            cx.spawn_in(window, async move |this, cx| match selected.await {
                                 Ok(Some(path)) => {
-                                    // Update only the original field. No key bytes are read.
-                                    let _ = field.update_in(cx, |state, window, cx| state.set_value(path.to_string_lossy().into_owned(), window, cx));
+                                    // 仅更新路径字段，不读取私钥内容。
+                                    let _ = field.update_in(cx, |state, window, cx| {
+                                        state.set_value(
+                                            path.to_string_lossy().into_owned(),
+                                            window,
+                                            cx,
+                                        )
+                                    });
                                 }
                                 Ok(None) => {}
                                 Err(error) => {
-                                    let _ = this.update(cx, |this, cx| this.message(format!("Could not choose a private key: {error:#}"), true, cx));
+                                    let _ = this.update(cx, |this, cx| {
+                                        let lang = this.lang();
+                                        this.message(
+                                            format!("{}: {error:#}", tr(lang, "key.choose_failed")),
+                                            true,
+                                            cx,
+                                        )
+                                    });
                                 }
-                            }
-                        }).detach();
-                    })))
-                    .child(hint("Only the path is saved. The app never imports or displays private key contents. Configure host identity paths separately; changing this reference does not rewrite hosts."));
+                            })
+                            .detach();
+                        })),
+                    )
+                    .child(hint(tr(lang, "key.editor_hint").to_owned()));
             }
             LibraryForm::Snippet {
                 name,
                 group,
                 command,
             } => {
-                body = body.child(field("SNIPPET NAME", name)).child(field("GROUP", group))
-                    .child(div().flex().flex_col().gap_2().child(hint("COMMAND / SCRIPT")).child(Input::new(command).h(px(190.))))
-                    .child(hint("Saving never executes commands. Send always opens a target-bound confirmation; review the full script and terminal prompt first."));
+                body = body
+                    .child(field(tr(lang, "snippet.name").to_owned(), name))
+                    .child(field(tr(lang, "snippet.group").to_owned(), group))
+                    .child(text_area(tr(lang, "snippet.command").to_owned(), command, 190.))
+                    .child(hint(tr(lang, "snippet.editor_hint").to_owned()));
             }
             LibraryForm::Forward {
                 name,
@@ -883,7 +945,6 @@ impl Workspace {
                 port,
                 auto_start,
             } => {
-                let lang = &self.data.preferences.language;
                 let selected_host_id = host.read(cx).value();
                 let ssh_hosts: Vec<_> = self
                     .data
@@ -892,8 +953,8 @@ impl Workspace {
                     .filter(|choice| choice.protocol == HostProtocol::Ssh)
                     .collect();
                 body = body
-                    .child(field("FORWARD NAME", name))
-                    .child(field("SSH HOST ID", host))
+                    .child(field(tr(lang, "tunnel.name").to_owned(), name))
+                    .child(field(tr(lang, "tunnel.ssh_host").to_owned(), host))
                     .child(
                         div()
                             .id("forward-host-choices")
@@ -901,46 +962,41 @@ impl Workspace {
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .gap_2()
+                            .gap_1p5()
                             .when(ssh_hosts.is_empty(), |body| {
-                                body.child(hint("No saved SSH hosts. Add an SSH host in Hosts first."))
+                                body.child(hint(tr(lang, "tunnel.no_ssh_hosts").to_owned()))
                             })
                             .children(ssh_hosts.into_iter().enumerate().map(|(index, choice)| {
                                 let id = choice.id.clone();
                                 let selected = selected_host_id.as_ref().trim() == choice.id;
-                                button(
+                                select_chip_with_icon(
                                     ("forward-host-choice", index),
+                                    Some(AppIcon::Server),
                                     format!(
                                         "{} · {}:{}",
                                         choice.label,
                                         choice.destination(),
                                         choice.port
                                     ),
+                                    selected,
                                 )
                                 .justify_start()
-                                .when(selected, |b| {
-                                    b.bg(theme::elevated())
-                                        .border_color(theme::accent())
-                                        .text_color(theme::accent())
-                                })
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        if let Some(LibraryEditor {
-                                            form: LibraryForm::Forward { host, .. },
-                                            ..
-                                        }) = &this.library_editor
-                                        {
-                                            host.update(cx, |state, cx| {
-                                                state.set_value(id.clone(), window, cx)
-                                            });
-                                        }
-                                        cx.notify();
-                                    },
-                                ))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(LibraryEditor {
+                                        form: LibraryForm::Forward { host, .. },
+                                        ..
+                                    }) = &this.library_editor
+                                    {
+                                        host.update(cx, |state, cx| {
+                                            state.set_value(id.clone(), window, cx)
+                                        });
+                                    }
+                                    cx.notify();
+                                }))
                             })),
                     )
                     .child(
-                        div().flex().flex_wrap().gap_2().children(
+                        div().flex().flex_wrap().gap_1p5().children(
                             [
                                 ForwardKind::Local,
                                 ForwardKind::Remote,
@@ -949,64 +1005,44 @@ impl Workspace {
                             .into_iter()
                             .enumerate()
                             .map(|(index, choice)| {
-                                button(("forward-kind", index), kind_label(choice))
-                                    .bg(if *kind == choice {
-                                        theme::elevated()
-                                    } else {
-                                        theme::panel()
-                                    })
-                                    .text_color(if *kind == choice {
-                                        theme::accent()
-                                    } else {
-                                        theme::muted()
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(LibraryEditor {
-                                            form: LibraryForm::Forward { kind, .. },
-                                            ..
-                                        }) = &mut this.library_editor
-                                        {
-                                            *kind = choice;
-                                        }
-                                        cx.notify();
-                                    }))
+                                select_chip_with_icon(
+                                    ("forward-kind", index),
+                                    Some(AppIcon::Network),
+                                    kind_label_for_lang(choice, lang).to_owned(),
+                                    *kind == choice,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(LibraryEditor {
+                                        form: LibraryForm::Forward { kind, .. },
+                                        ..
+                                    }) = &mut this.library_editor
+                                    {
+                                        *kind = choice;
+                                    }
+                                    cx.notify();
+                                }))
                             }),
                         ),
                     )
-                    .child(field(tr_code(lang, "tunnel.bind_port"), bind));
+                    .child(field(tr(lang, "tunnel.bind_port").to_owned(), bind));
                 body = if *kind == ForwardKind::Dynamic {
-                    body.child(hint("Creates a local SOCKS proxy on 127.0.0.1. No fixed destination is required."))
+                    body.child(hint(tr(lang, "tunnel.dynamic_hint").to_owned()))
                 } else {
-                    body.child(field(tr_code(lang, "tunnel.target_address"), target))
-                        .child(field(tr_code(lang, "tunnel.target_port"), port))
-                        .child(hint(if *kind == ForwardKind::Local { "Local listener → destination reached from the SSH server." } else { "Remote listener → destination reached from this computer. Server GatewayPorts policy can override the requested loopback binding." }))
+                    body.child(field(tr(lang, "tunnel.target_address").to_owned(), target))
+                        .child(field(tr(lang, "tunnel.target_port").to_owned(), port))
+                        .child(hint(if *kind == ForwardKind::Local {
+                            tr(lang, "tunnel.local_hint").to_owned()
+                        } else {
+                            tr(lang, "tunnel.remote_hint").to_owned()
+                        }))
                 };
                 body = body
                     .child(
-                        button(
+                        checkbox_button(
                             "toggle-forward-auto-start",
-                            format!(
-                                "{} {}",
-                                if *auto_start { "☑" } else { "☐" },
-                                tr_code(lang, "tunnel.auto_start")
-                            ),
+                            tr(lang, "tunnel.auto_start").to_owned(),
+                            *auto_start,
                         )
-                        .justify_start()
-                        .bg(if *auto_start {
-                            theme::elevated()
-                        } else {
-                            theme::panel()
-                        })
-                        .border_color(if *auto_start {
-                            theme::accent()
-                        } else {
-                            theme::border()
-                        })
-                        .text_color(if *auto_start {
-                            theme::accent()
-                        } else {
-                            theme::muted()
-                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(LibraryEditor {
                                 form: LibraryForm::Forward { auto_start, .. },
@@ -1018,43 +1054,59 @@ impl Workspace {
                             cx.notify();
                         })),
                     )
-                    .child(hint("Save creates a definition only. When enabled, Auto-start launches this tunnel automatically when the bound SSH host connects."));
+                    .child(hint(tr(lang, "tunnel.save_hint").to_owned()));
             }
             LibraryForm::Delete { name } => {
-                body = body.child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
-                    .child(hint(if editor.page == Page::Forwards { "The owned forwarding process will be stopped before removing this local definition." } else { "This removes only the local record. External key files and host identity paths are not changed." }));
+                body = body
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+                    .child(hint(if editor.page == Page::Forwards {
+                        tr(lang, "library.delete_forward_hint").to_owned()
+                    } else {
+                        tr(lang, "library.delete_item_hint").to_owned()
+                    }));
             }
         }
         div()
             .flex()
             .flex_col()
-            .w(px(370.))
+            .w(px(400.))
             .flex_shrink_0()
             .h_full()
             .border_l_1()
             .border_color(theme::border())
-            .bg(theme::sidebar())
+            .bg(theme::panel())
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .p_5()
+                    .gap_2p5()
+                    .px_5()
+                    .py_4()
                     .border_b_1()
                     .border_color(theme::border())
                     .child(
                         div()
-                            .flex_1()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                            .text_color(if deleting {
+                                theme::red()
+                            } else {
+                                theme::accent()
+                            })
+                            .child(icon(header_icon, 16.)),
                     )
-                    .child(button("close-library-editor", "×").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.library_editor = None;
-                            cx.notify();
-                        },
-                    ))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title.to_owned()),
+                    )
+                    .child(
+                        square_icon_button("close-library-editor", AppIcon::Close, 28.)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.library_editor = None;
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(
                 div()
@@ -1072,6 +1124,12 @@ impl Workspace {
                         body.child(
                             div()
                                 .mt_4()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(theme::red_soft())
+                                .border_1()
+                                .border_color(theme::red().opacity(0.4))
+                                .text_xs()
                                 .text_color(theme::red())
                                 .child(editor.error.clone()),
                         )
@@ -1080,23 +1138,35 @@ impl Workspace {
             .child(
                 div()
                     .flex()
-                    .gap_3()
+                    .gap_2p5()
                     .justify_end()
-                    .p_5()
+                    .p_4()
                     .border_t_1()
                     .border_color(theme::border())
                     .child(
-                        button("cancel-library-editor", "Cancel").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.library_editor = None;
-                                cx.notify();
-                            },
-                        )),
+                        icon_button(
+                            "cancel-library-editor",
+                            AppIcon::Close,
+                            tr(lang, "common.cancel").to_owned(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.library_editor = None;
+                            cx.notify();
+                        })),
                     )
                     .child(
-                        primary(
+                        primary_icon_button(
                             "save-library-editor",
-                            if deleting { "Remove" } else { "Save item" },
+                            if deleting {
+                                AppIcon::Trash2
+                            } else {
+                                AppIcon::Save
+                            },
+                            if deleting {
+                                tr(lang, "common.remove").to_owned()
+                            } else {
+                                tr(lang, "library.save_item").to_owned()
+                            },
                         )
                         .when(deleting, |button| {
                             button.bg(theme::red()).border_color(theme::red())
@@ -1113,24 +1183,97 @@ impl Workspace {
     }
 
     fn render_library_keys(&self, cx: &mut Context<Self>) -> Div {
-        div().flex().flex_col().gap_4()
-            .child(hint("References to external key files. Key material stays outside the vault; authentication is handled by OpenSSH."))
-            .when(self.data.keys.is_empty(), |body| body.child(empty("Your keychain is empty", "Add an existing private key path. No keys are generated, uploaded, or copied into the database.")))
+        let lang = self.lang();
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(hint(tr(lang, "key.hint").to_owned()))
+            .when(self.data.keys.is_empty(), |body| {
+                body.child(empty_with_icon(
+                    AppIcon::KeyRound,
+                    tr(lang, "key.empty_title").to_owned(),
+                    tr(lang, "key.empty_detail").to_owned(),
+                ))
+            })
             .children(self.data.keys.iter().enumerate().map(|(index, key)| {
                 let edit_id = key.id.clone();
                 let delete_id = key.id.clone();
                 let name = key.name.clone();
-                card().child(div().flex().items_center().gap_3().child(badge("KEY", theme::accent()))
-                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(key.name.clone()))
-                    .child(badge("PATH ONLY", theme::muted())))
-                    .child(div().font_family("Consolas").child(key.private_key_path.to_string_lossy().into_owned()))
-                    .child(div().flex().gap_2().justify_end()
-                        .child(button(("edit-key", index), "Edit").on_click(cx.listener(move |this, _, window, cx| this.open_library_editor(Page::Keys, Some(edit_id.clone()), window, cx))))
-                        .child(button(("delete-key", index), "Remove").text_color(theme::red()).on_click(cx.listener(move |this, _, _, cx| this.request_library_delete(Page::Keys, delete_id.clone(), name.clone(), cx)))))
+                card()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(icon_badge(
+                                AppIcon::KeyRound,
+                                tr(lang, "host.key_badge").to_owned(),
+                                theme::accent(),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(key.name.clone()),
+                            )
+                            .child(badge(tr(lang, "key.path_only").to_owned(), theme::muted())),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(theme::background())
+                            .border_1()
+                            .border_color(theme::subtle_border())
+                            .font_family("Consolas")
+                            .text_xs()
+                            .child(key.private_key_path.to_string_lossy().into_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(
+                                compact_icon_button(
+                                    ("edit-key", index),
+                                    AppIcon::Pencil,
+                                    tr(lang, "common.edit").to_owned(),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_library_editor(
+                                        Page::Keys,
+                                        Some(edit_id.clone()),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                            )
+                            .child(
+                                compact_danger_button(
+                                    ("delete-key", index),
+                                    AppIcon::Trash2,
+                                    tr(lang, "common.remove").to_owned(),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.request_library_delete(
+                                        Page::Keys,
+                                        delete_id.clone(),
+                                        name.clone(),
+                                        cx,
+                                    )
+                                })),
+                            ),
+                    )
             }))
     }
 
     fn render_library_snippets(&self, cx: &mut Context<Self>) -> Div {
+        let lang = self.lang();
         let target = self
             .active_session
             .and_then(|index| self.sessions.get(index))
@@ -1138,11 +1281,30 @@ impl Workspace {
                 tab.host
                     .as_ref()
                     .map(|host| format!("{} · {}:{}", host.label, host.destination(), host.port))
-                    .unwrap_or_else(|| "LOCAL COMPUTER".into())
+                    .unwrap_or_else(|| tr(lang, "terminal.local_computer").into())
             });
-        div().flex().flex_col().gap_4()
-            .child(hint(target.map(|target| format!("Send target: {target}. Every send requires confirmation.")).unwrap_or_else(|| "No terminal selected. Open a session before sending; copying is always available.".into())))
-            .when(self.data.snippets.is_empty(), |body| body.child(empty("Keep useful commands close", "Create reusable commands or multiline scripts. Saving and copying never executes them.")))
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(hint(
+                target
+                    .map(|target| {
+                        format!(
+                            "{}: {target} · {}",
+                            tr(lang, "snippet.send_target_prefix"),
+                            tr(lang, "snippet.send_target_hint")
+                        )
+                    })
+                    .unwrap_or_else(|| tr(lang, "snippet.no_terminal_hint").into()),
+            ))
+            .when(self.data.snippets.is_empty(), |body| {
+                body.child(empty_with_icon(
+                    AppIcon::Zap,
+                    tr(lang, "snippet.empty_title").to_owned(),
+                    tr(lang, "snippet.empty_detail").to_owned(),
+                ))
+            })
             .children(self.data.snippets.iter().enumerate().map(|(index, snippet)| {
                 let edit_id = snippet.id.clone();
                 let delete_id = snippet.id.clone();
@@ -1151,24 +1313,114 @@ impl Workspace {
                 let copy = snippet.command.clone();
                 let send = snippet.command.clone();
                 let preview = snippet.command.lines().take(5).collect::<Vec<_>>().join("\n");
-                card().child(div().flex().items_center().gap_3()
-                    .child(badge("{ }", theme::accent())).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(snippet.name.clone()))
-                    .child(badge(snippet.group.clone(), theme::muted())))
-                    .child(div().p_3().rounded_md().bg(theme::background()).font_family("Consolas").child(preview))
-                    .when(snippet.command.lines().count() > 5, |body| body.child(hint("Preview: first five lines. Edit, copy, or review the complete script before sending.")))
-                    .child(div().flex().flex_wrap().gap_2().justify_end()
-                        .child(button(("copy-snippet", index), "Copy").on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                            this.message("Complete snippet copied. Nothing was executed.", false, cx);
-                        })))
-                        .child(button(("edit-snippet", index), "Edit").on_click(cx.listener(move |this, _, window, cx| this.open_library_editor(Page::Snippets, Some(edit_id.clone()), window, cx))))
-                        .child(button(("delete-snippet", index), "Remove").text_color(theme::red()).on_click(cx.listener(move |this, _, _, cx| this.request_library_delete(Page::Snippets, delete_id.clone(), name.clone(), cx))))
-                        .child(primary(("send-snippet", index), "Review & send").on_click(cx.listener(move |this, _, _, cx| {
-                            match validate_snippet("Snippet", &send) {
-                                Ok(()) => this.request_command(send.clone(), Some(snippet_id.clone()), cx),
-                                Err(error) => this.message(error.to_string(), true, cx),
-                            }
-                        }))))
+                let group_label = display_group_name(lang, &snippet.group).into_owned();
+                card()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(icon_badge(
+                                AppIcon::Zap,
+                                tr(lang, "snippet.title").to_owned(),
+                                theme::accent(),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(snippet.name.clone()),
+                            )
+                            .child(badge(group_label, theme::muted())),
+                    )
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_md()
+                            .bg(theme::background())
+                            .border_1()
+                            .border_color(theme::subtle_border())
+                            .font_family("Consolas")
+                            .text_xs()
+                            .child(preview),
+                    )
+                    .when(snippet.command.lines().count() > 5, |body| {
+                        body.child(hint(tr(lang, "snippet.preview_hint").to_owned()))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .justify_end()
+                            .child(
+                                compact_icon_button(
+                                    ("copy-snippet", index),
+                                    AppIcon::Copy,
+                                    tr(lang, "common.copy").to_owned(),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let lang = this.lang();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                                    this.message(tr(lang, "snippet.copied_notice"), false, cx);
+                                })),
+                            )
+                            .child(
+                                compact_icon_button(
+                                    ("edit-snippet", index),
+                                    AppIcon::Pencil,
+                                    tr(lang, "common.edit").to_owned(),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_library_editor(
+                                        Page::Snippets,
+                                        Some(edit_id.clone()),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                            )
+                            .child(
+                                compact_danger_button(
+                                    ("delete-snippet", index),
+                                    AppIcon::Trash2,
+                                    tr(lang, "common.remove").to_owned(),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.request_library_delete(
+                                        Page::Snippets,
+                                        delete_id.clone(),
+                                        name.clone(),
+                                        cx,
+                                    )
+                                })),
+                            )
+                            .child(
+                                compact_primary_button(
+                                    ("send-snippet", index),
+                                    AppIcon::Send,
+                                    tr(lang, "snippet.review_send").to_owned(),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let lang = this.lang();
+                                    match validate_snippet("Snippet", &send) {
+                                        Ok(()) => this.request_command(
+                                            send.clone(),
+                                            Some(snippet_id.clone()),
+                                            cx,
+                                        ),
+                                        Err(error) => this.message(
+                                            localize_validation_error(lang, &error.to_string())
+                                                .into_owned(),
+                                            true,
+                                            cx,
+                                        ),
+                                    }
+                                })),
+                            ),
+                    )
             }))
     }
 
@@ -1177,205 +1429,313 @@ impl Workspace {
         states: &HashMap<String, bool>,
         cx: &mut Context<Self>,
     ) -> Div {
-        // A host can be removed elsewhere in the shell. Keep any surviving owned
-        // process reachable here, even after its saved definition disappears.
+        let lang = self.lang();
+        // 若主机在其他页面被删除，仍保留其尚未停止的托管转发进程入口。
         let orphans = self
             .tunnels
             .keys()
             .filter(|id| !self.data.forwards.iter().any(|item| &item.id == *id));
-        div().flex().flex_col().gap_4()
-            .child(hint("Start is explicit. Process status is not a readiness probe; this page never tests destination ports. Closing the app stops its owned tunnels."))
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(hint(tr(lang, "tunnel.hint").to_owned()))
             .children(orphans.enumerate().map(|(index, id)| {
                 let id = id.clone();
-                card().child(badge("DEFINITION REMOVED", theme::amber()))
-                    .child(hint(format!("Owned process {id}. Stop it to release its resources.")))
-                    .child(button(("stop-orphan-forward", index), "Stop process").on_click(cx.listener(move |this, _, _, cx| { this.stop_library_tunnel(&id, cx); })))
+                card()
+                    .child(icon_badge(
+                        AppIcon::TriangleAlert,
+                        tr(lang, "tunnel.def_removed").to_owned(),
+                        theme::amber(),
+                    ))
+                    .child(hint(format!(
+                        "{}: {id}",
+                        tr(lang, "tunnel.orphan_hint")
+                    )))
+                    .child(
+                        div().flex().justify_end().child(
+                            compact_danger_button(
+                                ("stop-orphan-forward", index),
+                                AppIcon::Square,
+                                tr(lang, "tunnel.stop_process").to_owned(),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.stop_library_tunnel(&id, cx);
+                            })),
+                        ),
+                    )
             }))
-            .when(self.data.forwards.is_empty(), |body| body.child(empty("Private access, on demand", "Save a local, remote, or dynamic SOCKS forwarding definition, then explicitly start it when needed.")))
+            .when(self.data.forwards.is_empty(), |body| {
+                body.child(empty_with_icon(
+                    AppIcon::Network,
+                    tr(lang, "tunnel.empty_title").to_owned(),
+                    tr(lang, "tunnel.empty_detail").to_owned(),
+                ))
+            })
             .children(self.data.forwards.iter().enumerate().map(|(index, forward)| {
-                let lang = &self.data.preferences.language;
                 let owned = self.tunnels.contains_key(&forward.id);
                 let running = states.get(&forward.id).copied().unwrap_or(false);
                 let host = self.data.hosts.iter().find(|host| host.id == forward.host_id);
                 let host_label = host
-                    .map(|host| format!("SSH host: {} · {}:{}", host.label, host.destination(), host.port))
-                    .unwrap_or_else(|| format!("Missing SSH host · {}", forward.host_id));
-                let target = if forward.kind == ForwardKind::Dynamic { "SOCKS proxy".into() } else { format!("{}:{}", forward.target_address, forward.target_port) };
+                    .map(|host| {
+                        format!(
+                            "{}: {} · {}:{}",
+                            tr(lang, "tunnel.ssh_host_prefix"),
+                            host.label,
+                            host.destination(),
+                            host.port
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{} · {}",
+                            tr(lang, "tunnel.missing_ssh_host"),
+                            forward.host_id
+                        )
+                    });
+                let target = if forward.kind == ForwardKind::Dynamic {
+                    tr(lang, "tunnel.socks_proxy").into()
+                } else {
+                    format!("{}:{}", forward.target_address, forward.target_port)
+                };
                 let edit_id = forward.id.clone();
                 let delete_id = forward.id.clone();
                 let toggle_id = forward.id.clone();
                 let name = forward.name.clone();
-                let status_label = if running {
-                    tr_code(lang, "tunnel.running")
+                let (status_label, status_icon, status_color) = if running {
+                    (tr(lang, "tunnel.running"), AppIcon::Play, theme::green())
                 } else if owned {
-                    "STATE UNKNOWN"
+                    (
+                        tr(lang, "tunnel.state_unknown"),
+                        AppIcon::TriangleAlert,
+                        theme::amber(),
+                    )
                 } else {
-                    tr_code(lang, "tunnel.stopped")
+                    (tr(lang, "tunnel.stopped"), AppIcon::Square, theme::muted())
                 };
-                card().child(div().flex().flex_wrap().items_center().gap_3()
-                    .child(badge(kind_label(forward.kind), theme::accent()))
-                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(forward.name.clone()))
-                    .when(forward.auto_start, |row| {
-                        row.child(badge(tr_code(lang, "tunnel.auto_start"), theme::green()))
-                    })
-                    .child(badge(status_label, if running { theme::green() } else if owned { theme::amber() } else { theme::muted() })))
+                card()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(icon_badge(
+                                AppIcon::Network,
+                                kind_label_for_lang(forward.kind, lang).to_owned(),
+                                theme::accent(),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(forward.name.clone()),
+                            )
+                            .when(forward.auto_start, |row| {
+                                row.child(icon_badge(
+                                    AppIcon::Zap,
+                                    tr(lang, "tunnel.auto_start").to_owned(),
+                                    theme::green(),
+                                ))
+                            })
+                            .child(icon_badge(status_icon, status_label.to_owned(), status_color)),
+                    )
                     .child(hint(host_label))
-                    .child(div().font_family("Consolas").child(format!("127.0.0.1:{}  →  {target}", forward.bind_port)))
-                    .when(owned, |body| body.child(hint(if running { "Authentication / listener readiness is not verified." } else { "Status check and stop failed. Ownership retained; retry Stop before restarting." })))
-                    .child(div().flex().flex_wrap().gap_2().justify_end()
-                        .child(button(("edit-forward", index), tr_code(lang, "common.edit")).on_click(cx.listener(move |this, _, window, cx| this.open_library_editor(Page::Forwards, Some(edit_id.clone()), window, cx))))
-                        .child(button(("delete-forward", index), tr_code(lang, "common.delete")).text_color(theme::red()).on_click(cx.listener(move |this, _, _, cx| this.request_library_delete(Page::Forwards, delete_id.clone(), name.clone(), cx))))
-                        .child(primary(("toggle-forward", index), if owned { tr_code(lang, "tunnel.stop") } else { tr_code(lang, "tunnel.start") }).on_click(cx.listener(move |this, _, _, cx| {
-                            if this.tunnels.contains_key(&toggle_id) { this.stop_library_tunnel(&toggle_id, cx); }
-                            else { this.start_library_tunnel(&toggle_id, cx); }
-                        }))))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(theme::background())
+                            .border_1()
+                            .border_color(theme::subtle_border())
+                            .font_family("Consolas")
+                            .text_xs()
+                            .child(format!("127.0.0.1:{}  →  {target}", forward.bind_port)),
+                    )
+                    .when(owned, |body| {
+                        body.child(hint(if running {
+                            tr(lang, "tunnel.unverified_hint").to_owned()
+                        } else {
+                            tr(lang, "tunnel.stop_retry_hint").to_owned()
+                        }))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .justify_end()
+                            .child(
+                                compact_icon_button(
+                                    ("edit-forward", index),
+                                    AppIcon::Pencil,
+                                    tr(lang, "common.edit").to_owned(),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_library_editor(
+                                        Page::Forwards,
+                                        Some(edit_id.clone()),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                            )
+                            .child(
+                                compact_danger_button(
+                                    ("delete-forward", index),
+                                    AppIcon::Trash2,
+                                    tr(lang, "common.delete").to_owned(),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.request_library_delete(
+                                        Page::Forwards,
+                                        delete_id.clone(),
+                                        name.clone(),
+                                        cx,
+                                    )
+                                })),
+                            )
+                            .child(
+                                compact_primary_button(
+                                    ("toggle-forward", index),
+                                    if owned { AppIcon::Square } else { AppIcon::Play },
+                                    if owned {
+                                        tr(lang, "tunnel.stop").to_owned()
+                                    } else {
+                                        tr(lang, "tunnel.start").to_owned()
+                                    },
+                                )
+                                .when(owned, |b| b.bg(theme::red()).border_color(theme::red()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.tunnels.contains_key(&toggle_id) {
+                                        this.stop_library_tunnel(&toggle_id, cx);
+                                    } else {
+                                        this.start_library_tunnel(&toggle_id, cx);
+                                    }
+                                })),
+                            ),
+                    )
             }))
     }
 
     fn render_library_activity(&self, cx: &mut Context<Self>) -> Div {
-        div().flex().flex_col().gap_4()
-            .child(div().flex().items_center().gap_3().child(hint("Latest 200 persisted audit records · newest first · outcomes are recorded facts, not health checks"))
-                .child(div().flex_1()).child(button("refresh-library-audit", "Refresh").on_click(cx.listener(|this, _, _, cx| {
-                    match this.store.audit_events(200) {
-                        Ok(events) => { this.audit = events; cx.notify(); }
-                        Err(error) => this.message(format!("Could not load activity: {error:#}"), true, cx),
-                    }
-                }))))
-            .when(self.audit.is_empty(), |body| body.child(empty("No recorded activity", "Actual session, command, and vault actions appear here as they are recorded. No sample events are shown.")))
+        let lang = self.lang();
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(hint(tr(lang, "audit.hint").to_owned()))
+                    .child(div().flex_1())
+                    .child(
+                        compact_icon_button(
+                            "refresh-library-audit",
+                            AppIcon::RefreshCw,
+                            tr(lang, "common.refresh").to_owned(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let lang = this.lang();
+                            match this.store.audit_events(200) {
+                                Ok(events) => {
+                                    this.audit = events;
+                                    cx.notify();
+                                }
+                                Err(error) => this.message(
+                                    format!("{}: {error:#}", tr(lang, "audit.load_failed")),
+                                    true,
+                                    cx,
+                                ),
+                            }
+                        })),
+                    ),
+            )
+            .when(self.audit.is_empty(), |body| {
+                body.child(empty_with_icon(
+                    AppIcon::ShieldCheck,
+                    tr(lang, "audit.empty").to_owned(),
+                    tr(lang, "audit.empty_detail").to_owned(),
+                ))
+            })
             .children(self.audit.iter().map(|event| {
-                let host = event.host_id.as_ref().map(|id| self.data.hosts.iter().find(|host| &host.id == id)
-                    .map(|host| host.label.clone()).unwrap_or_else(|| format!("Removed host · {id}"))).unwrap_or_else(|| "Local workspace".into());
-                card().child(div().flex().flex_wrap().items_center().gap_3().child(badge(event.action.clone(), theme::accent()))
-                    .child(div().flex_1().child(host)).child(hint(event.timestamp.clone())))
-                    .child(div().child(event.detail.clone()))
-                    .child(hint(format!("Outcome: {}", event.outcome)))
+                let host = event
+                    .host_id
+                    .as_ref()
+                    .map(|id| {
+                        self.data
+                            .hosts
+                            .iter()
+                            .find(|host| &host.id == id)
+                            .map(|host| host.label.clone())
+                            .unwrap_or_else(|| {
+                                format!("{} · {id}", tr(lang, "audit.removed_host"))
+                            })
+                    })
+                    .unwrap_or_else(|| tr(lang, "audit.local_workspace").into());
+                let action_text = audit_action_label(lang, &event.action).into_owned();
+                let outcome_text = audit_outcome_label(lang, &event.outcome).into_owned();
+                card()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2p5()
+                            .child(icon_badge(
+                                AppIcon::ShieldCheck,
+                                action_text,
+                                theme::accent(),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(host),
+                            )
+                            .child(hint(event.timestamp.clone())),
+                    )
+                    .child(div().text_sm().child(event.detail.clone()))
+                    .child(hint(format!(
+                        "{}: {outcome_text}",
+                        tr(lang, "audit.outcome_prefix")
+                    )))
             }))
     }
 
-    fn render_library_settings(&self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
-        // PowerShell literal quoting: paths are data, never interpolated shell syntax.
-        let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
-        let directory =
-            std::path::absolute(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone());
-        let config = directory.join("ai").join("config");
-        let login = format!(
-            "& {} --config-dir {} login",
-            quote(&self.data.preferences.qoder_executable.to_string_lossy()),
-            quote(&config.to_string_lossy())
-        );
-        let copy_login = login.clone();
-        let data_dir = directory.to_string_lossy().into_owned();
-        let copy_dir = data_dir.clone();
-        div().flex().flex_col().gap_5().max_w(px(820.))
-            .child(card().child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Terminal"))
-                .child(div().flex().gap_4().child(field("FONT SIZE (8–32 PX)", &self.setting_font)).child(field("SCROLLBACK LINES (100–100000)", &self.setting_scrollback)))
-                .child(hint("Terminal preferences apply to new sessions. Existing sessions keep their current font and scrollback.")))
-            .child(card().child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Keyboard shortcuts"))
-                .child(hint("Ctrl+Shift+F · Search hosts     Ctrl+Shift+A · Toggle AI maintenance"))
-                .child(hint("Ctrl+Shift+T · New local terminal     Ctrl+Tab · Next terminal     Ctrl+Shift+W · Close terminal"))
-                .child(hint("Terminal: Ctrl+Shift+C · Copy selection or screen     Ctrl+Shift+V · Paste single-line text     Mouse wheel · Scroll history")))
-            .child(card().child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("AI maintenance"))
-                .child(
-                    div()
-                        .flex()
-                        .items_end()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(field("TRUSTED NATIVE QODER CLI EXECUTABLE", &self.setting_cli)),
-                        )
-                        .child(
-                            button("choose-qoder-cli", "Choose executable...")
-                                .flex_shrink_0()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let field = this.setting_cli.downgrade();
-                                    let selected = pick_path(
-                                        cx,
-                                        "Select trusted Qoder CLI executable",
-                                        false,
-                                    );
-                                    cx.spawn_in(window, async move |this, cx| {
-                                        match selected.await {
-                                            Ok(Some(path)) => {
-                                                let path =
-                                                    std::path::absolute(&path).unwrap_or(path);
-                                                let _ = field.update_in(
-                                                    cx,
-                                                    |state, window, cx| {
-                                                        state.set_value(
-                                                            path.to_string_lossy().into_owned(),
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    },
-                                                );
-                                            }
-                                            Ok(None) => {}
-                                            Err(error) => {
-                                                let _ = this.update(cx, |this, cx| {
-                                                    this.message(
-                                                        format!(
-                                                            "Could not choose Qoder CLI executable: {error:#}"
-                                                        ),
-                                                        true,
-                                                        cx,
-                                                    )
-                                                });
-                                            }
-                                        }
-                                    })
-                                    .detach();
-                                })),
-                        ),
-                )
-                .child(hint("Only an explicit absolute path, the verified controlled directory under app data, or a trusted bare command on PATH (never the current working directory) is used, without arguments. Saving does not launch the CLI or connect to a server."))
-                .child(hint("Separate AI login · run this in PowerShell after saving the executable setting:"))
-                .child(div().bg(theme::background()).p_3().rounded_md().font_family("Consolas").child(login))
-                .child(button("copy-ai-login", "Copy isolated login command").on_click(cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_login.clone()));
-                    this.message("Isolated login command copied. Run it yourself in PowerShell.", false, cx);
-                })))
-                .child(hint("The app uses a dedicated configuration and work directory, not your normal Qoder login. Directory isolation is not an OS sandbox; use only a trusted CLI. AI output is never executed automatically.")))
-            .child(card().child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Local workspace"))
-                .child(hint("DATA DIRECTORY")).child(div().font_family("Consolas").child(data_dir))
-                .child(hint("Workspace records, audit history and known_hosts are stored locally. Private key contents are not stored here. Saved connections use explicit vault settings, not your user SSH config. Protect this directory and its backups."))
-                .child(button("copy-data-dir", "Copy directory path").on_click(cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_dir.clone()));
-                    this.message("Data directory path copied.", false, cx);
-                }))))
-            .child(div().flex().gap_3().justify_end()
-                .child(button("reset-settings-form", "Discard changes").on_click(cx.listener(|this, _, window, cx| {
-                    this.sync_settings_inputs(window, cx);
-                    cx.notify();
-                })))
-                .child(primary("save-library-settings", "Save preferences").on_click(cx.listener(|this, _, _, cx| this.save_library_settings(cx)))))
-    }
-
-    pub fn render_library(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let (title, subtitle, create) = match self.page {
+    pub fn render_library(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let lang = self.lang();
+        let (page_icon, title, subtitle, create) = match self.page {
             Page::Keys => (
-                "Keychain",
-                "Your identities. Your files. Always under your control.",
-                Some("Add key reference"),
+                AppIcon::KeyRound,
+                tr(lang, "key.title"),
+                tr(lang, "key.subtitle"),
+                Some(tr(lang, "key.add")),
             ),
             Page::Snippets => (
-                "Snippets",
-                "A personal command library, with deliberate execution.",
-                Some("New snippet"),
+                AppIcon::Zap,
+                tr(lang, "snippet.title"),
+                tr(lang, "snippet.subtitle"),
+                Some(tr(lang, "snippet.add")),
             ),
             Page::Forwards => (
-                "Port forwarding",
-                "Secure routes to the services you need.",
-                Some("New forward"),
+                AppIcon::Network,
+                tr(lang, "tunnel.title"),
+                tr(lang, "tunnel.subtitle"),
+                Some(tr(lang, "tunnel.add")),
             ),
             Page::Activity => (
-                "Activity",
-                "A local record of what actually happened.",
+                AppIcon::ShieldCheck,
+                tr(lang, "audit.title"),
+                tr(lang, "audit.subtitle"),
                 None,
             ),
-            Page::Settings => ("Settings", "Make this workspace your own.", None),
             _ => return div(),
         };
         let page = self.page;
@@ -1385,7 +1745,6 @@ impl Workspace {
             Page::Snippets => self.render_library_snippets(cx),
             Page::Forwards => self.render_library_forwards(&states, cx),
             Page::Activity => self.render_library_activity(cx),
-            Page::Settings => self.render_library_settings(window, cx),
             _ => div(),
         };
         div()
@@ -1405,17 +1764,23 @@ impl Workspace {
                             .flex_wrap()
                             .items_center()
                             .gap_4()
-                            .p_6()
+                            .px_6()
+                            .py_5()
                             .border_b_1()
                             .border_color(theme::border())
-                            .child(section_title(title, subtitle))
+                            .child(page_header(page_icon, title.to_owned(), subtitle.to_owned()))
                             .child(div().flex_1())
                             .when_some(create, |body, label| {
-                                body.child(primary("create-library-item", label).on_click(
-                                    cx.listener(move |this, _, window, cx| {
+                                body.child(
+                                    primary_icon_button(
+                                        "create-library-item",
+                                        AppIcon::Plus,
+                                        label.to_owned(),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_library_editor(page, None, window, cx)
-                                    }),
-                                ))
+                                    })),
+                                )
                             }),
                     )
                     .child(

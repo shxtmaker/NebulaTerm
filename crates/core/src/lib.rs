@@ -519,7 +519,7 @@ impl Default for Preferences {
             terminal_font_size: 14.0,
             terminal_scrollback: 10_000,
             qoder_executable: "qodercli".into(),
-            language: "en".into(),
+            language: "zh-CN".into(),
             theme_mode: ThemePreference::Dark,
             wallpaper: WallpaperConfig::default(),
             ai_cli_id: "auto".into(),

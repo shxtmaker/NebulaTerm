@@ -3,6 +3,7 @@ use crate::{
     assistant::{AssistantState, active_cli_display_name},
     files::FilesState,
     hosts::HostEditor,
+    icons::{AppIcon, icon},
     library::LibraryEditor,
     terminal::{TerminalView, monitor_ui::ResourceMonitorView},
     theme,
@@ -11,13 +12,10 @@ use crate::{
 };
 use core_model::{
     AuditEvent, Host, HostProtocol, Preferences, ThemePreference, WorkspaceData,
-    i18n::{Lang, tr},
+    i18n::{Lang, display_group_name, tr},
 };
 use gpui::{prelude::*, *};
-use gpui_component::{
-    Icon, IconName,
-    input::{Input, InputEvent, InputState},
-};
+use gpui_component::input::{Input, InputEvent, InputState};
 use ssh_transport::{
     AskpassSecret, RdpSessionHandle, SerialParams, SerialSession, SftpClient, TelnetSession,
     TerminalSession,
@@ -180,31 +178,59 @@ fn make_session_log_filename(label: &str) -> String {
     format!("{stem}-{stamp}.log")
 }
 
-/// 生成工作区导入确认弹窗文本；当存在省略 `User` 的主机时明确提示默认用户行为。
+/// 生成工作区导入确认弹窗文本（支持中英文）；当存在省略 `User` 的主机时明确提示默认用户行为。
+fn import_confirmation_description_for_lang(
+    source: &str,
+    import: &workspace_store::WorkspaceImport,
+    lang: Lang,
+) -> String {
+    let counts = import.counts();
+    let unspecified_users = import.unspecified_user_hosts();
+    match lang {
+        Lang::Zh => {
+            let mut description = format!(
+                "导入来源：{source}\n\n共包含 {} 台主机 · {} 条快捷命令 · {} 个密钥引用 · {} 条端口转发 · {} 个分组",
+                counts.hosts, counts.snippets, counts.keys, counts.forwards, counts.groups
+            );
+            if unspecified_users > 0 {
+                description.push_str(&format!(
+                    "\n\n提示：有 {unspecified_users} 台导入主机未指定 SSH 用户名（User），未编辑前将使用本机 OpenSSH 默认用户。"
+                ));
+            }
+            description.push_str(
+                "\n\n本次导入会新增副本，不会覆盖现有记录；端口转发关联也会自动指向新导入的主机（重复导入会生成新副本）。\n\n本机偏好设置、AI CLI 路径、已保存密码和 known_hosts 均保持不变，现有审计历史也会完整保留。密钥仅导入文件路径，可能需要根据本机路径调整。\n\n导入过程中不会建立任何连接、执行命令或启动转发，请在使用前核对导入内容。",
+            );
+            description
+        }
+        Lang::En => {
+            let mut description = format!(
+                "Source: {source}\n\n{} hosts · {} snippets · {} key references · {} forwarding definitions · {} groups",
+                counts.hosts, counts.snippets, counts.keys, counts.forwards, counts.groups
+            );
+            if unspecified_users > 0 {
+                let noun = if unspecified_users == 1 {
+                    "host"
+                } else {
+                    "hosts"
+                };
+                description.push_str(&format!(
+                    "\n\nNote: {unspecified_users} imported {noun} omitted SSH User and will use the local OpenSSH default user unless edited."
+                ));
+            }
+            description.push_str(
+                "\n\nNew copies will be added. Existing records will not be replaced; forwarding references will follow the imported hosts. Repeating an import creates additional copies.\n\nLocal preferences, CLI path, login credentials and known_hosts will remain unchanged. Existing audit history will be preserved. Key paths are references only and may need updating on this computer.\n\nNo connections, commands or forwarding processes will start. Review imported hosts and snippets before using them.",
+            );
+            description
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn import_confirmation_description(
     source: &str,
     import: &workspace_store::WorkspaceImport,
 ) -> String {
-    let counts = import.counts();
-    let unspecified_users = import.unspecified_user_hosts();
-    let mut description = format!(
-        "Source: {source}\n\n{} hosts · {} snippets · {} key references · {} forwarding definitions · {} groups",
-        counts.hosts, counts.snippets, counts.keys, counts.forwards, counts.groups
-    );
-    if unspecified_users > 0 {
-        let noun = if unspecified_users == 1 {
-            "host"
-        } else {
-            "hosts"
-        };
-        description.push_str(&format!(
-            "\n\nNote: {unspecified_users} imported {noun} omitted SSH User and will use the local OpenSSH default user unless edited."
-        ));
-    }
-    description.push_str(
-        "\n\nNew copies will be added. Existing records will not be replaced; forwarding references will follow the imported hosts. Repeating an import creates additional copies.\n\nLocal preferences, CLI path, login credentials and known_hosts will remain unchanged. Existing audit history will be preserved. Key paths are references only and may need updating on this computer.\n\nNo connections, commands or forwarding processes will start. Review imported hosts and snippets before using them.",
-    );
-    description
+    import_confirmation_description_for_lang(source, import, Lang::En)
 }
 
 enum PersistOutcome {
@@ -214,18 +240,26 @@ enum PersistOutcome {
 }
 
 /// 持久化工作区数据；检测到并发写入冲突时保留待保存快照并返回冲突提示。
-fn persist_workspace(
+fn persist_workspace_for_lang(
     store: &mut Store,
     data: &WorkspaceData,
     base_data: &mut WorkspaceData,
     conflict_pending: &mut Option<WorkspaceData>,
     stale_after_failed_merge: bool,
+    lang: Lang,
 ) -> PersistOutcome {
     if stale_after_failed_merge {
         *conflict_pending = Some(data.clone());
-        return PersistOutcome::Conflict(
-            "Save conflict: workspace on disk changed and an earlier merge failed. Choose \"Reload from disk\" or \"Merge & save\".".into(),
-        );
+        return PersistOutcome::Conflict(match lang {
+            Lang::Zh => {
+                "保存冲突：磁盘工作区已发生变化且上次自动合并失败。请选择“从磁盘重新加载”或“合并并保存”。"
+                    .into()
+            }
+            Lang::En => {
+                "Save conflict: workspace on disk changed and an earlier merge failed. Choose \"Reload from disk\" or \"Merge & save\"."
+                    .into()
+            }
+        });
     }
     match store.save(data) {
         Ok(()) => {
@@ -236,14 +270,40 @@ fn persist_workspace(
         Err(error) => {
             if workspace_store::is_save_conflict(&error) {
                 *conflict_pending = Some(data.clone());
-                PersistOutcome::Conflict(format!(
-                    "Save conflict: {error:#}. Pending changes were preserved—choose \"Reload from disk\" or \"Merge & save\"."
-                ))
+                PersistOutcome::Conflict(match lang {
+                    Lang::Zh => format!(
+                        "保存冲突：{error:#}。待保存修改已保留，请选择“从磁盘重新加载”或“合并并保存”。"
+                    ),
+                    Lang::En => format!(
+                        "Save conflict: {error:#}. Pending changes were preserved—choose \"Reload from disk\" or \"Merge & save\"."
+                    ),
+                })
             } else {
-                PersistOutcome::Failed(format!("Could not save: {error:#}"))
+                PersistOutcome::Failed(match lang {
+                    Lang::Zh => format!("保存失败：{error:#}"),
+                    Lang::En => format!("Could not save: {error:#}"),
+                })
             }
         }
     }
+}
+
+#[allow(dead_code)]
+fn persist_workspace(
+    store: &mut Store,
+    data: &WorkspaceData,
+    base_data: &mut WorkspaceData,
+    conflict_pending: &mut Option<WorkspaceData>,
+    stale_after_failed_merge: bool,
+) -> PersistOutcome {
+    persist_workspace_for_lang(
+        store,
+        data,
+        base_data,
+        conflict_pending,
+        stale_after_failed_merge,
+        Lang::En,
+    )
 }
 
 enum MergeOutcome {
@@ -254,25 +314,30 @@ enum MergeOutcome {
 }
 
 /// 执行工作区三方合并并保存；若自动合并冲突则保留 `conflict_pending` 以便用户改用磁盘版本或重试。
-fn merge_and_save_workspace(
+fn merge_and_save_workspace_for_lang(
     store: &mut Store,
     db_path: Option<&Path>,
     data: &mut WorkspaceData,
     base_data: &mut WorkspaceData,
     conflict_pending: &mut Option<WorkspaceData>,
     stale_after_failed_merge: &mut bool,
+    lang: Lang,
 ) -> MergeOutcome {
     let Some(pending) = conflict_pending.take() else {
-        return MergeOutcome::Failed("No pending conflict to merge.".into());
+        return MergeOutcome::Failed(match lang {
+            Lang::Zh => "没有待合并的冲突变更。".into(),
+            Lang::En => "No pending conflict to merge.".into(),
+        });
     };
     let peeked_remote = match db_path.filter(|path| path.is_file()) {
         Some(path) => match Store::open(path).and_then(|s| s.load()) {
             Ok(remote) => Some(remote),
             Err(error) => {
                 *conflict_pending = Some(pending);
-                return MergeOutcome::Failed(format!(
-                    "Could not load workspace from disk: {error:#}"
-                ));
+                return MergeOutcome::Failed(match lang {
+                    Lang::Zh => format!("无法从磁盘加载工作区：{error:#}"),
+                    Lang::En => format!("Could not load workspace from disk: {error:#}"),
+                });
             }
         },
         None => None,
@@ -281,17 +346,23 @@ fn merge_and_save_workspace(
         && let Err(error) = workspace_store::merge_workspace(base_data, &pending, remote)
     {
         *conflict_pending = Some(pending);
-        return MergeOutcome::MergeConflict(format!(
-            "Could not automatically merge changes: {error:#}. Use \"Reload from disk\" to discard local changes."
-        ));
+        return MergeOutcome::MergeConflict(match lang {
+            Lang::Zh => format!(
+                "无法自动合并冲突：{error:#}。请点击“从磁盘重新加载”以放弃本地未保存更改。"
+            ),
+            Lang::En => format!(
+                "Could not automatically merge changes: {error:#}. Use \"Reload from disk\" to discard local changes."
+            ),
+        });
     }
     let remote = match store.load() {
         Ok(remote) => remote,
         Err(error) => {
             *conflict_pending = Some(pending);
-            return MergeOutcome::Failed(format!(
-                "Could not load workspace from disk: {error:#}"
-            ));
+            return MergeOutcome::Failed(match lang {
+                Lang::Zh => format!("无法从磁盘加载工作区：{error:#}"),
+                Lang::En => format!("Could not load workspace from disk: {error:#}"),
+            });
         }
     };
     let merged = match workspace_store::merge_workspace(base_data, &pending, &remote) {
@@ -299,9 +370,14 @@ fn merge_and_save_workspace(
         Err(error) => {
             *conflict_pending = Some(pending);
             *stale_after_failed_merge = true;
-            return MergeOutcome::MergeConflict(format!(
-                "Could not automatically merge changes: {error:#}. Use \"Reload from disk\" to discard local changes."
-            ));
+            return MergeOutcome::MergeConflict(match lang {
+                Lang::Zh => format!(
+                    "无法自动合并冲突：{error:#}。请点击“从磁盘重新加载”以放弃本地未保存更改。"
+                ),
+                Lang::En => format!(
+                    "Could not automatically merge changes: {error:#}. Use \"Reload from disk\" to discard local changes."
+                ),
+            });
         }
     };
     let previous = std::mem::replace(data, merged);
@@ -316,24 +392,53 @@ fn merge_and_save_workspace(
             *data = previous;
             if workspace_store::is_save_conflict(&error) {
                 *conflict_pending = Some(pending);
-                MergeOutcome::SaveConflict(format!(
-                    "Another save occurred while merging: {error:#}. Retry \"Merge & save\" or \"Reload from disk\"."
-                ))
+                MergeOutcome::SaveConflict(match lang {
+                    Lang::Zh => format!(
+                        "合并保存时工作区再次发生变化：{error:#}。请重试“合并并保存”或选择“从磁盘重新加载”。"
+                    ),
+                    Lang::En => format!(
+                        "Another save occurred while merging: {error:#}. Retry \"Merge & save\" or \"Reload from disk\"."
+                    ),
+                })
             } else {
                 *conflict_pending = Some(pending);
-                MergeOutcome::Failed(format!("Could not save merged workspace: {error:#}"))
+                MergeOutcome::Failed(match lang {
+                    Lang::Zh => format!("保存合并后的工作区失败：{error:#}"),
+                    Lang::En => format!("Could not save merged workspace: {error:#}"),
+                })
             }
         }
     }
 }
 
-fn validate_settings_preferences(
+#[allow(dead_code)]
+fn merge_and_save_workspace(
+    store: &mut Store,
+    db_path: Option<&Path>,
+    data: &mut WorkspaceData,
+    base_data: &mut WorkspaceData,
+    conflict_pending: &mut Option<WorkspaceData>,
+    stale_after_failed_merge: &mut bool,
+) -> MergeOutcome {
+    merge_and_save_workspace_for_lang(
+        store,
+        db_path,
+        data,
+        base_data,
+        conflict_pending,
+        stale_after_failed_merge,
+        Lang::En,
+    )
+}
+
+fn validate_settings_preferences_for_lang(
     previous: &Preferences,
     cli: &str,
     font: &str,
     scrollback: &str,
     log_dir: &str,
     update_url: &str,
+    lang: Lang,
 ) -> anyhow::Result<Preferences> {
     let cli = cli.trim();
     let cli_path = if cli.is_empty() {
@@ -341,17 +446,29 @@ fn validate_settings_preferences(
     } else {
         anyhow::ensure!(
             !cli.chars().any(char::is_control),
-            "CLI path cannot contain control characters."
+            "{}",
+            match lang {
+                Lang::Zh => "CLI 路径不能包含控制字符。",
+                Lang::En => "CLI path cannot contain control characters.",
+            }
         );
         let path = PathBuf::from(cli);
         anyhow::ensure!(
             path.is_absolute()
                 || (path.components().count() == 1 && !cli.chars().any(char::is_whitespace)),
-            "Use an absolute executable path or a name on PATH, not a command with arguments."
+            "{}",
+            match lang {
+                Lang::Zh => "请填写可执行文件的绝对路径或 PATH 中的命令名，不能包含命令行参数。",
+                Lang::En => "Use an absolute executable path or a name on PATH, not a command with arguments.",
+            }
         );
         anyhow::ensure!(
             path.file_name().is_some() && !matches!(cli, "." | ".."),
-            "Choose an executable, not a directory."
+            "{}",
+            match lang {
+                Lang::Zh => "请选择可执行文件，而不是目录。",
+                Lang::En => "Choose an executable, not a directory.",
+            }
         );
         let extension = path
             .extension()
@@ -360,26 +477,42 @@ fn validate_settings_preferences(
             .to_ascii_lowercase();
         anyhow::ensure!(
             !matches!(extension.as_str(), "ps1" | "vbs"),
-            "PowerShell and VBScript wrappers are not supported as CLI executables."
+            "{}",
+            match lang {
+                Lang::Zh => "不支持使用 PowerShell 或 VBScript 脚本包装作为 CLI 可执行文件。",
+                Lang::En => "PowerShell and VBScript wrappers are not supported as CLI executables.",
+            }
         );
         path
     };
 
-    let font = font
-        .trim()
-        .parse::<f32>()
-        .map_err(|_| anyhow::anyhow!("Font size must be a number from 8 to 32."))?;
+    let font = font.trim().parse::<f32>().map_err(|_| {
+        anyhow::anyhow!(match lang {
+            Lang::Zh => "终端字体大小必须为 8 到 32 之间的数字。",
+            Lang::En => "Font size must be a number from 8 to 32.",
+        })
+    })?;
     anyhow::ensure!(
         font.is_finite() && (8.0..=32.0).contains(&font),
-        "Font size must be a finite number from 8 to 32."
+        "{}",
+        match lang {
+            Lang::Zh => "终端字体大小必须为 8 到 32 之间的有效数字。",
+            Lang::En => "Font size must be a finite number from 8 to 32.",
+        }
     );
-    let scrollback = scrollback
-        .trim()
-        .parse::<usize>()
-        .map_err(|_| anyhow::anyhow!("Scrollback must be a whole number from 100 to 100000."))?;
+    let scrollback = scrollback.trim().parse::<usize>().map_err(|_| {
+        anyhow::anyhow!(match lang {
+            Lang::Zh => "回滚行数必须为 100 到 100000 之间的整数。",
+            Lang::En => "Scrollback must be a whole number from 100 to 100000.",
+        })
+    })?;
     anyhow::ensure!(
         (100..=100_000).contains(&scrollback),
-        "Scrollback must be from 100 to 100000 lines."
+        "{}",
+        match lang {
+            Lang::Zh => "回滚行数必须在 100 到 100000 行之间。",
+            Lang::En => "Scrollback must be from 100 to 100000 lines.",
+        }
     );
 
     let log_dir_trimmed = log_dir.trim();
@@ -388,7 +521,11 @@ fn validate_settings_preferences(
     } else {
         anyhow::ensure!(
             !log_dir_trimmed.chars().any(char::is_control),
-            "Log directory cannot contain control characters."
+            "{}",
+            match lang {
+                Lang::Zh => "日志目录路径不能包含控制字符。",
+                Lang::En => "Log directory cannot contain control characters.",
+            }
         );
         Some(PathBuf::from(log_dir_trimmed))
     };
@@ -411,6 +548,20 @@ fn validate_settings_preferences(
         },
         ..previous.clone()
     })
+}
+
+#[allow(dead_code)]
+fn validate_settings_preferences(
+    previous: &Preferences,
+    cli: &str,
+    font: &str,
+    scrollback: &str,
+    log_dir: &str,
+    update_url: &str,
+) -> anyhow::Result<Preferences> {
+    validate_settings_preferences_for_lang(
+        previous, cli, font, scrollback, log_dir, update_url, Lang::En,
+    )
 }
 
 impl Workspace {
@@ -443,7 +594,7 @@ impl Workspace {
                 .preferences
                 .effective_ai_cli_executable()
                 .to_string_lossy(),
-            "AI CLI executable path",
+            tr(lang, "ai.cli_executable"),
             window,
             cx,
         );
@@ -476,15 +627,16 @@ impl Workspace {
             window,
             cx,
         );
-        let terminal_cmd_input = input("", "Enter command to send (Enter to execute)...", window, cx);
+        let terminal_cmd_input =
+            input("", tr(lang, "terminal.cmd_placeholder"), window, cx);
         let cmd_sub = cx.subscribe_in(&terminal_cmd_input, window, |this, _, event, window, cx| {
             if let InputEvent::PressEnter { secondary: false } = event {
                 this.send_terminal_command_input(window, cx);
             }
         });
 
-        let assistant = AssistantState::new(window, cx);
-        let files = FilesState::new(window, cx);
+        let assistant = AssistantState::new(lang, window, cx);
+        let files = FilesState::new(lang, window, cx);
         let monitor = cx.new(|cx| ResourceMonitorView::new(lang, cx));
         let audit = store.audit_events(200).unwrap_or_default();
 
@@ -598,6 +750,7 @@ impl Workspace {
         let previous = self.data.preferences.clone();
         self.data.preferences.language = lang.short_code().into();
         if self.persist(cx) {
+            window.set_window_title(tr(lang, "app.window_title"));
             for tab in &self.sessions {
                 tab.terminal.update(cx, |view, cx| view.set_language(lang, cx));
             }
@@ -605,14 +758,20 @@ impl Workspace {
             if let Some(ctrl) = cx.try_global::<AppShellController>() {
                 ctrl.set_tray_language(lang);
             }
-            let placeholder = tr(lang, "host.search_placeholder").to_owned();
+            let search_placeholder = tr(lang, "host.search_placeholder").to_owned();
             self.search.update(cx, |state, cx| {
-                let current = state.value().to_string();
-                if current.is_empty() {
-                    state.set_value("", window, cx);
-                }
-                let _ = placeholder;
+                state.set_placeholder(search_placeholder, window, cx);
             });
+            let cmd_placeholder = tr(lang, "terminal.cmd_placeholder").to_owned();
+            self.terminal_cmd_input.update(cx, |state, cx| {
+                state.set_placeholder(cmd_placeholder, window, cx);
+            });
+            let cli_placeholder = tr(lang, "ai.cli_executable").to_owned();
+            self.setting_cli.update(cx, |state, cx| {
+                state.set_placeholder(cli_placeholder, window, cx);
+            });
+            self.assistant.set_language(lang, window, cx);
+            self.files.set_language(lang, window, cx);
             cx.notify();
         } else {
             self.data.preferences = previous;
@@ -667,7 +826,12 @@ impl Workspace {
             Ok(None) => {}
             Err(error) => {
                 let _ = this.update(cx, |this, cx| {
-                    this.message(format!("Could not choose wallpaper: {error:#}"), true, cx);
+                    let lang = this.lang();
+                    this.message(
+                        format!("{}: {error:#}", tr(lang, "settings.choose_wallpaper_failed")),
+                        true,
+                        cx,
+                    );
                 });
             }
         })
@@ -744,11 +908,14 @@ impl Workspace {
     }
 
     fn sync_monitor_visibility(&mut self, cx: &mut Context<Self>) {
+        let compact = self.page == Page::Terminal;
         let visible = !self.window_hidden
             && (self.page == Page::Monitor
                 || (self.page == Page::Terminal && self.monitor_drawer_visible));
-        self.monitor
-            .update(cx, |mon, cx| mon.set_visible(visible, cx));
+        self.monitor.update(cx, |mon, cx| {
+            mon.set_compact(compact, cx);
+            mon.set_visible(visible, cx);
+        });
     }
 
     fn sync_monitor_target(&mut self, cx: &mut Context<Self>) {
@@ -775,12 +942,14 @@ impl Workspace {
     }
 
     pub fn persist(&mut self, cx: &mut Context<Self>) -> bool {
-        match persist_workspace(
+        let lang = self.lang();
+        match persist_workspace_for_lang(
             &mut self.store,
             &self.data,
             &mut self.base_data,
             &mut self.conflict_pending,
             self.stale_after_failed_merge,
+            lang,
         ) {
             PersistOutcome::Saved => {
                 if let Some(ctrl) = cx.try_global::<AppShellController>() {
@@ -797,6 +966,7 @@ impl Workspace {
     }
 
     fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
         match self.store.load() {
             Ok(loaded) => {
                 self.data = loaded.clone();
@@ -808,14 +978,20 @@ impl Workspace {
                 self.apply_wallpaper_theme_state();
                 theme::apply_theme(self.data.preferences.theme_mode, Some(window), cx);
                 self.message(
-                    "Reloaded workspace from disk. Pending unsaved changes were discarded.",
+                    match lang {
+                        Lang::Zh => "已从磁盘重新加载工作区，待保存的冲突修改已放弃。",
+                        Lang::En => "Reloaded workspace from disk. Pending unsaved changes were discarded.",
+                    },
                     false,
                     cx,
                 );
             }
             Err(error) => {
                 self.message(
-                    format!("Could not reload workspace from disk: {error:#}"),
+                    match lang {
+                        Lang::Zh => format!("无法从磁盘重新加载工作区：{error:#}"),
+                        Lang::En => format!("Could not reload workspace from disk: {error:#}"),
+                    },
                     true,
                     cx,
                 );
@@ -824,14 +1000,16 @@ impl Workspace {
     }
 
     fn merge_and_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
         let db_path = self.data_dir.join("workspace.db");
-        match merge_and_save_workspace(
+        match merge_and_save_workspace_for_lang(
             &mut self.store,
             Some(&db_path),
             &mut self.data,
             &mut self.base_data,
             &mut self.conflict_pending,
             &mut self.stale_after_failed_merge,
+            lang,
         ) {
             MergeOutcome::Merged => {
                 self.host_editor = None;
@@ -846,7 +1024,14 @@ impl Workspace {
                     "Merged local pending changes with workspace on disk",
                     "saved",
                 );
-                self.message("Merged pending changes and saved workspace.", false, cx);
+                self.message(
+                    match lang {
+                        Lang::Zh => "已合并待保存更改并成功写入工作区。",
+                        Lang::En => "Merged pending changes and saved workspace.",
+                    },
+                    false,
+                    cx,
+                );
             }
             MergeOutcome::MergeConflict(notice)
             | MergeOutcome::SaveConflict(notice)
@@ -865,7 +1050,11 @@ impl Workspace {
     pub fn record(&mut self, host: Option<String>, action: &str, detail: &str, outcome: &str) {
         let event = AuditEvent::new(host, action, qoder_ai::redact_context(detail), outcome);
         if let Err(error) = self.store.append_audit(&event) {
-            self.notice = format!("Audit could not be saved: {error}");
+            let lang = self.lang();
+            self.notice = match lang {
+                Lang::Zh => format!("保存审计记录失败：{error}"),
+                Lang::En => format!("Audit could not be saved: {error}"),
+            };
             self.notice_error = true;
         } else {
             self.audit.insert(0, event);
@@ -958,20 +1147,24 @@ impl Workspace {
         paths: &[PathBuf],
         cx: &mut Context<Self>,
     ) {
+        let lang = self.lang();
         let valid: Vec<PathBuf> = paths
             .iter()
             .filter(|p| p.is_file() || p.is_dir())
             .cloned()
             .collect();
         if valid.is_empty() {
-            self.message("No valid local files or folders were dropped.", true, cx);
+            self.message(tr(lang, "files.no_valid_drop"), true, cx);
             return;
         }
         let askpass = match self.host_askpass(host) {
             Ok(secret) => secret,
             Err(error) => {
                 self.message(
-                    format!("Could not load saved password for SFTP upload: {error:#}"),
+                    match lang {
+                        Lang::Zh => format!("读取已保存密码用于 SFTP 上传失败：{error:#}"),
+                        Lang::En => format!("Could not load saved password for SFTP upload: {error:#}"),
+                    },
                     true,
                     cx,
                 );
@@ -987,7 +1180,10 @@ impl Workspace {
         let (tx, rx) = mpsc::channel();
         self.drop_upload_rx.push(rx);
         self.message(
-            format!("Uploading {count} dropped item(s) to {host_label}:{target_dir}..."),
+            match lang {
+                Lang::Zh => format!("正在向 {host_label}:{target_dir} 上传 {count} 个拖入条目..."),
+                Lang::En => format!("Uploading {count} dropped item(s) to {host_label}:{target_dir}..."),
+            },
             false,
             cx,
         );
@@ -1034,6 +1230,7 @@ impl Workspace {
         if self.drop_upload_rx.is_empty() {
             return;
         }
+        let lang = self.lang();
         let mut remaining = Vec::new();
         let receivers = std::mem::take(&mut self.drop_upload_rx);
         for rx in receivers {
@@ -1042,7 +1239,10 @@ impl Workspace {
                     if let Some(err) = res.error {
                         self.record(Some(res.host_id), "sftp.drop_upload", &res.remote_dir, "failed");
                         self.message(
-                            format!("Dropped upload to {} failed: {err}", res.host_label),
+                            match lang {
+                                Lang::Zh => format!("拖拽上传到 {} 失败：{err}", res.host_label),
+                                Lang::En => format!("Dropped upload to {} failed: {err}", res.host_label),
+                            },
                             true,
                             cx,
                         );
@@ -1054,10 +1254,16 @@ impl Workspace {
                             "completed",
                         );
                         self.message(
-                            format!(
-                                "Uploaded {} item(s) to {}:{}",
-                                res.uploaded, res.host_label, res.remote_dir
-                            ),
+                            match lang {
+                                Lang::Zh => format!(
+                                    "已成功上传 {} 个条目到 {}:{}",
+                                    res.uploaded, res.host_label, res.remote_dir
+                                ),
+                                Lang::En => format!(
+                                    "Uploaded {} item(s) to {}:{}",
+                                    res.uploaded, res.host_label, res.remote_dir
+                                ),
+                            },
                             false,
                             cx,
                         );
@@ -1074,6 +1280,7 @@ impl Workspace {
         if self.pending_connects.is_empty() {
             return;
         }
+        let lang = self.lang();
         let mut remaining = Vec::new();
         let receivers = std::mem::take(&mut self.pending_connects);
         let font_size = self.data.preferences.terminal_font_size;
@@ -1093,7 +1300,14 @@ impl Workspace {
                     }
                     Err(error) => {
                         self.record(Some(host.id), "session.open", "Telnet", "failed");
-                        self.message(format!("Cannot connect Telnet: {error:#}"), true, cx);
+                        self.message(
+                            match lang {
+                                Lang::Zh => format!("Telnet 连接失败：{error:#}"),
+                                Lang::En => format!("Cannot connect Telnet: {error:#}"),
+                            },
+                            true,
+                            cx,
+                        );
                     }
                 },
                 Ok(PendingConnectResult::Rdp { host, result }) => match result {
@@ -1109,14 +1323,24 @@ impl Workspace {
                             &format!("mstsc pid={pid}"),
                         );
                         self.message(
-                            format!("Launched RDP desktop for {label} (PID {pid})."),
+                            match lang {
+                                Lang::Zh => format!("已启动 {label} 的 RDP 远程桌面 (PID {pid})。"),
+                                Lang::En => format!("Launched RDP desktop for {label} (PID {pid})."),
+                            },
                             false,
                             cx,
                         );
                     }
                     Err(error) => {
                         self.record(Some(host.id), "rdp.launch", &host.label, "failed");
-                        self.message(format!("Could not launch RDP: {error:#}"), true, cx);
+                        self.message(
+                            match lang {
+                                Lang::Zh => format!("启动 RDP 远程桌面失败：{error:#}"),
+                                Lang::En => format!("Could not launch RDP: {error:#}"),
+                            },
+                            true,
+                            cx,
+                        );
                     }
                 },
                 Err(mpsc::TryRecvError::Empty) => remaining.push(rx),
@@ -1132,6 +1356,7 @@ impl Workspace {
     }
 
     pub fn connect(&mut self, host: Option<Host>, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
         let Some(host) = host else {
             let scrollback = self.data.preferences.terminal_scrollback;
             let font_size = self.data.preferences.terminal_font_size;
@@ -1139,9 +1364,22 @@ impl Workspace {
                 Ok(session) => {
                     let terminal = cx.new(|cx| TerminalView::new(session, font_size, cx));
                     self.record(None, "session.open", "Local terminal", "started");
-                    self.attach_terminal_tab(None, "Local terminal".into(), terminal, window, cx);
+                    self.attach_terminal_tab(
+                        None,
+                        tr(lang, "terminal.local_terminal").into(),
+                        terminal,
+                        window,
+                        cx,
+                    );
                 }
-                Err(error) => self.message(format!("Cannot open session: {error:#}"), true, cx),
+                Err(error) => self.message(
+                    match lang {
+                        Lang::Zh => format!("无法打开本地终端：{error:#}"),
+                        Lang::En => format!("Cannot open session: {error:#}"),
+                    },
+                    true,
+                    cx,
+                ),
             }
             return;
         };
@@ -1155,7 +1393,10 @@ impl Workspace {
                     Ok(secret) => secret,
                     Err(error) => {
                         self.message(
-                            format!("Could not load saved SSH password: {error:#}"),
+                            match lang {
+                                Lang::Zh => format!("读取已保存 SSH 密码失败：{error:#}"),
+                                Lang::En => format!("Could not load saved SSH password: {error:#}"),
+                            },
                             true,
                             cx,
                         );
@@ -1181,12 +1422,26 @@ impl Workspace {
                         );
                         self.attach_terminal_tab(Some(host), label, terminal, window, cx);
                     }
-                    Err(error) => self.message(format!("Cannot open SSH session: {error:#}"), true, cx),
+                    Err(error) => self.message(
+                        match lang {
+                            Lang::Zh => format!("无法打开 SSH 会话：{error:#}"),
+                            Lang::En => format!("Cannot open SSH session: {error:#}"),
+                        },
+                        true,
+                        cx,
+                    ),
                 }
             }
             HostProtocol::Serial => {
                 let Some(serial_cfg) = &host.serial else {
-                    self.message("Serial port configuration is missing for this host.", true, cx);
+                    self.message(
+                        match lang {
+                            Lang::Zh => "该主机缺少串口设备配置。",
+                            Lang::En => "Serial port configuration is missing for this host.",
+                        },
+                        true,
+                        cx,
+                    );
                     return;
                 };
                 let params = SerialParams::from_core(serial_cfg);
@@ -1202,9 +1457,14 @@ impl Workspace {
                         );
                         self.attach_terminal_tab(Some(host), label, terminal, window, cx);
                     }
-                    Err(error) => {
-                        self.message(format!("Cannot open serial port: {error:#}"), true, cx)
-                    }
+                    Err(error) => self.message(
+                        match lang {
+                            Lang::Zh => format!("无法打开串口：{error:#}"),
+                            Lang::En => format!("Cannot open serial port: {error:#}"),
+                        },
+                        true,
+                        cx,
+                    ),
                 }
             }
             HostProtocol::Telnet => {
@@ -1212,7 +1472,10 @@ impl Workspace {
                 self.pending_connects.push(rx);
                 let host_clone = host.clone();
                 self.message(
-                    format!("Connecting Telnet {}:{}...", host.address, host.port),
+                    match lang {
+                        Lang::Zh => format!("正在连接 Telnet {}:{}...", host.address, host.port),
+                        Lang::En => format!("Connecting Telnet {}:{}...", host.address, host.port),
+                    },
                     false,
                     cx,
                 );
@@ -1235,14 +1498,24 @@ impl Workspace {
                     Ok(Some(pw)) => match AskpassSecret::new(pw) {
                         Ok(secret) => Some(secret),
                         Err(error) => {
-                            self.message(format!("Invalid saved RDP password: {error:#}"), true, cx);
+                            self.message(
+                                match lang {
+                                    Lang::Zh => format!("已保存的 RDP 密码无效：{error:#}"),
+                                    Lang::En => format!("Invalid saved RDP password: {error:#}"),
+                                },
+                                true,
+                                cx,
+                            );
                             return;
                         }
                     },
                     Ok(None) => None,
                     Err(error) => {
                         self.message(
-                            format!("Could not load saved RDP password: {error:#}"),
+                            match lang {
+                                Lang::Zh => format!("读取已保存 RDP 密码失败：{error:#}"),
+                                Lang::En => format!("Could not load saved RDP password: {error:#}"),
+                            },
                             true,
                             cx,
                         );
@@ -1253,7 +1526,10 @@ impl Workspace {
                 self.pending_connects.push(rx);
                 let host_clone = host.clone();
                 self.message(
-                    format!("Launching RDP session for {}...", host.label),
+                    match lang {
+                        Lang::Zh => format!("正在为 {} 启动 RDP 远程桌面...", host.label),
+                        Lang::En => format!("Launching RDP session for {}...", host.label),
+                    },
                     false,
                     cx,
                 );
@@ -1351,24 +1627,21 @@ impl Workspace {
         snippet_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.lang();
         let trimmed = command.trim();
         if trimmed.is_empty() {
-            self.message("Enter a command first.", true, cx);
+            self.message(tr(lang, "terminal.enter_cmd_first"), true, cx);
             return;
         }
         if command
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         {
-            self.message(
-                "Commands must not contain terminal control characters.",
-                true,
-                cx,
-            );
+            self.message(tr(lang, "terminal.ctrl_chars_err"), true, cx);
             return;
         }
         if self.sessions.is_empty() {
-            self.message("Open a terminal session before sending a command.", true, cx);
+            self.message(tr(lang, "terminal.open_session_first"), true, cx);
             return;
         }
 
@@ -1388,12 +1661,22 @@ impl Workspace {
             self.record(None, "command.broadcast", &detail, "sent to open sessions");
             if failed > 0 {
                 self.message(
-                    format!("Broadcast sent to {sent} session(s); {failed} failed."),
+                    match lang {
+                        Lang::Zh => format!("已广播至 {sent} 个终端会话，{failed} 个失败。"),
+                        Lang::En => format!("Broadcast sent to {sent} session(s); {failed} failed."),
+                    },
                     true,
                     cx,
                 );
             } else {
-                self.message(format!("Broadcast sent to {sent} session(s)."), false, cx);
+                self.message(
+                    match lang {
+                        Lang::Zh => format!("已广播至 {sent} 个活跃终端会话。"),
+                        Lang::En => format!("Broadcast sent to {sent} session(s)."),
+                    },
+                    false,
+                    cx,
+                );
             }
         } else if let Some(tab) = self.active_session.and_then(|i| self.sessions.get(i)) {
             let host_id = tab.host.as_ref().map(|h| h.id.clone());
@@ -1406,7 +1689,11 @@ impl Workspace {
                     let detail = command_audit_detail(&label, snippet_id);
                     self.record(host_id, "command.send", &detail, "sent to terminal");
                 }
-                Err(error) => self.message(format!("Command not sent: {error}"), true, cx),
+                Err(error) => self.message(
+                    format!("{}: {error}", tr(lang, "terminal.cmd_not_sent")),
+                    true,
+                    cx,
+                ),
             }
         }
         cx.notify();
@@ -1423,6 +1710,7 @@ impl Workspace {
     }
 
     pub fn confirm_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
         let Some(action) = self.confirmation.take() else {
             return;
         };
@@ -1447,9 +1735,15 @@ impl Workspace {
                         counts.hosts, counts.snippets, counts.keys, counts.forwards
                     );
                     self.message(
-                        format!(
-                            "Imported {detail}. Existing records and preferences were preserved. Nothing was connected or executed."
-                        ),
+                        match lang {
+                            Lang::Zh => format!(
+                                "已导入 {} 台主机、{} 条快捷命令、{} 个密钥引用与 {} 条转发规则。现有记录与偏好设置已保留，未建立任何连接或执行任何命令。",
+                                counts.hosts, counts.snippets, counts.keys, counts.forwards
+                            ),
+                            Lang::En => format!(
+                                "Imported {detail}. Existing records and preferences were preserved. Nothing was connected or executed."
+                            ),
+                        },
                         false,
                         cx,
                     );
@@ -1471,9 +1765,10 @@ impl Workspace {
                         && let Err(error) = tunnel.stop()
                     {
                         self.message(
-                            format!(
-                                "Host retained because its tunnel could not be stopped: {error}"
-                            ),
+                            match lang {
+                                Lang::Zh => format!("由于无法停止该主机的端口转发进程，主机已保留：{error}"),
+                                Lang::En => format!("Host retained because its tunnel could not be stopped: {error}"),
+                            },
                             true,
                             cx,
                         );
@@ -1518,20 +1813,16 @@ impl Workspace {
                                 &detail,
                                 "sent to terminal; verify output",
                             );
-                            self.message(
-                                "Command sent. Check the terminal output before continuing.",
-                                false,
-                                cx,
-                            );
+                            self.message(tr(lang, "terminal.cmd_sent"), false, cx);
                         }
-                        Err(error) => self.message(format!("Command not sent: {error}"), true, cx),
+                        Err(error) => self.message(
+                            format!("{}: {error}", tr(lang, "terminal.cmd_not_sent")),
+                            true,
+                            cx,
+                        ),
                     }
                 } else {
-                    self.message(
-                        "The selected session is closed. Nothing was executed.",
-                        true,
-                        cx,
-                    );
+                    self.message(tr(lang, "terminal.session_closed_err"), true, cx);
                 }
             }
         }
@@ -1544,19 +1835,16 @@ impl Workspace {
         snippet_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.lang();
         if command.trim().is_empty() {
-            self.message("Enter a command first.", true, cx);
+            self.message(tr(lang, "terminal.enter_cmd_first"), true, cx);
             return;
         }
         if command
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         {
-            self.message(
-                "Commands must not contain terminal control characters.",
-                true,
-                cx,
-            );
+            self.message(tr(lang, "terminal.ctrl_chars_err"), true, cx);
             return;
         }
         if let Some(tab) = self.active_session.and_then(|i| self.sessions.get(i)) {
@@ -1564,7 +1852,7 @@ impl Workspace {
                 .host
                 .as_ref()
                 .map(|host| format!("{} · {}:{}", host.label, host.destination(), host.port))
-                .unwrap_or_else(|| "LOCAL COMPUTER".into());
+                .unwrap_or_else(|| tr(lang, "terminal.local_computer").into());
             self.confirmation = Some(Confirmation::SendCommand {
                 session_id: tab.id.clone(),
                 label,
@@ -1573,11 +1861,7 @@ impl Workspace {
             });
             cx.notify();
         } else {
-            self.message(
-                "Open a terminal session before sending a command.",
-                true,
-                cx,
-            );
+            self.message(tr(lang, "terminal.open_session_first"), true, cx);
         }
     }
 
@@ -1611,6 +1895,7 @@ impl Workspace {
         if self.updater_downloading {
             return;
         }
+        let lang = self.lang();
         let dest_dir = std::env::var_os("USERPROFILE")
             .or_else(|| std::env::var_os("HOME"))
             .map(|p| PathBuf::from(p).join("Downloads"))
@@ -1618,7 +1903,11 @@ impl Workspace {
         let (tx, rx) = mpsc::channel();
         self.updater_dl_rx = Some(rx);
         self.updater_downloading = true;
-        self.message(format!("Downloading {filename}..."), false, cx);
+        self.message(
+            format!("{} {filename}...", tr(lang, "updater.downloading_prefix")),
+            false,
+            cx,
+        );
         std::thread::spawn(move || {
             let _ = tx.send(updater::download_asset(&url, &dest_dir, &filename));
         });
@@ -1633,19 +1922,24 @@ impl Workspace {
             cx.notify();
         }
         if let Some(res) = self.updater_dl_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            let lang = self.lang();
             self.updater_dl_rx = None;
             self.updater_downloading = false;
             match res {
                 Ok(path) => {
                     self.updater_download_path = Some(path.clone());
                     self.message(
-                        format!("Downloaded update asset to {}", path.display()),
+                        format!("{}: {}", tr(lang, "updater.downloaded_prefix"), path.display()),
                         false,
                         cx,
                     );
                 }
                 Err(error) => {
-                    self.message(format!("Update download failed: {error:#}"), true, cx);
+                    self.message(
+                        format!("{}: {error:#}", tr(lang, "updater.download_failed")),
+                        true,
+                        cx,
+                    );
                 }
             }
             cx.notify();
@@ -1657,25 +1951,27 @@ impl Workspace {
     // ------------------------------------------------------------------------
 
     fn save_all_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
         let cli = self.setting_cli.read(cx).value().to_string();
         let font = self.setting_font.read(cx).value().to_string();
         let scrollback = self.setting_scrollback.read(cx).value().to_string();
         let log_dir = self.setting_log_dir.read(cx).value().to_string();
         let update_url = self.setting_update_url.read(cx).value().to_string();
-        match validate_settings_preferences(
+        match validate_settings_preferences_for_lang(
             &self.data.preferences,
             &cli,
             &font,
             &scrollback,
             &log_dir,
             &update_url,
+            lang,
         ) {
             Ok(prefs) => {
                 let previous = self.data.preferences.clone();
                 self.data.preferences = prefs;
                 if self.persist(cx) {
                     self.sync_settings_inputs(window, cx);
-                    self.message("Settings saved.", false, cx);
+                    self.message(tr(lang, "settings.saved_notice"), false, cx);
                     self.record(None, "settings.save", "Workspace preferences", "saved");
                 } else {
                     self.data.preferences = previous;
@@ -1710,14 +2006,15 @@ impl Workspace {
             &self.assistant.detected_clis,
             lang,
         );
-        let is_auto = prefs.ai_cli_id.trim().is_empty() || prefs.ai_cli_id.eq_ignore_ascii_case("auto");
+        let is_auto =
+            prefs.ai_cli_id.trim().is_empty() || prefs.ai_cli_id.eq_ignore_ascii_case("auto");
         let is_custom = prefs.ai_cli_id.eq_ignore_ascii_case("custom");
         let wallpaper_label = prefs
             .wallpaper
             .path
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "None".into());
+            .unwrap_or_else(|| tr(lang, "common.none").to_owned());
         let data_dir_str = std::path::absolute(&self.data_dir)
             .unwrap_or_else(|_| self.data_dir.clone())
             .to_string_lossy()
@@ -1729,56 +2026,87 @@ impl Workspace {
             div()
                 .flex()
                 .flex_col()
-                .gap_3()
+                .gap_3p5()
                 .p_5()
                 .w_full()
-                .rounded_lg()
+                .rounded_xl()
                 .bg(theme::panel())
                 .border_1()
                 .border_color(theme::border())
         };
         let hint = |t: String| div().text_xs().text_color(theme::muted()).child(t);
+        let row_label = |text: String| {
+            div()
+                .w(px(140.))
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::muted())
+                .child(text)
+        };
+        let shortcut_row = |keys: &'static str, desc: String| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(theme::background())
+                .border_1()
+                .border_color(theme::subtle_border())
+                .child(div().text_xs().text_color(theme::muted()).child(desc))
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(theme::elevated())
+                        .border_1()
+                        .border_color(theme::border())
+                        .font_family("Consolas")
+                        .text_xs()
+                        .text_color(theme::text())
+                        .child(keys),
+                )
+        };
 
         let body = div()
             .flex()
             .flex_col()
             .gap_5()
-            .max_w(px(860.))
-            // 1. Appearance & Theme + Wallpaper + Language
+            .max_w(px(880.))
+            // 1. 外观与主题 + 背景图 + 界面语言
             .child(
                 card()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(tr(lang, "theme.title").to_owned()),
-                    )
+                    .child(card_header(AppIcon::Palette, tr(lang, "theme.title").to_owned()))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(div().text_xs().text_color(theme::muted()).w(px(140.)).child(tr(lang, "theme.mode").to_owned()))
+                            .child(row_label(tr(lang, "theme.mode").to_owned()))
                             .children(
                                 [
-                                    (ThemePreference::System, tr(lang, "theme.system")),
-                                    (ThemePreference::Dark, tr(lang, "theme.dark")),
-                                    (ThemePreference::Light, tr(lang, "theme.light")),
+                                    (ThemePreference::System, AppIcon::Monitor, tr(lang, "theme.system")),
+                                    (ThemePreference::Dark, AppIcon::Moon, tr(lang, "theme.dark")),
+                                    (ThemePreference::Light, AppIcon::Sun, tr(lang, "theme.light")),
                                 ]
                                 .into_iter()
                                 .enumerate()
-                                .map(|(idx, (mode, label))| {
+                                .map(|(idx, (mode, icon_kind, label))| {
                                     let selected = prefs.theme_mode == mode;
-                                    button(("theme-mode", idx), label.to_owned())
-                                        .when(selected, |b| {
-                                            b.bg(theme::elevated())
-                                                .border_color(theme::accent())
-                                                .text_color(theme::accent())
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.set_theme_preference(mode, window, cx);
-                                        }))
+                                    select_chip_with_icon(
+                                        ("theme-mode", idx),
+                                        Some(icon_kind),
+                                        label.to_owned(),
+                                        selected,
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.set_theme_preference(mode, window, cx);
+                                    }))
                                 }),
                             ),
                     )
@@ -1788,28 +2116,28 @@ impl Workspace {
                             .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(div().text_xs().text_color(theme::muted()).w(px(140.)).child(tr(lang, "theme.language").to_owned()))
+                            .child(row_label(tr(lang, "theme.language").to_owned()))
                             .child(
-                                button("lang-en", "English")
-                                    .when(lang == Lang::En, |b| {
-                                        b.bg(theme::elevated())
-                                            .border_color(theme::accent())
-                                            .text_color(theme::accent())
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_language(Lang::En, window, cx);
-                                    })),
+                                select_chip_with_icon(
+                                    "lang-zh",
+                                    Some(AppIcon::Languages),
+                                    "简体中文",
+                                    lang == Lang::Zh,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_language(Lang::Zh, window, cx);
+                                })),
                             )
                             .child(
-                                button("lang-zh", "简体中文")
-                                    .when(lang == Lang::Zh, |b| {
-                                        b.bg(theme::elevated())
-                                            .border_color(theme::accent())
-                                            .text_color(theme::accent())
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_language(Lang::Zh, window, cx);
-                                    })),
+                                select_chip_with_icon(
+                                    "lang-en",
+                                    Some(AppIcon::Languages),
+                                    "English",
+                                    lang == Lang::En,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_language(Lang::En, window, cx);
+                                })),
                             ),
                     )
                     .child(
@@ -1818,22 +2146,37 @@ impl Workspace {
                             .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(div().text_xs().text_color(theme::muted()).w(px(140.)).child(tr(lang, "theme.wallpaper").to_owned()))
+                            .child(row_label(tr(lang, "theme.wallpaper").to_owned()))
                             .child(
-                                button("choose-wallpaper", tr(lang, "theme.choose_wallpaper").to_owned())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.choose_wallpaper(window, cx);
-                                    })),
+                                icon_button(
+                                    "choose-wallpaper",
+                                    AppIcon::Image,
+                                    tr(lang, "theme.choose_wallpaper").to_owned(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.choose_wallpaper(window, cx);
+                                })),
                             )
                             .when(prefs.wallpaper.path.is_some(), |row| {
                                 row.child(
-                                    button("clear-wallpaper", tr(lang, "theme.clear_wallpaper").to_owned())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.clear_wallpaper(cx);
-                                        })),
+                                    danger_icon_button(
+                                        "clear-wallpaper",
+                                        AppIcon::Trash2,
+                                        tr(lang, "theme.clear_wallpaper").to_owned(),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_wallpaper(cx);
+                                    })),
                                 )
                             })
-                            .child(div().text_xs().text_color(theme::muted()).truncate().max_w(px(340.)).child(wallpaper_label)),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::muted())
+                                    .truncate()
+                                    .max_w(px(340.))
+                                    .child(wallpaper_label),
+                            ),
                     )
                     .child(
                         div()
@@ -1841,42 +2184,34 @@ impl Workspace {
                             .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(div().text_xs().text_color(theme::muted()).w(px(140.)).child(format!(
+                            .child(row_label(format!(
                                 "{} ({}%)",
                                 tr(lang, "theme.opacity"),
                                 (prefs.wallpaper.opacity * 100.0).round() as i32
                             )))
-                            .children(
-                                [0.10f32, 0.18, 0.28, 0.45, 0.65]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(idx, val)| {
-                                        let active = (prefs.wallpaper.opacity - val).abs() < 0.03;
-                                        button(("wp-opacity", idx), format!("{}%", (val * 100.0).round() as i32))
-                                            .py_1()
-                                            .px_2()
-                                            .text_xs()
-                                            .when(active, |b| {
-                                                b.bg(theme::elevated())
-                                                    .border_color(theme::accent())
-                                                    .text_color(theme::accent())
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_wallpaper_opacity(val, cx);
-                                            }))
-                                    }),
-                            ),
+                            .children([0.10f32, 0.18, 0.28, 0.45, 0.65].into_iter().enumerate().map(
+                                |(idx, val)| {
+                                    let active = (prefs.wallpaper.opacity - val).abs() < 0.03;
+                                    select_chip_with_icon(
+                                        ("wp-opacity", idx),
+                                        None,
+                                        format!("{}%", (val * 100.0).round() as i32),
+                                        active,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_wallpaper_opacity(val, cx);
+                                    }))
+                                },
+                            )),
                     ),
             )
-            // 2. Terminal & Recording
+            // 2. 终端与会话录制
             .child(
                 card()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(tr(lang, "nav.terminal").to_owned()),
-                    )
+                    .child(card_header(
+                        AppIcon::Terminal,
+                        tr(lang, "settings.section_terminal").to_owned(),
+                    ))
                     .child(
                         div()
                             .flex()
@@ -1896,17 +2231,11 @@ impl Workspace {
                             .flex_wrap()
                             .gap_2()
                             .child(
-                                button(
+                                checkbox_button(
                                     "toggle-pref-twemoji",
-                                    format!(
-                                        "{} {}",
-                                        if prefs.terminal_twemoji { "☑" } else { "☐" },
-                                        tr(lang, "terminal.twemoji")
-                                    ),
+                                    tr(lang, "terminal.twemoji").to_owned(),
+                                    prefs.terminal_twemoji,
                                 )
-                                .when(prefs.terminal_twemoji, |b| {
-                                    b.border_color(theme::accent()).text_color(theme::accent())
-                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_bool_pref(
                                         |p| p.terminal_twemoji = !p.terminal_twemoji,
@@ -1921,17 +2250,11 @@ impl Workspace {
                                 })),
                             )
                             .child(
-                                button(
+                                checkbox_button(
                                     "toggle-pref-highlight",
-                                    format!(
-                                        "{} {}",
-                                        if prefs.terminal_syntax_highlight { "☑" } else { "☐" },
-                                        tr(lang, "terminal.syntax_highlight")
-                                    ),
+                                    tr(lang, "terminal.syntax_highlight").to_owned(),
+                                    prefs.terminal_syntax_highlight,
                                 )
-                                .when(prefs.terminal_syntax_highlight, |b| {
-                                    b.border_color(theme::accent()).text_color(theme::accent())
-                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_bool_pref(
                                         |p| p.terminal_syntax_highlight = !p.terminal_syntax_highlight,
@@ -1948,17 +2271,11 @@ impl Workspace {
                                 })),
                             )
                             .child(
-                                button(
+                                checkbox_button(
                                     "toggle-pref-autorecord",
-                                    format!(
-                                        "{} {}",
-                                        if prefs.auto_record_logs { "☑" } else { "☐" },
-                                        tr(lang, "terminal.auto_record")
-                                    ),
+                                    tr(lang, "terminal.auto_record").to_owned(),
+                                    prefs.auto_record_logs,
                                 )
-                                .when(prefs.auto_record_logs, |b| {
-                                    b.border_color(theme::accent()).text_color(theme::accent())
-                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_bool_pref(
                                         |p| p.auto_record_logs = !p.auto_record_logs,
@@ -1980,9 +2297,15 @@ impl Workspace {
                                     .child(field(tr(lang, "terminal.log_dir").to_owned(), &self.setting_log_dir)),
                             )
                             .child(
-                                button("choose-log-dir", "...").on_click(cx.listener(|this, _, window, cx| {
+                                icon_button(
+                                    "choose-log-dir",
+                                    AppIcon::FolderOpen,
+                                    tr(lang, "common.browse").to_owned(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let prompt = tr(this.lang(), "settings.choose_log_dir").to_owned();
                                     let field_ref = this.setting_log_dir.downgrade();
-                                    let selected = pick_path(cx, "Select session log directory", true);
+                                    let selected = pick_path(cx, &prompt, true);
                                     cx.spawn_in(window, async move |_, cx| {
                                         if let Ok(Some(path)) = selected.await {
                                             let _ = field_ref.update_in(cx, |s, w, cx| {
@@ -1995,33 +2318,25 @@ impl Workspace {
                             ),
                     ),
             )
-            // 3. Tray & Multi-Window
+            // 3. 窗口、托盘与快捷键
             .child(
                 card()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(tr(lang, "window.tray_keep_alive").to_owned()),
-                    )
+                    .child(card_header(
+                        AppIcon::Keyboard,
+                        tr(lang, "settings.section_window").to_owned(),
+                    ))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_3()
+                            .gap_2p5()
                             .child(
-                                button(
+                                checkbox_button(
                                     "toggle-tray-keep-alive",
-                                    format!(
-                                        "{} {}",
-                                        if prefs.tray_keep_alive { "☑" } else { "☐" },
-                                        tr(lang, "window.tray_keep_alive")
-                                    ),
+                                    tr(lang, "window.tray_keep_alive").to_owned(),
+                                    prefs.tray_keep_alive,
                                 )
-                                .when(prefs.tray_keep_alive, |b| {
-                                    b.border_color(theme::accent()).text_color(theme::accent())
-                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_bool_pref(
                                         |p| p.tray_keep_alive = !p.tray_keep_alive,
@@ -2031,15 +2346,46 @@ impl Workspace {
                                 })),
                             )
                             .child(
-                                button("settings-new-window", format!("{} (Ctrl+Shift+N)", tr(lang, "window.new_window")))
-                                    .on_click(cx.listener(|this, _, _, cx| this.open_new_window(cx))),
+                                icon_button(
+                                    "settings-new-window",
+                                    AppIcon::AppWindow,
+                                    format!("{} (Ctrl+Shift+N)", tr(lang, "window.new_window")),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.open_new_window(cx))),
                             ),
                     )
-                    .child(hint(
-                        "Ctrl+Shift+N · New Window   Ctrl+Shift+F · Hosts   Ctrl+Shift+T · Local Terminal   Ctrl+Shift+A · AI Assistant".into(),
-                    )),
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(2)
+                            .gap_2()
+                            .child(shortcut_row(
+                                "Ctrl+Shift+N",
+                                tr(lang, "settings.shortcut_new_win").to_owned(),
+                            ))
+                            .child(shortcut_row(
+                                "Ctrl+Shift+F",
+                                tr(lang, "settings.shortcut_hosts").to_owned(),
+                            ))
+                            .child(shortcut_row(
+                                "Ctrl+Shift+T",
+                                tr(lang, "settings.shortcut_local_term").to_owned(),
+                            ))
+                            .child(shortcut_row(
+                                "Ctrl+Shift+A",
+                                tr(lang, "settings.shortcut_ai").to_owned(),
+                            ))
+                            .child(shortcut_row(
+                                "Ctrl+Tab",
+                                tr(lang, "settings.shortcut_next_tab").to_owned(),
+                            ))
+                            .child(shortcut_row(
+                                "Ctrl+Shift+W",
+                                tr(lang, "settings.shortcut_close_tab").to_owned(),
+                            )),
+                    ),
             )
-            // 4. AI CLI Provider
+            // 4. AI CLI 提供方
             .child(
                 card()
                     .child(
@@ -2047,17 +2393,16 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .child(card_header(
+                                AppIcon::Bot,
+                                tr(lang, "ai.cli_selector").to_owned(),
+                            ))
                             .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(tr(lang, "ai.cli_selector").to_owned()),
-                            )
-                            .child(
-                                button(
+                                compact_icon_button(
                                     "settings-rescan-clis",
+                                    AppIcon::RefreshCw,
                                     if self.assistant.scanning_clis {
-                                        "Scanning...".to_owned()
+                                        tr(lang, "common.scanning").to_owned()
                                     } else {
                                         tr(lang, "common.refresh").to_owned()
                                     },
@@ -2065,22 +2410,25 @@ impl Workspace {
                                 .on_click(cx.listener(|this, _, _, cx| this.scan_ai_clis(cx))),
                             ),
                     )
-                    .child(hint(format!("Active: {active_cli_label}")))
+                    .child(hint(format!(
+                        "{}: {active_cli_label}",
+                        tr(lang, "ai.active_cli_prefix")
+                    )))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .gap_2()
                             .child(
-                                button("settings-cli-auto", tr(lang, "ai.cli_auto").to_owned())
-                                    .when(is_auto, |b| {
-                                        b.bg(theme::elevated())
-                                            .border_color(theme::accent())
-                                            .text_color(theme::accent())
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.select_ai_cli("auto".into(), None, window, cx);
-                                    })),
+                                select_chip_with_icon(
+                                    "settings-cli-auto",
+                                    Some(AppIcon::Sparkles),
+                                    tr(lang, "ai.cli_auto").to_owned(),
+                                    is_auto,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.select_ai_cli("auto".into(), None, window, cx);
+                                })),
                             )
                             .children(self.assistant.detected_clis.iter().enumerate().map(|(idx, cli)| {
                                 let id = cli.id.clone();
@@ -2089,26 +2437,26 @@ impl Workspace {
                                     Some(v) => format!("{} ({v})", cli.display_name),
                                     None => cli.display_name.clone(),
                                 };
-                                button(("settings-cli-item", idx), text)
-                                    .when(selected, |b| {
-                                        b.bg(theme::elevated())
-                                            .border_color(theme::accent())
-                                            .text_color(theme::accent())
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.select_ai_cli(id.clone(), None, window, cx);
-                                    }))
+                                select_chip_with_icon(
+                                    ("settings-cli-item", idx),
+                                    Some(AppIcon::Bot),
+                                    text,
+                                    selected,
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_ai_cli(id.clone(), None, window, cx);
+                                }))
                             }))
                             .child(
-                                button("settings-cli-custom", tr(lang, "ai.cli_custom").to_owned())
-                                    .when(is_custom, |b| {
-                                        b.bg(theme::elevated())
-                                            .border_color(theme::accent())
-                                            .text_color(theme::accent())
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.choose_custom_ai_cli(window, cx);
-                                    })),
+                                select_chip_with_icon(
+                                    "settings-cli-custom",
+                                    Some(AppIcon::FolderOpen),
+                                    tr(lang, "ai.cli_custom").to_owned(),
+                                    is_custom,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.choose_custom_ai_cli(window, cx);
+                                })),
                             ),
                     )
                     .child(
@@ -2123,13 +2471,18 @@ impl Workspace {
                                     .child(field(tr(lang, "ai.cli_executable").to_owned(), &self.setting_cli)),
                             )
                             .child(
-                                button("choose-custom-cli-path", "...").on_click(cx.listener(
-                                    |this, _, window, cx| this.choose_custom_ai_cli(window, cx),
-                                )),
+                                icon_button(
+                                    "choose-custom-cli-path",
+                                    AppIcon::FolderOpen,
+                                    tr(lang, "common.browse").to_owned(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.choose_custom_ai_cli(window, cx)
+                                })),
                             ),
                     ),
             )
-            // 5. Built-in Version Updater
+            // 5. 软件更新
             .child(
                 card()
                     .child(
@@ -2137,14 +2490,16 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(tr(lang, "updater.title").to_owned()),
-                            )
+                            .child(card_header(
+                                AppIcon::CloudDownload,
+                                tr(lang, "updater.title").to_owned(),
+                            ))
                             .child(badge(
-                                format!("{}: v{}", tr(lang, "updater.current_version"), env!("CARGO_PKG_VERSION")),
+                                format!(
+                                    "{}: v{}",
+                                    tr(lang, "updater.current_version"),
+                                    env!("CARGO_PKG_VERSION")
+                                ),
                                 theme::muted(),
                             )),
                     )
@@ -2160,8 +2515,9 @@ impl Workspace {
                                     .child(field(tr(lang, "updater.repo_url").to_owned(), &self.setting_update_url)),
                             )
                             .child(
-                                primary(
+                                primary_icon_button(
                                     "check-updates-btn",
+                                    AppIcon::RefreshCw,
                                     if self.updater_checking {
                                         tr(lang, "updater.checking").to_owned()
                                     } else {
@@ -2181,20 +2537,34 @@ impl Workspace {
                                 .p_3()
                                 .rounded_md()
                                 .bg(theme::background())
-                                .child(badge(tr(lang, "updater.up_to_date").to_owned(), theme::green()))
+                                .border_1()
+                                .border_color(theme::subtle_border())
+                                .child(icon_badge(
+                                    AppIcon::CircleCheck,
+                                    tr(lang, "updater.up_to_date").to_owned(),
+                                    theme::green(),
+                                ))
                                 .child(hint(format!(
                                     "{}: {}",
                                     tr(lang, "updater.latest_version"),
                                     latest.tag_name
                                 )))
-                                .child(button("open-latest-page", "Open Release").on_click({
-                                    let url = latest.html_url.clone();
-                                    cx.listener(move |this, _, _, cx| {
-                                        if let Err(err) = updater::open_url_in_browser(&url) {
-                                            this.message(format!("{err:#}"), true, cx);
-                                        }
-                                    })
-                                })),
+                                .child(div().flex_1())
+                                .child(
+                                    compact_icon_button(
+                                        "open-latest-page",
+                                        AppIcon::ExternalLink,
+                                        tr(lang, "updater.open_release").to_owned(),
+                                    )
+                                    .on_click({
+                                        let url = latest.html_url.clone();
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Err(err) = updater::open_url_in_browser(&url) {
+                                                this.message(format!("{err:#}"), true, cx);
+                                            }
+                                        })
+                                    }),
+                                ),
                         ),
                         Ok(UpdateCheckOutcome::UpdateAvailable { latest, .. }) => {
                             let release_url = latest.html_url.clone();
@@ -2202,7 +2572,7 @@ impl Workspace {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap_2()
+                                    .gap_2p5()
                                     .p_3()
                                     .rounded_md()
                                     .bg(theme::background())
@@ -2213,20 +2583,29 @@ impl Workspace {
                                             .flex()
                                             .items_center()
                                             .gap_2()
-                                            .child(badge(tr(lang, "updater.available").to_owned(), theme::amber()))
+                                            .child(icon_badge(
+                                                AppIcon::CloudDownload,
+                                                tr(lang, "updater.available").to_owned(),
+                                                theme::amber(),
+                                            ))
                                             .child(
                                                 div()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .child(format!("{} ({})", latest.name, latest.tag_name)),
                                             )
                                             .child(div().flex_1())
-                                            .child(button("open-update-release", "Open Release").on_click(
-                                                cx.listener(move |this, _, _, cx| {
+                                            .child(
+                                                compact_icon_button(
+                                                    "open-update-release",
+                                                    AppIcon::ExternalLink,
+                                                    tr(lang, "updater.open_release").to_owned(),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Err(err) = updater::open_url_in_browser(&release_url) {
                                                         this.message(format!("{err:#}"), true, cx);
                                                     }
-                                                }),
-                                            )),
+                                                })),
+                                            ),
                                     )
                                     .when(!latest.body.trim().is_empty(), |inner| {
                                         inner.child(
@@ -2249,8 +2628,9 @@ impl Workspace {
                                                     |(idx, asset)| {
                                                         let url = asset.download_url.clone();
                                                         let name = asset.name.clone();
-                                                        primary(
+                                                        compact_primary_button(
                                                             ("dl-asset", idx),
+                                                            AppIcon::Download,
                                                             format!("{} · {name}", tr(lang, "updater.download")),
                                                         )
                                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2274,26 +2654,47 @@ impl Workspace {
                         ),
                     })
                     .when_some(self.updater_download_path.as_ref(), |box_div, path| {
-                        box_div.child(hint(format!("Downloaded: {}", path.display())))
+                        box_div.child(hint(format!(
+                            "{}: {}",
+                            tr(lang, "updater.downloaded_prefix"),
+                            path.display()
+                        )))
                     }),
             )
-            // 6. Local Workspace & Save Bar
+            // 6. 本地工作区与操作栏
             .child(
                 card()
+                    .child(card_header(
+                        AppIcon::HardDrive,
+                        tr(lang, "settings.section_workspace").to_owned(),
+                    ))
+                    .child(hint(tr(lang, "settings.data_dir").to_owned()))
                     .child(
                         div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Local workspace"),
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(theme::background())
+                            .border_1()
+                            .border_color(theme::subtle_border())
+                            .font_family("Consolas")
+                            .text_xs()
+                            .child(data_dir_str),
                     )
-                    .child(div().font_family("Consolas").text_xs().child(data_dir_str))
+                    .child(hint(tr(lang, "settings.data_dir_hint").to_owned()))
                     .child(
-                        button("copy-data-dir", "Copy directory path").on_click(cx.listener(
-                            move |this, _, _, cx| {
+                        div().flex().child(
+                            icon_button(
+                                "copy-data-dir",
+                                AppIcon::Copy,
+                                tr(lang, "settings.copy_dir_path").to_owned(),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let msg = tr(this.lang(), "settings.data_dir_copied").to_owned();
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_data_dir.clone()));
-                                this.message("Data directory path copied.", false, cx);
-                            },
-                        )),
+                                this.message(msg, false, cx);
+                            })),
+                        ),
                     ),
             )
             .child(
@@ -2301,16 +2702,27 @@ impl Workspace {
                     .flex()
                     .gap_3()
                     .justify_end()
-                    .child(button("reset-settings-form", tr(lang, "common.cancel").to_owned()).on_click(
-                        cx.listener(|this, _, window, cx| {
+                    .pb_2()
+                    .child(
+                        icon_button(
+                            "reset-settings-form",
+                            AppIcon::RefreshCw,
+                            tr(lang, "common.reset").to_owned(),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.sync_settings_inputs(window, cx);
                             cx.notify();
-                        }),
-                    ))
+                        })),
+                    )
                     .child(
-                        primary("save-settings", tr(lang, "common.save").to_owned()).on_click(
-                            cx.listener(|this, _, window, cx| this.save_all_settings(window, cx)),
-                        ),
+                        primary_icon_button(
+                            "save-settings",
+                            AppIcon::Save,
+                            tr(lang, "common.save").to_owned(),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_all_settings(window, cx)
+                        })),
                     ),
             );
 
@@ -2321,12 +2733,14 @@ impl Workspace {
             .min_w_0()
             .child(
                 div()
-                    .p_6()
+                    .px_6()
+                    .py_5()
                     .border_b_1()
                     .border_color(theme::border())
-                    .child(section_title(
+                    .child(page_header(
+                        AppIcon::Settings,
                         tr(lang, "nav.settings").to_owned(),
-                        tr(lang, "theme.title").to_owned(),
+                        tr(lang, "settings.subtitle").to_owned(),
                     )),
             )
             .child(
@@ -2348,18 +2762,18 @@ impl Workspace {
         &self,
         id: &'static str,
         label: impl Into<SharedString>,
-        marker: IconName,
+        marker: AppIcon,
         page: Page,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let selected = self.page == page;
         div()
             .id(id)
+            .h(px(36.))
             .flex()
             .items_center()
-            .gap_3()
-            .px_3()
-            .py_2p5()
+            .gap_2p5()
+            .px_2p5()
             .rounded_md()
             .cursor_pointer()
             .bg(if selected {
@@ -2367,24 +2781,43 @@ impl Workspace {
             } else {
                 theme::sidebar()
             })
+            .text_sm()
+            .font_weight(if selected {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
             .text_color(if selected {
                 theme::text()
             } else {
                 theme::muted()
             })
-            .hover(|style| style.bg(theme::elevated()))
+            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+            .child(
+                div()
+                    .w(px(3.))
+                    .h(px(16.))
+                    .rounded_full()
+                    .bg(if selected {
+                        theme::accent()
+                    } else {
+                        rgba(0x00000000).into()
+                    }),
+            )
             .child(
                 div()
                     .w_5()
-                    .text_center()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .text_color(if selected {
                         theme::accent()
                     } else {
                         theme::muted()
                     })
-                    .child(Icon::new(marker).size_4()),
+                    .child(icon(marker, 16.)),
             )
-            .child(label.into())
+            .child(div().flex_1().truncate().child(label.into()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.page = page;
                 this.host_editor = None;
@@ -2400,37 +2833,42 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
-            .w(px(220.))
+            .w(px(228.))
             .flex_shrink_0()
             .h_full()
             .bg(theme::sidebar())
             .border_r_1()
             .border_color(theme::border())
-            .p_4()
-            .gap_1p5()
+            .p_3p5()
+            .gap_1()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .py_3()
+                    .px_2()
+                    .py_2p5()
                     .mb_2()
                     .child(
                         div()
+                            .size(px(36.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .bg(theme::accent())
                             .text_color(rgb(0xffffff))
                             .rounded_lg()
-                            .p_2()
-                            .font_weight(FontWeight::BOLD)
-                            .child(">_"),
+                            .child(icon(AppIcon::Terminal, 18.)),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
+                            .min_w_0()
                             .child(
                                 div()
-                                    .text_lg()
+                                    .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Qshell"),
                             )
@@ -2438,176 +2876,372 @@ impl Workspace {
                                 div()
                                     .text_xs()
                                     .text_color(theme::muted())
-                                    .child("AI SSH WORKSPACE"),
+                                    .truncate()
+                                    .child(tr(lang, "app.brand_subtitle").to_owned()),
                             ),
                     ),
             )
-            .child(self.nav("nav-hosts", tr(lang, "nav.hosts").to_owned(), IconName::LayoutDashboard, Page::Hosts, cx))
-            .child(self.nav("nav-keys", tr(lang, "nav.keys").to_owned(), IconName::CircleUser, Page::Keys, cx))
-            .child(self.nav("nav-snippets", tr(lang, "nav.snippets").to_owned(), IconName::SquareTerminal, Page::Snippets, cx))
-            .child(self.nav("nav-forwards", tr(lang, "nav.tunnels").to_owned(), IconName::Replace, Page::Forwards, cx))
-            .child(self.nav("nav-monitor", tr(lang, "nav.monitor").to_owned(), IconName::ChartPie, Page::Monitor, cx))
-            .child(self.nav("nav-audit", tr(lang, "nav.audit").to_owned(), IconName::BookOpen, Page::Activity, cx))
+            .child(self.nav("nav-hosts", tr(lang, "nav.hosts").to_owned(), AppIcon::Server, Page::Hosts, cx))
+            .child(self.nav("nav-keys", tr(lang, "nav.keys").to_owned(), AppIcon::KeyRound, Page::Keys, cx))
+            .child(self.nav("nav-snippets", tr(lang, "nav.snippets").to_owned(), AppIcon::Zap, Page::Snippets, cx))
+            .child(self.nav("nav-forwards", tr(lang, "nav.tunnels").to_owned(), AppIcon::Network, Page::Forwards, cx))
+            .child(self.nav("nav-monitor", tr(lang, "nav.monitor").to_owned(), AppIcon::Activity, Page::Monitor, cx))
+            .child(self.nav("nav-audit", tr(lang, "nav.audit").to_owned(), AppIcon::ShieldCheck, Page::Activity, cx))
             .child(
                 div()
-                    .mt_4()
-                    .px_3()
+                    .mt_3()
+                    .px_2p5()
                     .py_1()
                     .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::muted())
-                    .child("GROUPS"),
+                    .child(tr(lang, "nav.groups").to_owned()),
             )
-            .children(self.data.groups.iter().enumerate().map(|(index, group)| {
-                let group = group.clone();
-                div()
-                    .id(("group", index))
-                    .px_3()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_color(theme::muted())
-                    .hover(|s| s.bg(theme::elevated()))
-                    .child(format!("□   {group}"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.group_filter = Some(group.clone());
-                        this.page = Page::Hosts;
-                        this.sync_terminal_visibility(cx);
-                        this.sync_monitor_visibility(cx);
-                        cx.notify();
-                    }))
-            }))
-            .child(div().flex_1())
             .child(
-                button("ai-sidebar", format!("✦  {}", tr(lang, "nav.assistant")))
-                    .text_color(theme::accent())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.ai_visible = !this.ai_visible;
-                        cx.notify();
+                div()
+                    .id("sidebar-groups-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .children(self.data.groups.iter().enumerate().map(|(index, group)| {
+                        let group_value = group.clone();
+                        let display = display_group_name(lang, group).into_owned();
+                        let count = self.data.hosts.iter().filter(|h| h.group == *group).count();
+                        let active = self.page == Page::Hosts
+                            && self.group_filter.as_ref() == Some(group);
+                        div()
+                            .id(("group", index))
+                            .h(px(32.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(if active {
+                                theme::elevated()
+                            } else {
+                                theme::sidebar()
+                            })
+                            .text_color(if active {
+                                theme::text()
+                            } else {
+                                theme::muted()
+                            })
+                            .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                            .child(
+                                div()
+                                    .text_color(if active {
+                                        theme::accent()
+                                    } else {
+                                        theme::muted()
+                                    })
+                                    .child(icon(AppIcon::Folder, 14.)),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().text_xs().child(display))
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .rounded_md()
+                                    .bg(theme::panel())
+                                    .text_xs()
+                                    .text_color(theme::muted())
+                                    .child(count.to_string()),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.group_filter = Some(group_value.clone());
+                                this.page = Page::Hosts;
+                                this.sync_terminal_visibility(cx);
+                                this.sync_monitor_visibility(cx);
+                                cx.notify();
+                            }))
                     })),
             )
-            .child(self.nav("nav-settings", tr(lang, "nav.settings").to_owned(), IconName::Settings2, Page::Settings, cx))
+            .child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("ai-sidebar")
+                            .h(px(36.))
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .px_2p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if self.ai_visible {
+                                theme::accent()
+                            } else {
+                                theme::border()
+                            })
+                            .bg(if self.ai_visible {
+                                theme::accent_soft()
+                            } else {
+                                theme::panel()
+                            })
+                            .text_color(theme::accent())
+                            .hover(|s| s.bg(theme::accent_soft()))
+                            .child(div().w(px(3.)).h(px(16.)))
+                            .child(
+                                div()
+                                    .w_5()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(AppIcon::Sparkles, 16.)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(tr(lang, "nav.assistant").to_owned()),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ai_visible = !this.ai_visible;
+                                cx.notify();
+                            })),
+                    )
+                    .child(self.nav(
+                        "nav-settings",
+                        tr(lang, "nav.settings").to_owned(),
+                        AppIcon::Settings,
+                        Page::Settings,
+                        cx,
+                    )),
+            )
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
         let lang = self.lang();
+        let top_tab = |id: &'static str, kind: AppIcon, label: String, active: bool| {
+            div()
+                .id(id)
+                .h(px(30.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2p5()
+                .rounded_md()
+                .border_1()
+                .border_color(if active {
+                    theme::accent().opacity(0.45)
+                } else {
+                    theme::border()
+                })
+                .bg(if active {
+                    theme::elevated()
+                } else {
+                    theme::panel()
+                })
+                .text_xs()
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme::text()
+                } else {
+                    theme::muted()
+                })
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                .child(
+                    div()
+                        .text_color(if active {
+                            theme::accent()
+                        } else {
+                            theme::muted()
+                        })
+                        .child(icon(kind, 13.)),
+                )
+                .child(label)
+        };
+
         div()
             .flex()
             .items_center()
-            .gap_1()
-            .h(px(48.))
+            .gap_1p5()
+            .h(px(46.))
             .px_3()
             .bg(theme::sidebar())
             .border_b_1()
             .border_color(theme::border())
             .child(
-                button("vault-tab", tr(lang, "nav.hosts").to_owned())
-                    .bg(if !matches!(self.page, Page::Terminal | Page::Sftp | Page::Monitor) {
-                        theme::elevated()
-                    } else {
-                        theme::sidebar()
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = Page::Hosts;
-                        this.sync_terminal_visibility(cx);
-                        this.sync_monitor_visibility(cx);
-                        cx.notify();
-                    })),
+                top_tab(
+                    "vault-tab",
+                    AppIcon::Server,
+                    tr(lang, "nav.hosts").to_owned(),
+                    !matches!(self.page, Page::Terminal | Page::Sftp | Page::Monitor),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.page = Page::Hosts;
+                    this.sync_terminal_visibility(cx);
+                    this.sync_monitor_visibility(cx);
+                    cx.notify();
+                })),
             )
             .child(
-                button("sftp-tab", tr(lang, "nav.files").to_owned())
-                    .bg(if self.page == Page::Sftp {
-                        theme::elevated()
-                    } else {
-                        theme::sidebar()
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = Page::Sftp;
-                        this.sync_terminal_visibility(cx);
-                        this.sync_monitor_visibility(cx);
-                        cx.notify();
-                    })),
+                top_tab(
+                    "sftp-tab",
+                    AppIcon::FolderOpen,
+                    tr(lang, "nav.files").to_owned(),
+                    self.page == Page::Sftp,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.page = Page::Sftp;
+                    this.sync_terminal_visibility(cx);
+                    this.sync_monitor_visibility(cx);
+                    cx.notify();
+                })),
             )
             .child(
-                button("monitor-tab", tr(lang, "nav.monitor").to_owned())
-                    .bg(if self.page == Page::Monitor {
-                        theme::elevated()
-                    } else {
-                        theme::sidebar()
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = Page::Monitor;
-                        this.sync_terminal_visibility(cx);
-                        this.sync_monitor_target(cx);
-                        this.sync_monitor_visibility(cx);
-                        cx.notify();
-                    })),
+                top_tab(
+                    "monitor-tab",
+                    AppIcon::Activity,
+                    tr(lang, "nav.monitor").to_owned(),
+                    self.page == Page::Monitor,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.page = Page::Monitor;
+                    this.sync_terminal_visibility(cx);
+                    this.sync_monitor_target(cx);
+                    this.sync_monitor_visibility(cx);
+                    cx.notify();
+                })),
             )
-            .children(self.sessions.iter().enumerate().map(|(index, tab)| {
+            .child(div().w(px(1.)).h(px(18.)).mx_1().bg(theme::border()))
+            .child(
                 div()
-                    .id(("tab", index))
+                    .id("session-tabs-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
                     .flex()
                     .items_center()
-                    .gap_2p5()
-                    .px_3()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(
-                        if self.page == Page::Terminal && self.active_session == Some(index) {
-                            theme::elevated()
-                        } else {
-                            theme::sidebar()
-                        },
-                    )
-                    .child(div().text_color(theme::accent()).child(">_"))
-                    .child(div().text_sm().child(tab.label.clone()))
-                    .child(
+                    .gap_1p5()
+                    .children(self.sessions.iter().enumerate().map(|(index, tab)| {
+                        let active =
+                            self.page == Page::Terminal && self.active_session == Some(index);
+                        let proto_icon = tab.terminal.read(cx).protocol_icon();
                         div()
-                            .id(("close-tab", index))
-                            .px_1()
-                            .text_color(theme::muted())
-                            .child("×")
+                            .id(("tab", index))
+                            .h(px(30.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if active {
+                                theme::accent().opacity(0.45)
+                            } else {
+                                theme::border()
+                            })
+                            .bg(if active {
+                                theme::elevated()
+                            } else {
+                                theme::panel()
+                            })
+                            .text_xs()
+                            .text_color(if active {
+                                theme::text()
+                            } else {
+                                theme::muted()
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                            .child(div().text_color(theme::accent()).child(icon(proto_icon, 13.)))
+                            .child(
+                                div()
+                                    .max_w(px(160.))
+                                    .truncate()
+                                    .child(tab.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(("close-tab", index))
+                                    .size(px(18.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .text_color(theme::muted())
+                                    .hover(|s| s.bg(theme::panel()).text_color(theme::red()))
+                                    .child(icon(AppIcon::Close, 11.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.close_session(index, window, cx);
+                                    })),
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.close_session(index, window, cx);
-                            })),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate_session(index, window, cx);
+                                this.activate_session(index, window, cx);
+                            }))
                     }))
-            }))
-            .child(
-                button("new-terminal", "+")
-                    .on_click(cx.listener(|this, _, window, cx| this.connect(None, window, cx))),
+                    .child(
+                        square_icon_button("new-terminal", AppIcon::Plus, 30.)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.connect(None, window, cx)
+                            })),
+                    ),
             )
-            .child(div().flex_1())
             .child(
-                button(
+                compact_icon_button(
                     "quick-lang-toggle",
+                    AppIcon::Languages,
                     if lang == Lang::En { "EN / 中文" } else { "中文 / EN" },
                 )
-                .py_1()
-                .px_2()
-                .text_xs()
+                .h(px(30.))
                 .on_click(cx.listener(|this, _, window, cx| {
                     let next = this.lang().toggle();
                     this.set_language(next, window, cx);
                 })),
             )
             .child(
-                button("new-window-tab-btn", "+ Win")
-                    .py_1()
-                    .px_2()
-                    .text_xs()
-                    .on_click(cx.listener(|this, _, _, cx| this.open_new_window(cx))),
+                compact_icon_button(
+                    "new-window-tab-btn",
+                    AppIcon::AppWindow,
+                    tr(lang, "nav.new_window_short").to_owned(),
+                )
+                .h(px(30.))
+                .on_click(cx.listener(|this, _, _, cx| this.open_new_window(cx))),
             )
             .child(
-                button("ai-toggle", format!("✦  {}", tr(lang, "nav.assistant")))
-                    .text_color(theme::accent())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.ai_visible = !this.ai_visible;
-                        cx.notify();
-                    })),
+                compact_icon_button(
+                    "ai-toggle",
+                    AppIcon::Sparkles,
+                    tr(lang, "nav.assistant").to_owned(),
+                )
+                .h(px(30.))
+                .border_color(if self.ai_visible {
+                    theme::accent()
+                } else {
+                    theme::border()
+                })
+                .bg(if self.ai_visible {
+                    theme::accent_soft()
+                } else {
+                    theme::panel()
+                })
+                .text_color(theme::accent())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ai_visible = !this.ai_visible;
+                    cx.notify();
+                })),
             )
     }
 
@@ -2618,7 +3252,8 @@ impl Workspace {
             && let Some(tab) = self.sessions.get(index)
         {
             let term = tab.terminal.read(cx);
-            let proto = term.protocol_label();
+            let proto = term.localized_protocol_label(lang);
+            let proto_icon = term.protocol_icon();
             let recording = term.is_recording();
             let twemoji_on = term.twemoji_enabled();
             let highlight_on = term.syntax_highlight_enabled();
@@ -2626,34 +3261,44 @@ impl Workspace {
             let tab_label = tab.label.clone();
 
             body = body
-                // Terminal Header Bar
+                // 终端工具栏
                 .child(
                     div()
+                        .h(px(42.))
                         .flex()
-                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .px_4()
-                        .py_2()
+                        .bg(theme::panel())
                         .border_b_1()
                         .border_color(theme::border())
-                        .child(badge(proto, theme::green()))
+                        .child(icon_badge(proto_icon, proto, theme::green()))
                         .child(
-                            button(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text())
+                                .truncate()
+                                .child(tab_label.clone()),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            compact_icon_button(
                                 "term-record-toggle",
+                                AppIcon::CircleDot,
                                 if recording {
-                                    format!("● {}", tr(lang, "terminal.recording_active"))
+                                    tr(lang, "terminal.recording_active").to_owned()
                                 } else {
                                     tr(lang, "terminal.export_log").to_owned()
                                 },
                             )
-                            .py_1()
-                            .px_2()
-                            .text_xs()
                             .when(recording, |b| {
-                                b.border_color(theme::red()).text_color(theme::red())
+                                b.bg(theme::red_soft())
+                                    .border_color(theme::red())
+                                    .text_color(theme::red())
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                let lang = this.lang();
                                 let log_dir = this.default_log_dir();
                                 if let Some(active) =
                                     this.active_session.and_then(|i| this.sessions.get(i))
@@ -2670,7 +3315,10 @@ impl Workspace {
                                     });
                                     if let Err(err) = res {
                                         this.message(
-                                            format!("Recording error: {err:#}"),
+                                            format!(
+                                                "{}: {err:#}",
+                                                tr(lang, "terminal.recording_error")
+                                            ),
                                             true,
                                             cx,
                                         );
@@ -2680,92 +3328,102 @@ impl Workspace {
                             })),
                         )
                         .child(
-                            button("term-twemoji-toggle", "Emoji")
-                                .py_1()
-                                .px_2()
-                                .text_xs()
-                                .when(twemoji_on, |b| {
-                                    b.bg(theme::elevated())
-                                        .border_color(theme::accent())
-                                        .text_color(theme::accent())
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(active) =
-                                        this.active_session.and_then(|i| this.sessions.get(i))
-                                    {
-                                        active.terminal.update(cx, |view, cx| {
-                                            let next = !view.twemoji_enabled();
-                                            view.set_twemoji_enabled(next, cx);
-                                        });
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            button("term-highlight-toggle", "Highlight")
-                                .py_1()
-                                .px_2()
-                                .text_xs()
-                                .when(highlight_on, |b| {
-                                    b.bg(theme::elevated())
-                                        .border_color(theme::accent())
-                                        .text_color(theme::accent())
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(active) =
-                                        this.active_session.and_then(|i| this.sessions.get(i))
-                                    {
-                                        active.terminal.update(cx, |view, cx| {
-                                            let next = !view.syntax_highlight_enabled();
-                                            view.set_syntax_highlight_enabled(next, cx);
-                                        });
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            button("term-monitor-drawer", tr(lang, "nav.monitor").to_owned())
-                                .py_1()
-                                .px_2()
-                                .text_xs()
-                                .when(self.monitor_drawer_visible, |b| {
-                                    b.bg(theme::elevated())
-                                        .border_color(theme::accent())
-                                        .text_color(theme::accent())
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.monitor_drawer_visible = !this.monitor_drawer_visible;
-                                    this.sync_monitor_target(cx);
-                                    this.sync_monitor_visibility(cx);
+                            compact_icon_button(
+                                "term-twemoji-toggle",
+                                AppIcon::Smile,
+                                tr(lang, "terminal.emoji_short").to_owned(),
+                            )
+                            .when(twemoji_on, |b| {
+                                b.bg(theme::accent_soft())
+                                    .border_color(theme::accent())
+                                    .text_color(theme::accent())
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(active) =
+                                    this.active_session.and_then(|i| this.sessions.get(i))
+                                {
+                                    active.terminal.update(cx, |view, cx| {
+                                        let next = !view.twemoji_enabled();
+                                        view.set_twemoji_enabled(next, cx);
+                                    });
                                     cx.notify();
-                                })),
+                                }
+                            })),
                         )
                         .child(
-                            button("split", "Split view")
-                                .py_1()
-                                .px_2()
-                                .text_xs()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.split_session = if this.split_session.is_some() {
-                                        None
-                                    } else {
-                                        (0..this.sessions.len())
-                                            .find(|i| Some(*i) != this.active_session)
-                                    };
-                                    if this.split_session.is_none() && this.sessions.len() < 2 {
-                                        this.message(
-                                            "Open a second session to split the workspace.",
-                                            false,
-                                            cx,
-                                        );
-                                    }
-                                    this.sync_terminal_visibility(cx);
+                            compact_icon_button(
+                                "term-highlight-toggle",
+                                AppIcon::Code,
+                                tr(lang, "terminal.highlight_short").to_owned(),
+                            )
+                            .when(highlight_on, |b| {
+                                b.bg(theme::accent_soft())
+                                    .border_color(theme::accent())
+                                    .text_color(theme::accent())
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(active) =
+                                    this.active_session.and_then(|i| this.sessions.get(i))
+                                {
+                                    active.terminal.update(cx, |view, cx| {
+                                        let next = !view.syntax_highlight_enabled();
+                                        view.set_syntax_highlight_enabled(next, cx);
+                                    });
                                     cx.notify();
-                                })),
+                                }
+                            })),
+                        )
+                        .child(div().w(px(1.)).h(px(16.)).mx_0p5().bg(theme::border()))
+                        .child(
+                            compact_icon_button(
+                                "term-monitor-drawer",
+                                AppIcon::Activity,
+                                tr(lang, "nav.monitor").to_owned(),
+                            )
+                            .when(self.monitor_drawer_visible, |b| {
+                                b.bg(theme::accent_soft())
+                                    .border_color(theme::accent())
+                                    .text_color(theme::accent())
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.monitor_drawer_visible = !this.monitor_drawer_visible;
+                                this.sync_monitor_target(cx);
+                                this.sync_monitor_visibility(cx);
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            compact_icon_button(
+                                "split",
+                                AppIcon::Columns2,
+                                tr(lang, "terminal.split_view").to_owned(),
+                            )
+                            .when(self.split_session.is_some(), |b| {
+                                b.bg(theme::accent_soft())
+                                    .border_color(theme::accent())
+                                    .text_color(theme::accent())
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let lang = this.lang();
+                                this.split_session = if this.split_session.is_some() {
+                                    None
+                                } else {
+                                    (0..this.sessions.len())
+                                        .find(|i| Some(*i) != this.active_session)
+                                };
+                                if this.split_session.is_none() && this.sessions.len() < 2 {
+                                    this.message(
+                                        tr(lang, "terminal.split_need_two"),
+                                        false,
+                                        cx,
+                                    );
+                                }
+                                this.sync_terminal_visibility(cx);
+                                cx.notify();
+                            })),
                         ),
                 )
-                // Quick Command Bar (1-click snippet pills)
+                // 快捷命令栏
                 .when(!self.data.snippets.is_empty(), |bar| {
                     bar.child(
                         div()
@@ -2780,24 +3438,26 @@ impl Workspace {
                             .border_color(theme::border())
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .text_xs()
                                     .text_color(theme::muted())
+                                    .child(div().text_color(theme::accent()).child(icon(AppIcon::Zap, 12.)))
                                     .child(format!("{}:", tr(lang, "snippet.title"))),
                             )
                             .children(self.data.snippets.iter().enumerate().map(|(idx, snip)| {
                                 let cmd = snip.command.clone();
                                 let snip_id = snip.id.clone();
-                                button(("quick-cmd", idx), snip.name.clone())
-                                    .py_0p5()
-                                    .px_2()
-                                    .text_xs()
+                                compact_button(("quick-cmd", idx), snip.name.clone())
+                                    .h(px(24.))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.send_command_to_targets(&cmd, Some(&snip_id), cx);
                                     }))
                             })),
                     )
                 })
-                // Terminal Viewport(s) + Optional Resource Monitor Drawer
+                // 终端视口 + 可选资源监控侧边抽屉
                 .child(
                     div()
                         .flex()
@@ -2820,7 +3480,7 @@ impl Workspace {
                         .when(self.monitor_drawer_visible, |body| {
                             body.child(
                                 div()
-                                    .w(px(520.))
+                                    .w(px(500.))
                                     .flex_shrink_0()
                                     .h_full()
                                     .border_l_1()
@@ -2829,7 +3489,7 @@ impl Workspace {
                             )
                         }),
                 )
-                // Bottom Command Input + Broadcast Bar
+                // 底部命令输入与广播栏
                 .child(
                     div()
                         .flex()
@@ -2841,8 +3501,9 @@ impl Workspace {
                         .border_t_1()
                         .border_color(theme::border())
                         .child(
-                            button(
+                            icon_button(
                                 "toggle-broadcast",
+                                AppIcon::Radio,
                                 format!(
                                     "{} · {}",
                                     if self.broadcast_mode {
@@ -2853,11 +3514,8 @@ impl Workspace {
                                     session_count
                                 ),
                             )
-                            .py_1()
-                            .px_2()
-                            .text_xs()
                             .when(self.broadcast_mode, |b| {
-                                b.bg(theme::elevated())
+                                b.bg(theme::amber_soft())
                                     .border_color(theme::amber())
                                     .text_color(theme::amber())
                             })
@@ -2868,12 +3526,14 @@ impl Workspace {
                         )
                         .child(div().flex_1().min_w_0().child(Input::new(&self.terminal_cmd_input)))
                         .child(
-                            primary("send-bottom-cmd", tr(lang, "ai.send").to_owned())
-                                .py_1()
-                                .px_3()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.send_terminal_command_input(window, cx);
-                                })),
+                            primary_icon_button(
+                                "send-bottom-cmd",
+                                AppIcon::Send,
+                                tr(lang, "ai.send").to_owned(),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.send_terminal_command_input(window, cx);
+                            })),
                         ),
                 );
         }
@@ -2882,20 +3542,28 @@ impl Workspace {
 
     fn render_confirmation(&self, action: &Confirmation, cx: &mut Context<Self>) -> Div {
         let lang = self.lang();
-        let (title, description) = match action {
+        let (title, description, header_icon, dangerous) = match action {
             Confirmation::ImportWorkspace { source, import } => (
-                "Import workspace records?",
-                import_confirmation_description(source, import),
+                tr(lang, "confirm.import_title"),
+                import_confirmation_description_for_lang(source, import, lang),
+                AppIcon::Download,
+                false,
             ),
             Confirmation::SendCommand { label, command, .. } => (
-                "Review before execution",
+                tr(lang, "confirm.send_title"),
                 format!(
-                    "Target: {label}\n\n{command}\n\nThis sends the exact command to the selected terminal. Confirm it is at a shell prompt. Commands may change or delete remote data; AI output is not trusted."
+                    "{}: {label}\n\n{command}\n\n{}",
+                    tr(lang, "confirm.send_target"),
+                    tr(lang, "confirm.send_warning")
                 ),
+                AppIcon::TriangleAlert,
+                false,
             ),
             Confirmation::DeleteHost(_) => (
-                "Remove host?",
-                "This removes the saved host, its forwarding definitions, and its saved password, and stops their owned tunnels. It does not delete anything on the server.".into(),
+                tr(lang, "host.delete_title"),
+                tr(lang, "host.delete_desc").to_owned(),
+                AppIcon::Trash2,
+                true,
             ),
         };
         div()
@@ -2912,16 +3580,42 @@ impl Workspace {
                     .p_6()
                     .flex()
                     .flex_col()
-                    .gap_5()
+                    .gap_4()
                     .bg(theme::panel())
                     .border_1()
                     .border_color(theme::border())
                     .rounded_xl()
                     .child(
                         div()
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .size(px(32.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_lg()
+                                    .bg(if dangerous {
+                                        theme::red_soft()
+                                    } else {
+                                        theme::accent_soft()
+                                    })
+                                    .text_color(if dangerous {
+                                        theme::red()
+                                    } else {
+                                        theme::accent()
+                                    })
+                                    .child(icon(header_icon, 16.)),
+                            )
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            ),
                     )
                     .child(
                         div()
@@ -2933,20 +3627,30 @@ impl Workspace {
                     .child(
                         div()
                             .flex()
-                            .gap_3()
+                            .gap_2p5()
                             .justify_end()
+                            .pt_2()
                             .child(
-                                button("cancel-confirm", tr(lang, "common.cancel").to_owned())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirmation = None;
-                                        cx.notify();
-                                    })),
+                                icon_button(
+                                    "cancel-confirm",
+                                    AppIcon::Close,
+                                    tr(lang, "common.cancel").to_owned(),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirmation = None;
+                                    cx.notify();
+                                })),
                             )
                             .child(
-                                primary("accept-confirm", tr(lang, "common.confirm").to_owned())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_action(window, cx)
-                                    })),
+                                primary_icon_button(
+                                    "accept-confirm",
+                                    AppIcon::Check,
+                                    tr(lang, "common.confirm").to_owned(),
+                                )
+                                .when(dangerous, |b| b.bg(theme::red()).border_color(theme::red()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_action(window, cx)
+                                })),
                             ),
                     ),
             )
@@ -2956,6 +3660,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll_pending_connects(window, cx);
+        let lang = self.lang();
         let wallpaper = self
             .data
             .preferences
@@ -2982,7 +3687,7 @@ impl Render for Workspace {
             .flex_col()
             .bg(theme::solid_background())
             .text_color(theme::text())
-            .font_family("Segoe UI")
+            .font_family(theme::ui_font())
             .text_sm()
             .id("workspace")
             .track_focus(&self.focus)
@@ -3031,54 +3736,80 @@ impl Render for Workspace {
             }))
             .child(self.render_tabs(cx))
             .when(!self.notice.is_empty(), |body| {
+                let err_flag = self.notice_error;
                 body.child(
                     div()
                         .mx_4()
                         .mt_2()
-                        .p_3()
+                        .px_3p5()
+                        .py_2p5()
                         .rounded_lg()
                         .border_1()
-                        .border_color(if self.notice_error {
+                        .border_color(if err_flag {
                             theme::red()
                         } else {
                             theme::border()
                         })
                         .bg(theme::elevated())
                         .flex()
-                        .gap_3()
-                        .items_start()
+                        .gap_2p5()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_color(if err_flag {
+                                    theme::red()
+                                } else {
+                                    theme::accent()
+                                })
+                                .child(icon(
+                                    if err_flag {
+                                        AppIcon::TriangleAlert
+                                    } else {
+                                        AppIcon::Info
+                                    },
+                                    16.,
+                                )),
+                        )
                         .child(
                             div()
                                 .id("notice-text")
                                 .flex_1()
                                 .min_w_0()
-                                .max_h(px(160.))
+                                .max_h(px(140.))
                                 .overflow_y_scroll()
+                                .text_xs()
                                 .child(self.notice.clone()),
                         )
                         .when(self.conflict_pending.is_some(), |banner| {
                             banner
                                 .child(
-                                    button("reload-conflict", "Reload from disk")
-                                        .flex_shrink_0()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.reload_from_disk(window, cx);
-                                        })),
+                                    compact_icon_button(
+                                        "reload-conflict",
+                                        AppIcon::RefreshCw,
+                                        tr(lang, "conflict.reload").to_owned(),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reload_from_disk(window, cx);
+                                    })),
                                 )
                                 .child(
-                                    primary("merge-conflict", "Merge & save")
-                                        .flex_shrink_0()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.merge_and_save(window, cx);
-                                        })),
+                                    compact_primary_button(
+                                        "merge-conflict",
+                                        AppIcon::Check,
+                                        tr(lang, "conflict.merge").to_owned(),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.merge_and_save(window, cx);
+                                    })),
                                 )
                         })
-                        .child(button("dismiss-notice", "×").flex_shrink_0().on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.notice.clear();
-                                cx.notify();
-                            }),
-                        )),
+                        .child(
+                            square_icon_button("dismiss-notice", AppIcon::Close, 26.)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.notice.clear();
+                                    cx.notify();
+                                })),
+                        ),
                 )
             })
             .child(
@@ -3107,12 +3838,35 @@ impl Render for Workspace {
                     .border_color(theme::border())
                     .text_xs()
                     .text_color(theme::muted())
-                    .child(badge("LOCAL VAULT", theme::accent()))
-                    .child(format!(
-                        "{} hosts  ·  {} sessions",
-                        self.data.hosts.len(),
-                        self.sessions.len()
+                    .child(icon_badge(
+                        AppIcon::ShieldCheck,
+                        tr(lang, "app.local_vault").to_owned(),
+                        theme::accent(),
                     ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(icon(AppIcon::Server, 12.))
+                            .child(format!(
+                                "{} {}",
+                                self.data.hosts.len(),
+                                tr(lang, "app.hosts_unit")
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(icon(AppIcon::Terminal, 12.))
+                            .child(format!(
+                                "{} {}",
+                                self.sessions.len(),
+                                tr(lang, "app.sessions_unit")
+                            )),
+                    )
                     .child(div().flex_1())
                     .child(format!("Qshell v{}", env!("CARGO_PKG_VERSION"))),
             )
@@ -3141,10 +3895,11 @@ fn active_after_close(active: Option<usize>, closed: usize, remaining: usize) ->
 mod tests {
     use super::{
         Confirmation, MergeOutcome, Page, PersistOutcome, active_after_close, command_audit_detail,
-        import_confirmation_description, is_terminal_visible, make_session_log_filename,
-        merge_and_save_workspace, persist_workspace, validate_settings_preferences,
+        import_confirmation_description, import_confirmation_description_for_lang,
+        is_terminal_visible, make_session_log_filename, merge_and_save_workspace,
+        persist_workspace, validate_settings_preferences,
     };
-    use core_model::{AuditEvent, Host, Preferences, WorkspaceData};
+    use core_model::{AuditEvent, Host, Preferences, WorkspaceData, i18n::Lang};
     use std::{path::PathBuf, prelude::v1::test};
     use workspace_store::{Store, WorkspaceImport};
 
@@ -3367,6 +4122,10 @@ mod tests {
             WorkspaceImport::parse("Host edge2\n  HostName 10.0.1.2\n  User ubuntu\n").unwrap();
         let text_none = import_confirmation_description("ssh_config", &all_specified);
         assert!(!text_none.contains("omitted SSH User"));
+
+        let zh = import_confirmation_description_for_lang("ssh_config", &with_omitted, Lang::Zh);
+        assert!(zh.contains("导入来源"));
+        assert!(zh.contains("默认用户"));
     }
 
     #[test]

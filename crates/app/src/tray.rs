@@ -38,7 +38,7 @@ pub struct TrayLabels {
 impl TrayLabels {
     pub fn for_lang(lang: Lang) -> Self {
         Self {
-            tooltip: "Qshell — AI SSH".into(),
+            tooltip: tr(lang, "app.window_title").to_owned(),
             show: tr(lang, "window.show_window").to_owned(),
             new_window: format!("{} (Ctrl+Shift+N)", tr(lang, "window.new_window")),
             quit: tr(lang, "window.quit_app").to_owned(),
@@ -720,7 +720,9 @@ mod tests {
         let zh = TrayLabels::for_lang(Lang::Zh);
         assert!(en.show.contains("Show"));
         assert!(zh.show.contains("显示"));
+        assert!(zh.tooltip.contains("终端工作台"));
         assert!(en.new_window.contains("Ctrl+Shift+N"));
+        assert!(zh.new_window.contains("新建窗口"));
         assert!(zh.quit.contains("退出"));
     }
 

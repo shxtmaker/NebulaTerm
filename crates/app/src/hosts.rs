@@ -1,10 +1,12 @@
 use crate::{
+    icons::{AppIcon, icon},
     shell::{Confirmation, Workspace},
     theme,
     widgets::*,
 };
 use core_model::{
-    Host, HostProtocol, SerialConfig, SerialFlowControl, SerialParity, i18n::tr_code,
+    Host, HostProtocol, SerialConfig, SerialFlowControl, SerialParity,
+    i18n::{Lang, display_group_name, localize_validation_error, tr, tr_code},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -46,11 +48,12 @@ enum PasswordAction {
     None,
 }
 
-fn resolve_password_action(
+fn resolve_password_action_for_lang(
     had_saved: bool,
     save_checked: bool,
     clear_requested: bool,
     entered: &str,
+    lang: Lang,
 ) -> anyhow::Result<PasswordAction> {
     if clear_requested {
         return Ok(PasswordAction::Delete);
@@ -69,13 +72,23 @@ fn resolve_password_action(
         if had_saved {
             Ok(PasswordAction::KeepExisting)
         } else {
-            anyhow::bail!("Enter a password to save, or uncheck Save password securely.")
+            anyhow::bail!("{}", tr(lang, "host.password_required_err"))
         }
     } else if had_saved {
         Ok(PasswordAction::Delete)
     } else {
         Ok(PasswordAction::None)
     }
+}
+
+#[allow(dead_code)]
+fn resolve_password_action(
+    had_saved: bool,
+    save_checked: bool,
+    clear_requested: bool,
+    entered: &str,
+) -> anyhow::Result<PasswordAction> {
+    resolve_password_action_for_lang(had_saved, save_checked, clear_requested, entered, Lang::En)
 }
 
 fn default_port_for_protocol(protocol: HostProtocol) -> &'static str {
@@ -92,7 +105,7 @@ fn is_standard_protocol_port(text: &str) -> bool {
 }
 
 impl HostEditor {
-    fn new(host: Host, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+    fn new(host: Host, lang: Lang, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let serial = host.serial.clone().unwrap_or_default();
         let available_serial_ports = if host.protocol == HostProtocol::Serial {
             ssh_transport::list_serial_ports()
@@ -110,9 +123,9 @@ impl HostEditor {
             host.port.to_string()
         };
         let password_placeholder = if host.has_saved_password {
-            "Saved password in vault (leave blank to keep)"
+            tr(lang, "host.password_saved_placeholder")
         } else {
-            "Enter password (optional)"
+            tr(lang, "host.password_optional_placeholder")
         };
         let password = cx.new(|cx| {
             InputState::new(window, cx)
@@ -134,35 +147,60 @@ impl HostEditor {
 
         Self {
             protocol: host.protocol,
-            label: input(&host.label, "Production web server", window, cx),
-            address: input(&host.address, "Hostname or IP address", window, cx),
-            port: input(&port_text, default_port_for_protocol(host.protocol), window, cx),
-            username: input(&host.username, "Default OS user (optional)", window, cx),
-            group: input(&host.group, "Personal", window, cx),
-            tags: input(&host.tags.join(", "), "production, linux", window, cx),
+            label: input(&host.label, tr(lang, "host.label_placeholder"), window, cx),
+            address: input(
+                &host.address,
+                tr(lang, "host.address_placeholder"),
+                window,
+                cx,
+            ),
+            port: input(
+                &port_text,
+                default_port_for_protocol(host.protocol),
+                window,
+                cx,
+            ),
+            username: input(
+                &host.username,
+                tr(lang, "host.username_placeholder"),
+                window,
+                cx,
+            ),
+            group: input(&host.group, tr(lang, "host.group_placeholder"), window, cx),
+            tags: input(
+                &host.tags.join(", "),
+                tr(lang, "host.tags_placeholder"),
+                window,
+                cx,
+            ),
             identity: input(
                 &host
                     .identity_file
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default(),
-                "Optional private key file",
+                tr(lang, "host.identity_placeholder"),
                 window,
                 cx,
             ),
             jump: input(
                 host.jump_host.as_deref().unwrap_or(""),
-                "Optional user@bastion:22",
+                tr(lang, "host.jump_placeholder"),
                 window,
                 cx,
             ),
             rdp_domain: input(
                 host.rdp_domain.as_deref().unwrap_or(""),
-                "Optional Windows domain (e.g. CORP)",
+                tr(lang, "host.rdp_domain_placeholder"),
                 window,
                 cx,
             ),
-            serial_port: input(&initial_serial_port, "COM3 or /dev/ttyUSB0", window, cx),
+            serial_port: input(
+                &initial_serial_port,
+                tr(lang, "host.serial_port_placeholder"),
+                window,
+                cx,
+            ),
             available_serial_ports,
             serial_baud_rate: serial.baud_rate,
             serial_data_bits: serial.data_bits,
@@ -179,7 +217,11 @@ impl HostEditor {
         }
     }
 
-    fn build_host_and_password_action(&self, cx: &App) -> anyhow::Result<(Host, PasswordAction)> {
+    fn build_host_and_password_action(
+        &self,
+        lang: Lang,
+        cx: &App,
+    ) -> anyhow::Result<(Host, PasswordAction)> {
         let value = |field: &Entity<InputState>| field.read(cx).value().trim().to_string();
         let mut host = self.original.clone();
         host.protocol = self.protocol;
@@ -202,7 +244,7 @@ impl HostEditor {
                     .parse()
                     .ok()
                     .filter(|p| *p != 0)
-                    .ok_or_else(|| anyhow::anyhow!("Port must be between 1 and 65535"))?;
+                    .ok_or_else(|| anyhow::anyhow!("{}", tr(lang, "host.port_range_err")))?;
                 host.username = value(&self.username);
                 let identity = value(&self.identity);
                 host.identity_file = (!identity.is_empty()).then(|| identity.into());
@@ -217,7 +259,7 @@ impl HostEditor {
                     .parse()
                     .ok()
                     .filter(|p| *p != 0)
-                    .ok_or_else(|| anyhow::anyhow!("Port must be between 1 and 65535"))?;
+                    .ok_or_else(|| anyhow::anyhow!("{}", tr(lang, "host.port_range_err")))?;
                 host.username.clear();
                 host.identity_file = None;
                 host.jump_host = None;
@@ -246,7 +288,7 @@ impl HostEditor {
                     .parse()
                     .ok()
                     .filter(|p| *p != 0)
-                    .ok_or_else(|| anyhow::anyhow!("Port must be between 1 and 65535"))?;
+                    .ok_or_else(|| anyhow::anyhow!("{}", tr(lang, "host.port_range_err")))?;
                 host.username = value(&self.username);
                 let domain = value(&self.rdp_domain);
                 host.rdp_domain = (!domain.is_empty()).then_some(domain);
@@ -258,11 +300,12 @@ impl HostEditor {
 
         let password_action = if matches!(self.protocol, HostProtocol::Ssh | HostProtocol::Rdp) {
             let entered = self.password.read(cx).value();
-            resolve_password_action(
+            resolve_password_action_for_lang(
                 self.original.has_saved_password,
                 self.save_password,
                 self.clear_saved_password,
                 entered.as_ref(),
+                lang,
             )?
         } else if self.original.has_saved_password {
             PasswordAction::Delete
@@ -274,17 +317,19 @@ impl HostEditor {
             password_action,
             PasswordAction::Save(_) | PasswordAction::KeepExisting
         );
-        host.validate()?;
+        if let Err(err) = host.validate() {
+            anyhow::bail!("{}", localize_validation_error(lang, &err.to_string()));
+        }
         Ok((host, password_action))
     }
 }
 
-fn protocol_badge_meta(protocol: HostProtocol) -> (&'static str, Hsla) {
+fn protocol_badge_meta(protocol: HostProtocol, lang: Lang) -> (&'static str, Hsla, AppIcon) {
     match protocol {
-        HostProtocol::Ssh => ("SSH", theme::green()),
-        HostProtocol::Telnet => ("TELNET", theme::amber()),
-        HostProtocol::Serial => ("SERIAL", theme::accent()),
-        HostProtocol::Rdp => ("RDP", rgb(0x5bc0de).into()),
+        HostProtocol::Ssh => ("SSH", theme::green(), AppIcon::Server),
+        HostProtocol::Telnet => ("TELNET", theme::amber(), AppIcon::Plug),
+        HostProtocol::Serial => (tr(lang, "host.serial_badge"), theme::accent(), AppIcon::Cpu),
+        HostProtocol::Rdp => ("RDP", theme::blue(), AppIcon::Monitor),
     }
 }
 
@@ -297,7 +342,7 @@ fn parity_short(parity: SerialParity) -> &'static str {
 }
 
 /// 生成主机卡片副标题；省略用户名时避免显示误导性的 `@host`。
-fn host_subtitle(host: &Host) -> String {
+fn host_subtitle_for_lang(host: &Host, lang: Lang) -> String {
     match host.protocol {
         HostProtocol::Serial => {
             if let Some(serial) = &host.serial {
@@ -310,13 +355,13 @@ fn host_subtitle(host: &Host) -> String {
                     serial.stop_bits
                 )
             } else {
-                "Serial port".into()
+                tr(lang, "protocol.serial_port").into()
             }
         }
         HostProtocol::Telnet => host.address.clone(),
         HostProtocol::Ssh | HostProtocol::Rdp => {
             if host.username.is_empty() {
-                format!("default user · {}", host.address)
+                format!("{} · {}", tr(lang, "host.default_user"), host.address)
             } else {
                 host.destination()
             }
@@ -324,60 +369,49 @@ fn host_subtitle(host: &Host) -> String {
     }
 }
 
-fn host_footer_summary(host: &Host) -> String {
+#[allow(dead_code)]
+fn host_subtitle(host: &Host) -> String {
+    host_subtitle_for_lang(host, Lang::En)
+}
+
+fn host_footer_summary_for_lang(host: &Host, lang: Lang) -> String {
+    let port_word = tr(lang, "host.port_prefix");
     match host.protocol {
         HostProtocol::Serial => host
             .serial
             .as_ref()
-            .map(|s| format!("{} · {} baud", s.port, s.baud_rate))
-            .unwrap_or_else(|| "Serial".into()),
-        HostProtocol::Telnet => format!("Port {} · Telnet", host.port),
+            .map(|s| format!("{} · {} {}", s.port, s.baud_rate, tr(lang, "host.baud_unit")))
+            .unwrap_or_else(|| tr(lang, "protocol.serial").into()),
+        HostProtocol::Telnet => format!("{port_word} {} · Telnet", host.port),
         HostProtocol::Rdp => {
             if let Some(domain) = &host.rdp_domain {
-                format!("Port {} · {domain}", host.port)
+                format!("{port_word} {} · {domain}", host.port)
             } else {
-                format!("Port {} · RDP", host.port)
+                format!("{port_word} {} · RDP", host.port)
             }
         }
         HostProtocol::Ssh => {
             let auth = if host.identity_file.is_some() {
-                "SSH key"
+                tr(lang, "host.auth_ssh_key")
             } else if host.has_saved_password {
-                "Saved password"
+                tr(lang, "host.auth_saved_password")
             } else {
-                "Agent / prompt"
+                tr(lang, "host.auth_agent_prompt")
             };
-            format!("Port {} · {auth}", host.port)
+            format!("{port_word} {} · {auth}", host.port)
         }
     }
 }
 
-fn select_chip(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-) -> Stateful<Div> {
-    button(id, label)
-        .bg(if selected {
-            theme::elevated()
-        } else {
-            theme::panel()
-        })
-        .border_color(if selected {
-            theme::accent()
-        } else {
-            theme::border()
-        })
-        .text_color(if selected {
-            theme::accent()
-        } else {
-            theme::muted()
-        })
+#[allow(dead_code)]
+fn host_footer_summary(host: &Host) -> String {
+    host_footer_summary_for_lang(host, Lang::En)
 }
 
 impl Workspace {
     pub fn open_host_editor(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
-        self.host_editor = Some(HostEditor::new(host, window, cx));
+        let lang = self.lang();
+        self.host_editor = Some(HostEditor::new(host, lang, window, cx));
         cx.notify();
     }
 
@@ -387,16 +421,20 @@ impl Workspace {
     }
 
     fn save_host(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
         let Some(editor) = &self.host_editor else {
             return;
         };
-        match editor.build_host_and_password_action(cx) {
+        match editor.build_host_and_password_action(lang, cx) {
             Ok((mut host, password_action)) => {
                 match password_action {
                     PasswordAction::Save(ref password) => {
                         if let Err(error) = self.store.save_host_password(&host.id, password) {
                             if let Some(editor) = &mut self.host_editor {
-                                editor.error = format!("Could not save password securely: {error:#}");
+                                editor.error = format!(
+                                    "{}: {error:#}",
+                                    tr(lang, "host.password_save_failed")
+                                );
                             }
                             cx.notify();
                             return;
@@ -406,7 +444,10 @@ impl Workspace {
                     PasswordAction::Delete => {
                         if let Err(error) = self.store.delete_host_password(&host.id) {
                             if let Some(editor) = &mut self.host_editor {
-                                editor.error = format!("Could not clear saved password: {error:#}");
+                                editor.error = format!(
+                                    "{}: {error:#}",
+                                    tr(lang, "host.password_clear_failed")
+                                );
                             }
                             cx.notify();
                             return;
@@ -433,7 +474,7 @@ impl Workspace {
                 if self.persist(cx) {
                     self.host_editor = None;
                     self.sync_sftp_host_config();
-                    self.message("Host saved in your local vault.", false, cx);
+                    self.message(tr(lang, "host.saved_notice"), false, cx);
                     if connect {
                         self.connect(Some(host), window, cx);
                     }
@@ -451,7 +492,8 @@ impl Workspace {
     }
 
     fn import_workspace(&mut self, cx: &mut Context<Self>) {
-        let selected = pick_path(cx, "Import", false);
+        let lang = self.lang();
+        let selected = pick_path(cx, tr(lang, "host.import_prompt"), false);
         cx.spawn(async move |this, cx| {
             let result = match selected.await {
                 Ok(Some(path)) => {
@@ -473,13 +515,18 @@ impl Workspace {
                     });
                     cx.notify();
                 }
-                Err(error) => this.message(format!("Import failed: {error:#}"), true, cx),
+                Err(error) => this.message(
+                    format!("{}: {error:#}", tr(lang, "host.import_failed")),
+                    true,
+                    cx,
+                ),
             });
         })
         .detach();
     }
 
     fn export_vault(&mut self, cx: &mut Context<Self>) {
+        let lang = self.lang();
         let selected = save_path(cx, &self.data_dir, "ai-ssh-workspace.json");
         let data = self.data.clone();
         cx.spawn(async move |this, cx| {
@@ -492,35 +539,163 @@ impl Workspace {
                 Err(error) => Err(error),
             };
             let _ = this.update(cx, |this, cx| match result {
-                Ok(()) => this.message("Workspace exported. Keep this file private: it includes host details, key paths, preferences and snippets, which may contain embedded secrets. Private key files and login credentials were not collected.", false, cx),
-                Err(error) => this.message(format!("Export failed: {error:#}"), true, cx),
+                Ok(()) => this.message(tr(lang, "host.export_notice"), false, cx),
+                Err(error) => this.message(
+                    format!("{}: {error:#}", tr(lang, "host.export_failed")),
+                    true,
+                    cx,
+                ),
             });
         }).detach();
     }
 
     fn host_card(&self, host: Host, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let lang = self.lang();
         let connect_host = host.clone();
         let edit_host = host.clone();
         let id = host.id.clone();
-        let initial = host
-            .label
-            .chars()
-            .next()
-            .unwrap_or('H')
-            .to_uppercase()
-            .to_string();
+        let (proto_label, proto_color, proto_icon) = protocol_badge_meta(host.protocol, lang);
+        let subtitle = host_subtitle_for_lang(&host, lang);
+        let footer = host_footer_summary_for_lang(&host, lang);
+        let group_display = display_group_name(lang, &host.group).into_owned();
+        let star_id = ("favorite", index);
+
+        let star_btn = div()
+            .id(star_id)
+            .size(px(28.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .text_color(if host.favorite {
+                theme::amber()
+            } else {
+                theme::muted()
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::hover()))
+            .child(icon(
+                if host.favorite {
+                    AppIcon::StarFilled
+                } else {
+                    AppIcon::Star
+                },
+                15.,
+            ))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let previous = this.data.clone();
+                if let Some(host) = this.data.hosts.iter_mut().find(|host| host.id == id) {
+                    host.favorite = !host.favorite;
+                }
+                if !this.persist(cx) {
+                    this.data = previous;
+                }
+            }));
+
+        if self.list_view {
+            return div()
+                .id(("host-card", index))
+                .w_full()
+                .h(px(62.))
+                .px_4()
+                .rounded_xl()
+                .bg(theme::panel())
+                .border_1()
+                .border_color(theme::border())
+                .hover(|style| style.border_color(theme::accent()))
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .size(px(36.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_lg()
+                        .bg(proto_color.opacity(0.14))
+                        .border_1()
+                        .border_color(proto_color.opacity(0.28))
+                        .text_color(proto_color)
+                        .child(icon(proto_icon, 16.)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(host.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::muted())
+                                .truncate()
+                                .child(format!("{subtitle} · {footer}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .child(icon_badge(proto_icon, proto_label, proto_color))
+                        .when(host.identity_file.is_some(), |row| {
+                            row.child(icon_badge(
+                                AppIcon::KeyRound,
+                                tr(lang, "host.key_badge"),
+                                theme::accent(),
+                            ))
+                        })
+                        .when(host.has_saved_password, |row| {
+                            row.child(icon_badge(
+                                AppIcon::Lock,
+                                tr(lang, "password.saved_badge"),
+                                theme::green(),
+                            ))
+                        })
+                        .child(badge(group_display, theme::muted())),
+                )
+                .child(star_btn)
+                .child(
+                    compact_icon_button(
+                        ("edit-host", index),
+                        AppIcon::Pencil,
+                        tr(lang, "common.edit").to_owned(),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_host_editor(edit_host.clone(), window, cx)
+                    })),
+                )
+                .child(
+                    compact_primary_button(
+                        ("connect-host", index),
+                        AppIcon::Plug,
+                        tr(lang, "host.connect").to_owned(),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.connect(Some(connect_host.clone()), window, cx)
+                    })),
+                );
+        }
+
         div()
             .id(("host-card", index))
             .flex()
             .flex_col()
-            .gap_4()
-            .p_5()
-            .w(if self.list_view {
-                relative(1.)
-            } else {
-                relative(0.31)
-            })
-            .min_w(px(235.))
+            .gap_3()
+            .p_4()
+            .w_full()
+            .min_w_0()
             .rounded_xl()
             .bg(theme::panel())
             .border_1()
@@ -533,16 +708,17 @@ impl Workspace {
                     .gap_3()
                     .child(
                         div()
-                            .size(px(42.))
+                            .size(px(40.))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded_lg()
-                            .bg(theme::elevated())
-                            .text_color(theme::accent())
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(initial),
+                            .bg(proto_color.opacity(0.14))
+                            .border_1()
+                            .border_color(proto_color.opacity(0.28))
+                            .text_color(proto_color)
+                            .child(icon(proto_icon, 18.)),
                     )
                     .child(
                         div()
@@ -550,7 +726,7 @@ impl Workspace {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .gap_1()
+                            .gap_0p5()
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -562,83 +738,86 @@ impl Workspace {
                                     .text_xs()
                                     .text_color(theme::muted())
                                     .truncate()
-                                    .child(host_subtitle(&host)),
+                                    .child(subtitle),
                             ),
                     )
-                    .child(
-                        div()
-                            .id(("favorite", index))
-                            .text_lg()
-                            .text_color(if host.favorite {
-                                theme::amber()
-                            } else {
-                                theme::muted()
-                            })
-                            .cursor_pointer()
-                            .child(if host.favorite { "★" } else { "☆" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let previous = this.data.clone();
-                                if let Some(host) =
-                                    this.data.hosts.iter_mut().find(|host| host.id == id)
-                                {
-                                    host.favorite = !host.favorite;
-                                }
-                                if !this.persist(cx) {
-                                    this.data = previous;
-                                }
-                            })),
-                    ),
+                    .child(star_btn),
             )
             .child(
                 div()
                     .flex()
-                    .gap_2()
+                    .gap_1p5()
                     .flex_wrap()
-                    .child({
-                        let (label, color) = protocol_badge_meta(host.protocol);
-                        badge(label, color)
-                    })
+                    .min_h(px(24.))
+                    .child(icon_badge(proto_icon, proto_label, proto_color))
                     .when(host.identity_file.is_some(), |row| {
-                        row.child(badge("KEY", theme::accent()))
+                        row.child(icon_badge(
+                            AppIcon::KeyRound,
+                            tr(lang, "host.key_badge"),
+                            theme::accent(),
+                        ))
                     })
                     .when(host.has_saved_password, |row| {
-                        row.child(badge(
-                            tr_code(&self.data.preferences.language, "password.saved_badge"),
+                        row.child(icon_badge(
+                            AppIcon::Lock,
+                            tr(lang, "password.saved_badge"),
                             theme::green(),
                         ))
                     })
-                    .child(badge(host.group.clone(), theme::muted()))
+                    .child(badge(group_display, theme::muted()))
                     .children(
                         host.tags
                             .iter()
-                            .take(3)
+                            .take(2)
                             .map(|tag| badge(tag.clone(), theme::muted())),
                     ),
             )
+            .child(div().flex_1())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .pt_2()
+                    .gap_2()
+                    .pt_2p5()
                     .border_t_1()
-                    .border_color(theme::border())
+                    .border_color(theme::subtle_border())
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .text_color(theme::muted())
-                            .child(host_footer_summary(&host)),
+                            .child(footer),
                     )
-                    .child(button(("edit-host", index), "Edit").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            this.open_host_editor(edit_host.clone(), window, cx)
-                        },
-                    ))),
-            )
-            .child(
-                primary(("connect-host", index), "Connect  →").on_click(cx.listener(
-                    move |this, _, window, cx| this.connect(Some(connect_host.clone()), window, cx),
-                )),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .child(
+                                compact_icon_button(
+                                    ("edit-host", index),
+                                    AppIcon::Pencil,
+                                    tr(lang, "common.edit").to_owned(),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_host_editor(edit_host.clone(), window, cx)
+                                })),
+                            )
+                            .child(
+                                compact_primary_button(
+                                    ("connect-host", index),
+                                    AppIcon::Plug,
+                                    tr(lang, "host.connect").to_owned(),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.connect(Some(connect_host.clone()), window, cx)
+                                })),
+                            ),
+                    ),
             )
     }
 
@@ -657,11 +836,16 @@ impl Workspace {
                     .child(
                         div()
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::muted())
                             .child(tr_code(lang, "password.label")),
                     )
                     .when(has_existing_saved, |row| {
-                        row.child(badge(tr_code(lang, "password.saved_badge"), theme::green()))
+                        row.child(icon_badge(
+                            AppIcon::Lock,
+                            tr_code(lang, "password.saved_badge"),
+                            theme::green(),
+                        ))
                     }),
             )
             .child(
@@ -671,9 +855,18 @@ impl Workspace {
                     .gap_2()
                     .child(div().flex_1().min_w_0().child(Input::new(&editor.password)))
                     .child(
-                        button(
+                        icon_button(
                             "toggle-password-mask",
-                            if editor.password_masked { "Show" } else { "Hide" },
+                            if editor.password_masked {
+                                AppIcon::Eye
+                            } else {
+                                AppIcon::EyeOff
+                            },
+                            if editor.password_masked {
+                                tr_code(lang, "common.show")
+                            } else {
+                                tr_code(lang, "common.hide")
+                            },
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             if let Some(editor) = &mut this.host_editor {
@@ -694,13 +887,9 @@ impl Workspace {
                     .items_center()
                     .gap_2()
                     .child(
-                        select_chip(
+                        checkbox_button(
                             "toggle-save-password",
-                            format!(
-                                "{} {}",
-                                if editor.save_password { "☑" } else { "☐" },
-                                tr_code(lang, "password.remember")
-                            ),
+                            tr_code(lang, "password.remember"),
                             editor.save_password,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -717,11 +906,11 @@ impl Workspace {
                         editor.original.has_saved_password || editor.save_password,
                         |row| {
                             row.child(
-                                button(
+                                danger_icon_button(
                                     "clear-saved-password",
+                                    AppIcon::Trash2,
                                     tr_code(lang, "password.clear_password"),
                                 )
-                                .text_color(theme::red())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if let Some(editor) = &mut this.host_editor {
                                         editor.save_password = false;
@@ -740,7 +929,7 @@ impl Workspace {
                 div()
                     .text_xs()
                     .text_color(theme::muted())
-                    .child("Passwords are encrypted in your local vault and never written into Host JSON."),
+                    .child(tr_code(lang, "host.password_hint")),
             )
     }
 
@@ -759,27 +948,31 @@ impl Workspace {
                     .child(
                         div()
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::muted())
                             .child(tr_code(lang, "protocol.serial_port")),
                     )
                     .child(
-                        button("refresh-serial-ports", tr_code(lang, "common.refresh")).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                let ports = ssh_transport::list_serial_ports();
-                                if let Some(editor) = &mut this.host_editor {
-                                    editor.available_serial_ports = ports;
-                                    if editor.serial_port.read(cx).value().trim().is_empty()
-                                        && let Some(first) = editor.available_serial_ports.first()
-                                    {
-                                        let first = first.clone();
-                                        editor.serial_port.update(cx, |state, cx| {
-                                            state.set_value(first, window, cx);
-                                        });
-                                    }
+                        compact_icon_button(
+                            "refresh-serial-ports",
+                            AppIcon::RefreshCw,
+                            tr_code(lang, "common.refresh"),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let ports = ssh_transport::list_serial_ports();
+                            if let Some(editor) = &mut this.host_editor {
+                                editor.available_serial_ports = ports;
+                                if editor.serial_port.read(cx).value().trim().is_empty()
+                                    && let Some(first) = editor.available_serial_ports.first()
+                                {
+                                    let first = first.clone();
+                                    editor.serial_port.update(cx, |state, cx| {
+                                        state.set_value(first, window, cx);
+                                    });
                                 }
-                                cx.notify();
-                            }),
-                        ),
+                            }
+                            cx.notify();
+                        })),
                     ),
             )
             .when(!editor.available_serial_ports.is_empty(), |body| {
@@ -793,16 +986,21 @@ impl Workspace {
                             .map(|(index, port_name)| {
                                 let port_value = port_name.clone();
                                 let selected = current_port.as_ref().trim() == port_name;
-                                select_chip(("serial-port-choice", index), port_name.clone(), selected)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(editor) = &this.host_editor {
-                                            let val = port_value.clone();
-                                            editor.serial_port.update(cx, |state, cx| {
-                                                state.set_value(val, window, cx);
-                                            });
-                                        }
-                                        cx.notify();
-                                    }))
+                                select_chip_with_icon(
+                                    ("serial-port-choice", index),
+                                    Some(AppIcon::Cpu),
+                                    port_name.clone(),
+                                    selected,
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(editor) = &this.host_editor {
+                                        let val = port_value.clone();
+                                        editor.serial_port.update(cx, |state, cx| {
+                                            state.set_value(val, window, cx);
+                                        });
+                                    }
+                                    cx.notify();
+                                }))
                             }),
                     ),
                 )
@@ -812,10 +1010,13 @@ impl Workspace {
                     div()
                         .text_xs()
                         .text_color(theme::muted())
-                        .child("No active COM/TTY ports detected. Enter a port name manually below."),
+                        .child(tr_code(lang, "host.serial_none_detected")),
                 )
             })
-            .child(field("PORT NAME (MANUAL FALLBACK)", &editor.serial_port))
+            .child(field(
+                tr_code(lang, "host.serial_manual_label"),
+                &editor.serial_port,
+            ))
             .child(
                 div()
                     .flex()
@@ -824,14 +1025,16 @@ impl Workspace {
                     .child(
                         div()
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::muted())
                             .child(tr_code(lang, "protocol.baud_rate")),
                     )
                     .child(
                         div().flex().flex_wrap().gap_2().children(
                             SERIAL_BAUD_RATES.iter().enumerate().map(|(index, &baud)| {
-                                select_chip(
+                                select_chip_with_icon(
                                     ("serial-baud", index),
+                                    None,
                                     baud.to_string(),
                                     editor.serial_baud_rate == baud,
                                 )
@@ -858,13 +1061,15 @@ impl Workspace {
                             .child(
                                 div()
                                     .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::muted())
                                     .child(tr_code(lang, "protocol.data_bits")),
                             )
                             .child(div().flex().gap_2().children([7u8, 8u8].into_iter().enumerate().map(
                                 |(index, bits)| {
-                                    select_chip(
+                                    select_chip_with_icon(
                                         ("serial-data-bits", index),
+                                        None,
                                         bits.to_string(),
                                         editor.serial_data_bits == bits,
                                     )
@@ -886,13 +1091,15 @@ impl Workspace {
                             .child(
                                 div()
                                     .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::muted())
                                     .child(tr_code(lang, "protocol.stop_bits")),
                             )
                             .child(div().flex().gap_2().children([1u8, 2u8].into_iter().enumerate().map(
                                 |(index, bits)| {
-                                    select_chip(
+                                    select_chip_with_icon(
                                         ("serial-stop-bits", index),
+                                        None,
                                         bits.to_string(),
                                         editor.serial_stop_bits == bits,
                                     )
@@ -914,6 +1121,7 @@ impl Workspace {
                     .child(
                         div()
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::muted())
                             .child(tr_code(lang, "protocol.parity")),
                     )
@@ -926,8 +1134,9 @@ impl Workspace {
                         .into_iter()
                         .enumerate()
                         .map(|(index, (parity, label))| {
-                            select_chip(
+                            select_chip_with_icon(
                                 ("serial-parity", index),
+                                None,
                                 label,
                                 editor.serial_parity == parity,
                             )
@@ -948,6 +1157,7 @@ impl Workspace {
                     .child(
                         div()
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::muted())
                             .child(tr_code(lang, "protocol.flow_control")),
                     )
@@ -966,8 +1176,9 @@ impl Workspace {
                         .into_iter()
                         .enumerate()
                         .map(|(index, (flow, label))| {
-                            select_chip(
+                            select_chip_with_icon(
                                 ("serial-flow", index),
+                                None,
                                 label,
                                 editor.serial_flow_control == flow,
                             )
@@ -998,7 +1209,7 @@ impl Workspace {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_5()
+            .gap_4()
             .p_5()
             .child(
                 div()
@@ -1008,25 +1219,28 @@ impl Workspace {
                     .child(
                         div()
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::muted())
                             .child(tr_code(lang, "protocol.label")),
                     )
                     .child(
-                        div().flex().flex_wrap().gap_2().children(
+                        div().flex().gap_1p5().children(
                             [
-                                (HostProtocol::Ssh, tr_code(lang, "protocol.ssh")),
-                                (HostProtocol::Telnet, tr_code(lang, "protocol.telnet")),
-                                (HostProtocol::Serial, tr_code(lang, "protocol.serial")),
-                                (HostProtocol::Rdp, tr_code(lang, "protocol.rdp")),
+                                (HostProtocol::Ssh, AppIcon::Server, tr_code(lang, "protocol.ssh")),
+                                (HostProtocol::Telnet, AppIcon::Plug, tr_code(lang, "protocol.telnet")),
+                                (HostProtocol::Serial, AppIcon::Cpu, tr_code(lang, "protocol.serial")),
+                                (HostProtocol::Rdp, AppIcon::Monitor, tr_code(lang, "protocol.rdp")),
                             ]
                             .into_iter()
                             .enumerate()
-                            .map(|(index, (proto, label))| {
-                                select_chip(
+                            .map(|(index, (proto, proto_icon, label))| {
+                                select_chip_with_icon(
                                     ("host-protocol", index),
+                                    Some(proto_icon),
                                     label,
                                     editor.protocol == proto,
                                 )
+                                .flex_1()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(editor) = &mut this.host_editor {
                                         editor.protocol = proto;
@@ -1079,66 +1293,92 @@ impl Workspace {
                             )
                             .child(
                                 div()
-                                    .w(px(90.))
+                                    .w(px(96.))
                                     .child(field(tr_code(lang, "host.port"), &editor.port)),
                             ),
                     )
-                    .child(field(tr_code(lang, "host.group"), &editor.group))
-                    .child(field(tr_code(lang, "host.tags"), &editor.tags))
                     .child(
                         div()
-                            .mt_2()
+                            .flex()
+                            .gap_3()
+                            .child(div().flex_1().child(field(tr_code(lang, "host.group"), &editor.group)))
+                            .child(div().flex_1().child(field(tr_code(lang, "host.tags"), &editor.tags))),
+                    )
+                    .child(
+                        div()
+                            .mt_1()
                             .border_t_1()
                             .border_color(theme::border())
-                            .pt_4()
+                            .pt_3p5()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::accent())
-                            .child("AUTHENTICATION"),
+                            .child(icon(AppIcon::ShieldCheck, 13.))
+                            .child(tr_code(lang, "host.auth_section")),
                     )
                     .child(field(tr_code(lang, "host.identity_file"), &editor.identity))
-                    .children(self.data.keys.iter().enumerate().map(|(index, key)| {
-                        let path = key.private_key_path.to_string_lossy().into_owned();
-                        button(("host-key-reference", index), format!("Use key: {}", key.name))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(editor) = &this.host_editor {
-                                    editor.identity.update(cx, |state, cx| {
-                                        state.set_value(path.clone(), window, cx)
+                    .when(!self.data.keys.is_empty(), |col| {
+                        col.child(div().flex().flex_wrap().gap_1p5().children(
+                            self.data.keys.iter().enumerate().map(|(index, key)| {
+                                let path = key.private_key_path.to_string_lossy().into_owned();
+                                compact_icon_button(
+                                    ("host-key-reference", index),
+                                    AppIcon::KeyRound,
+                                    format!("{}: {}", tr_code(lang, "host.use_key"), key.name),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(editor) = &this.host_editor {
+                                        editor.identity.update(cx, |state, cx| {
+                                            state.set_value(path.clone(), window, cx)
+                                        });
+                                    }
+                                }))
+                            }),
+                        ))
+                    })
+                    .child(
+                        icon_button(
+                            "browse-identity",
+                            AppIcon::FolderOpen,
+                            tr_code(lang, "host.choose_key"),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let Some(editor) = &this.host_editor else {
+                                return;
+                            };
+                            let lang_now = this.lang();
+                            let field = editor.identity.downgrade();
+                            let selected = pick_path(cx, tr(lang_now, "host.select_key_prompt"), false);
+                            cx.spawn_in(window, async move |this, cx| match selected.await {
+                                Ok(Some(path)) => {
+                                    let _ = field.update_in(cx, |state, window, cx| {
+                                        state.set_value(
+                                            path.to_string_lossy().into_owned(),
+                                            window,
+                                            cx,
+                                        )
                                     });
                                 }
-                            }))
-                    }))
-                    .child(
-                        button("browse-identity", "Choose private key...").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                let Some(editor) = &this.host_editor else {
-                                    return;
-                                };
-                                let field = editor.identity.downgrade();
-                                let selected = pick_path(cx, "Select key", false);
-                                cx.spawn_in(window, async move |this, cx| match selected.await {
-                                    Ok(Some(path)) => {
-                                        let _ = field.update_in(cx, |state, window, cx| {
-                                            state.set_value(
-                                                path.to_string_lossy().into_owned(),
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    }
-                                    Ok(None) => {}
-                                    Err(error) => {
-                                        let _ = this.update(cx, |this, cx| {
-                                            this.message(
-                                                format!("Key selection failed: {error:#}"),
-                                                true,
-                                                cx,
-                                            )
-                                        });
-                                    }
-                                })
-                                .detach();
-                            },
-                        )),
+                                Ok(None) => {}
+                                Err(error) => {
+                                    let _ = this.update(cx, |this, cx| {
+                                        let lang_now = this.lang();
+                                        this.message(
+                                            format!(
+                                                "{}: {error:#}",
+                                                tr(lang_now, "host.key_select_failed")
+                                            ),
+                                            true,
+                                            cx,
+                                        )
+                                    });
+                                }
+                            })
+                            .detach();
+                        })),
                     )
                     .child(field(tr_code(lang, "host.jump_host"), &editor.jump))
                     .child(self.render_password_section(editor, cx))
@@ -1146,7 +1386,7 @@ impl Workspace {
                         div()
                             .text_xs()
                             .text_color(theme::muted())
-                            .child("Host fingerprints are verified by OpenSSH. The first connection asks you to verify and trust the host key."),
+                            .child(tr_code(lang, "host.fingerprint_hint")),
                     );
             }
             HostProtocol::Telnet => {
@@ -1162,24 +1402,43 @@ impl Workspace {
                             )
                             .child(
                                 div()
-                                    .w(px(90.))
+                                    .w(px(96.))
                                     .child(field(tr_code(lang, "host.port"), &editor.port)),
                             ),
                     )
-                    .child(field(tr_code(lang, "host.group"), &editor.group))
-                    .child(field(tr_code(lang, "host.tags"), &editor.tags))
                     .child(
                         div()
+                            .flex()
+                            .gap_3()
+                            .child(div().flex_1().child(field(tr_code(lang, "host.group"), &editor.group)))
+                            .child(div().flex_1().child(field(tr_code(lang, "host.tags"), &editor.tags))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .p_3()
+                            .rounded_md()
+                            .bg(theme::amber_soft())
+                            .border_1()
+                            .border_color(theme::amber().opacity(0.35))
                             .text_xs()
-                            .text_color(theme::muted())
-                            .child("Telnet connects over unencrypted TCP. Use only on trusted management networks."),
+                            .text_color(theme::amber())
+                            .child(icon(AppIcon::TriangleAlert, 14.))
+                            .child(tr_code(lang, "host.telnet_warning")),
                     );
             }
             HostProtocol::Serial => {
                 fields = fields
                     .child(self.render_serial_fields(editor, cx))
-                    .child(field(tr_code(lang, "host.group"), &editor.group))
-                    .child(field(tr_code(lang, "host.tags"), &editor.tags));
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(div().flex_1().child(field(tr_code(lang, "host.group"), &editor.group)))
+                            .child(div().flex_1().child(field(tr_code(lang, "host.tags"), &editor.tags))),
+                    );
             }
             HostProtocol::Rdp => {
                 fields = fields
@@ -1194,31 +1453,25 @@ impl Workspace {
                             )
                             .child(
                                 div()
-                                    .w(px(90.))
+                                    .w(px(96.))
                                     .child(field(tr_code(lang, "host.port"), &editor.port)),
                             ),
                     )
                     .child(field(tr_code(lang, "host.username"), &editor.username))
                     .child(field(tr_code(lang, "protocol.rdp_domain"), &editor.rdp_domain))
-                    .child(field(tr_code(lang, "host.group"), &editor.group))
-                    .child(field(tr_code(lang, "host.tags"), &editor.tags))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(div().flex_1().child(field(tr_code(lang, "host.group"), &editor.group)))
+                            .child(div().flex_1().child(field(tr_code(lang, "host.tags"), &editor.tags))),
+                    )
                     .child(self.render_password_section(editor, cx));
             }
         }
 
-        if saved {
-            fields = fields.child(
-                button("delete-host", tr_code(lang, "host.delete"))
-                    .text_color(theme::red())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.confirmation = Some(Confirmation::DeleteHost(id.clone()));
-                        cx.notify();
-                    })),
-            );
-        }
-
         div()
-            .w(px(400.))
+            .w(px(420.))
             .flex_shrink_0()
             .h_full()
             .flex()
@@ -1231,31 +1484,46 @@ impl Workspace {
                     .flex()
                     .justify_between()
                     .items_center()
-                    .p_5()
+                    .px_5()
+                    .py_4()
                     .border_b_1()
                     .border_color(theme::border())
                     .child(
                         div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(if saved {
-                                tr_code(lang, "host.edit")
-                            } else {
-                                tr_code(lang, "host.add")
-                            }),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_color(theme::accent()).child(icon(AppIcon::Server, 16.)))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if saved {
+                                        tr_code(lang, "host.edit")
+                                    } else {
+                                        tr_code(lang, "host.add")
+                                    }),
+                            ),
                     )
-                    .child(button("close-host-editor", "×").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.host_editor = None;
-                            cx.notify();
-                        },
-                    ))),
+                    .child(
+                        square_icon_button("close-host-editor", AppIcon::Close, 28.)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.host_editor = None;
+                                cx.notify();
+                            })),
+                    ),
             )
             .when(!editor.error.is_empty(), |body| {
                 body.child(
                     div()
-                        .px_5()
-                        .py_3()
+                        .mx_5()
+                        .mt_3()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(theme::red_soft())
+                        .border_1()
+                        .border_color(theme::red().opacity(0.4))
+                        .text_xs()
                         .text_color(theme::red())
                         .child(editor.error.clone()),
                 )
@@ -1263,27 +1531,47 @@ impl Workspace {
             .child(fields)
             .child(
                 div()
-                    .p_5()
+                    .p_4()
                     .flex()
-                    .gap_3()
+                    .items_center()
+                    .gap_2()
                     .border_t_1()
                     .border_color(theme::border())
+                    .when(saved, |row| {
+                        row.child(
+                            danger_icon_button(
+                                "delete-host",
+                                AppIcon::Trash2,
+                                tr_code(lang, "common.delete"),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirmation = Some(Confirmation::DeleteHost(id.clone()));
+                                cx.notify();
+                            })),
+                        )
+                    })
                     .child(
-                        button("save-host", tr_code(lang, "common.save")).on_click(cx.listener(
-                            |this, _, window, cx| this.save_host(false, window, cx),
-                        )),
+                        icon_button("save-host", AppIcon::Save, tr_code(lang, "common.save"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_host(false, window, cx)
+                            })),
                     )
                     .child(
-                        primary("save-connect-host", "Save & connect")
-                            .flex_1()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.save_host(true, window, cx)
-                            })),
+                        primary_icon_button(
+                            "save-connect-host",
+                            AppIcon::Plug,
+                            tr_code(lang, "host.save_and_connect"),
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_host(true, window, cx)
+                        })),
                     ),
             )
     }
 
-    pub fn render_hosts(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub fn render_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let lang = self.lang();
         let query = self.search.read(cx).value().to_string();
         let mut hosts: Vec<Host> = self
             .data
@@ -1304,38 +1592,261 @@ impl Workspace {
                 .cmp(&a.favorite)
                 .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
         });
-        div().flex().size_full()
-            .child(div().flex().flex_col().flex_1().min_w_0().h_full()
-                .child(div().p_7().flex().flex_wrap().items_center().justify_between().gap_4()
-                    .child(section_title("Hosts", "All your connections. One quiet workspace."))
-                    .child(div().flex().gap_2()
-                        .child(button("import-hosts", "Import").on_click(cx.listener(|this, _, _, cx| this.import_workspace(cx))))
-                        .child(button("export-vault", "Export").on_click(cx.listener(|this, _, _, cx| this.export_vault(cx))))
-                        .child(primary("new-host", "+ New host").on_click(cx.listener(|this, _, window, cx| this.open_host_editor(Host::default(), window, cx))))))
-                .child(div().flex().flex_wrap().gap_3().items_center().px_7().pb_5()
-                    .child(div().flex_1().min_w(px(180.)).child(Input::new(&self.search).cleanable(true)))
-                    .child(button("all-hosts", "All hosts").when(self.group_filter.is_none() && !self.favorites_only, |b| b.text_color(theme::accent())).on_click(cx.listener(|this, _, _, cx| { this.group_filter = None; this.favorites_only = false; cx.notify(); })))
-                    .child(button("favorites-filter", "Favorites").when(self.favorites_only, |b| b.text_color(theme::amber())).on_click(cx.listener(|this, _, _, cx| { this.favorites_only = !this.favorites_only; cx.notify(); })))
-                    .child(button("layout-toggle", if self.list_view { "Grid" } else { "List" }).on_click(cx.listener(|this, _, _, cx| { this.list_view = !this.list_view; cx.notify(); }))))
-                .child(div().px_7().pb_4().flex().justify_between().text_xs().text_color(theme::muted())
-                    .child(self.group_filter.clone().unwrap_or_else(|| "ALL CONNECTIONS".into())).child(format!("{} hosts", hosts.len())))
-                .child(div().id("hosts-scroll").overflow_y_scroll().flex_1().min_h_0().px_7().pb_7()
-                    .when(hosts.is_empty(), |body| body.child(div().flex().flex_col().items_center().pt_10().gap_6()
-                        .child(div().size(px(90.)).flex().items_center().justify_center().rounded_2xl().bg(theme::panel()).border_1().border_color(theme::border()).text_3xl().text_color(theme::accent()).child(">_"))
-                        .child(empty(if self.data.hosts.is_empty() { "Your next connection starts here" } else { "No matching hosts" }, "Save a host or import an OpenSSH config. Credentials stay on your computer; AI actions remain under your control."))
-                        .child(button("empty-local", "Open a local terminal").on_click(cx.listener(|this, _, window, cx| this.connect(None, window, cx))))))
-                    .child(div().flex().flex_wrap().gap_4().children(hosts.into_iter().enumerate().map(|(i, host)| self.host_card(host, i, cx))))))
-            .when_some(self.host_editor.as_ref(), |body, editor| body.child(self.render_host_editor(editor, cx)))
+
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let mut avail = viewport_w - 228.0 - 56.0;
+        if self.host_editor.is_some() {
+            avail -= 420.0;
+        }
+        if self.ai_visible {
+            avail -= 395.0;
+        }
+        let cols: u16 = if avail >= 980.0 {
+            3
+        } else if avail >= 620.0 {
+            2
+        } else {
+            1
+        };
+
+        let group_summary = self
+            .group_filter
+            .as_deref()
+            .map(|g| display_group_name(lang, g).into_owned())
+            .unwrap_or_else(|| tr(lang, "host.all_connections").to_owned());
+
+        div()
+            .flex()
+            .size_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(
+                        div()
+                            .px_7()
+                            .pt_6()
+                            .pb_5()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(page_header(
+                                AppIcon::Server,
+                                tr(lang, "host.title").to_owned(),
+                                tr(lang, "host.subtitle").to_owned(),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        icon_button(
+                                            "import-hosts",
+                                            AppIcon::Download,
+                                            tr(lang, "host.import").to_owned(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.import_workspace(cx)
+                                        })),
+                                    )
+                                    .child(
+                                        icon_button(
+                                            "export-vault",
+                                            AppIcon::Upload,
+                                            tr(lang, "host.export").to_owned(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.export_vault(cx)
+                                        })),
+                                    )
+                                    .child(
+                                        primary_icon_button(
+                                            "new-host",
+                                            AppIcon::Plus,
+                                            tr(lang, "host.add").to_owned(),
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_host_editor(Host::default(), window, cx)
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2p5()
+                            .items_center()
+                            .px_7()
+                            .pb_4()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(220.))
+                                    .child(
+                                        Input::new(&self.search)
+                                            .prefix(
+                                                div()
+                                                    .text_color(theme::muted())
+                                                    .child(icon(AppIcon::Search, 14.)),
+                                            )
+                                            .cleanable(true),
+                                    ),
+                            )
+                            .child(
+                                icon_button(
+                                    "all-hosts",
+                                    AppIcon::Server,
+                                    tr(lang, "host.all_hosts").to_owned(),
+                                )
+                                .when(
+                                    self.group_filter.is_none() && !self.favorites_only,
+                                    |b| {
+                                        b.bg(theme::accent_soft())
+                                            .border_color(theme::accent())
+                                            .text_color(theme::accent())
+                                    },
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.group_filter = None;
+                                    this.favorites_only = false;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                icon_button(
+                                    "favorites-filter",
+                                    if self.favorites_only {
+                                        AppIcon::StarFilled
+                                    } else {
+                                        AppIcon::Star
+                                    },
+                                    tr(lang, "host.favorites_only").to_owned(),
+                                )
+                                .when(self.favorites_only, |b| {
+                                    b.bg(theme::amber_soft())
+                                        .border_color(theme::amber())
+                                        .text_color(theme::amber())
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.favorites_only = !this.favorites_only;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                icon_button(
+                                    "layout-toggle",
+                                    if self.list_view {
+                                        AppIcon::Grid2x2
+                                    } else {
+                                        AppIcon::List
+                                    },
+                                    if self.list_view {
+                                        tr(lang, "host.grid_view").to_owned()
+                                    } else {
+                                        tr(lang, "host.list_view").to_owned()
+                                    },
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.list_view = !this.list_view;
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_7()
+                            .pb_3()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(icon(AppIcon::Folder, 12.))
+                                    .child(group_summary),
+                            )
+                            .child(format!(
+                                "{} {} {}",
+                                tr(lang, "host.total_prefix"),
+                                hosts.len(),
+                                tr(lang, "app.hosts_unit")
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("hosts-scroll")
+                            .overflow_y_scroll()
+                            .flex_1()
+                            .min_h_0()
+                            .px_7()
+                            .pb_7()
+                            .when(hosts.is_empty(), |body| {
+                                body.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .pt_8()
+                                        .gap_4()
+                                        .child(empty_with_icon(
+                                            AppIcon::Terminal,
+                                            if self.data.hosts.is_empty() {
+                                                tr(lang, "host.empty_title").to_owned()
+                                            } else {
+                                                tr(lang, "host.empty_no_match").to_owned()
+                                            },
+                                            tr(lang, "host.empty_detail").to_owned(),
+                                        ))
+                                        .child(
+                                            icon_button(
+                                                "empty-local",
+                                                AppIcon::Terminal,
+                                                tr(lang, "host.open_local_terminal").to_owned(),
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.connect(None, window, cx)
+                                            })),
+                                        ),
+                                )
+                            })
+                            .when(!hosts.is_empty(), |body| {
+                                let cards = hosts
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, host)| self.host_card(host, i, cx));
+                                if self.list_view {
+                                    body.child(div().flex().flex_col().gap_2p5().children(cards))
+                                } else {
+                                    body.child(div().grid().grid_cols(cols).gap_4().children(cards))
+                                }
+                            }),
+                    ),
+            )
+            .when_some(self.host_editor.as_ref(), |body, editor| {
+                body.child(self.render_host_editor(editor, cx))
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        PasswordAction, default_port_for_protocol, host_footer_summary, host_subtitle,
+        PasswordAction, default_port_for_protocol, host_footer_summary,
+        host_footer_summary_for_lang, host_subtitle, host_subtitle_for_lang,
         is_standard_protocol_port, resolve_password_action,
     };
-    use core_model::{Host, HostProtocol, SerialConfig};
+    use core_model::{Host, HostProtocol, SerialConfig, i18n::Lang};
     use std::prelude::v1::test;
 
     #[test]
@@ -1346,6 +1857,11 @@ mod tests {
             ..Host::default()
         };
         assert_eq!(host_subtitle(&host), "default user · bastion.example.test");
+        assert_eq!(
+            host_subtitle_for_lang(&host, Lang::Zh),
+            "默认用户 · bastion.example.test"
+        );
+        assert!(host_footer_summary_for_lang(&host, Lang::Zh).contains("端口 22"));
         assert!(!host_subtitle(&host).starts_with('@'));
 
         let explicit = Host {

@@ -5,7 +5,11 @@ pub mod monitor_ui;
 #[path = "twemoji.rs"]
 pub mod twemoji;
 
-use crate::{theme, widgets::badge};
+use crate::{
+    icons::{AppIcon, icon},
+    theme,
+    widgets::icon_badge,
+};
 use anyhow::{Context as _, Result, bail};
 use core_model::i18n::{Lang, tr};
 use gpui::{prelude::*, *};
@@ -43,6 +47,14 @@ impl TerminalBackend {
             Self::Pty(_) => "SSH / PTY",
             Self::Serial(_) => "Serial",
             Self::Telnet(_) => "Telnet",
+        }
+    }
+
+    pub fn localized_protocol_label(&self, lang: Lang) -> &'static str {
+        match self {
+            Self::Pty(_) => tr(lang, "terminal.proto_ssh_pty"),
+            Self::Serial(_) => tr(lang, "terminal.proto_serial"),
+            Self::Telnet(_) => tr(lang, "terminal.proto_telnet"),
         }
     }
 
@@ -592,7 +604,7 @@ impl TerminalView {
             viewport,
             visible: true,
             finished,
-            lang: Lang::En,
+            lang: Lang::default(),
             twemoji_enabled: true,
             syntax_highlight_enabled: true,
             twemoji_cache: twemoji::TwemojiCache::default(),
@@ -619,6 +631,18 @@ impl TerminalView {
 
     pub fn protocol_label(&self) -> &'static str {
         self.backend.protocol_label()
+    }
+
+    pub fn localized_protocol_label(&self, lang: Lang) -> &'static str {
+        self.backend.localized_protocol_label(lang)
+    }
+
+    pub fn protocol_icon(&self) -> AppIcon {
+        match &self.backend {
+            TerminalBackend::Pty(_) => AppIcon::Terminal,
+            TerminalBackend::Serial(_) => AppIcon::Cpu,
+            TerminalBackend::Telnet(_) => AppIcon::Plug,
+        }
     }
 
     pub fn is_finished(&self) -> bool {
@@ -693,7 +717,11 @@ impl TerminalView {
                 let _ = recorder.write_raw_chunk(&raw);
             }
             recorder.finish()?;
-            self.notice = Some(format!("Session log saved: {}", recorder.path().display()));
+            self.notice = Some(format!(
+                "{}: {}",
+                tr(self.lang, "terminal.log_saved"),
+                recorder.path().display()
+            ));
         }
         Ok(())
     }
@@ -785,7 +813,10 @@ impl TerminalView {
             if !raw.is_empty()
                 && let Err(err) = recorder.write_raw_chunk(&raw)
             {
-                self.error = Some(format!("Session log write failed: {err:#}"));
+                self.error = Some(format!(
+                    "{}: {err:#}",
+                    tr(self.lang, "terminal.log_write_failed")
+                ));
                 self.recorder = None;
                 changed = true;
             }
@@ -857,11 +888,20 @@ impl TerminalView {
     pub fn send(&mut self, bytes: &[u8]) -> Result<()> {
         if self.finished || self.backend.is_finished() {
             self.finished = true;
-            bail!("Terminal process has exited; nothing was sent");
+            bail!(
+                "{}",
+                match self.lang {
+                    Lang::Zh => "终端进程已退出，未发送任何内容",
+                    Lang::En => "Terminal process has exited; nothing was sent",
+                }
+            );
         }
         self.backend.scroll_to_bottom();
         if let Err(error) = self.backend.write(bytes) {
-            self.error = Some(format!("Terminal input failed: {error:#}"));
+            self.error = Some(format!(
+                "{}: {error:#}",
+                tr(self.lang, "terminal.input_failed")
+            ));
             return Err(error);
         }
         self.selection = None;
@@ -878,13 +918,13 @@ impl TerminalView {
     pub fn send_command_line(&mut self, command: &str, cx: &mut Context<Self>) -> Result<()> {
         let trimmed = command.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
-            bail!("Command is empty");
+            bail!("{}", tr(self.lang, "terminal.enter_cmd_first"));
         }
         if trimmed
             .chars()
             .any(|ch| ch.is_control() && ch != '\t')
         {
-            bail!("Command contains disallowed terminal control characters");
+            bail!("{}", tr(self.lang, "terminal.ctrl_chars_err"));
         }
         let payload = format!("{trimmed}\r");
         self.send(payload.as_bytes())?;
@@ -903,14 +943,17 @@ impl TerminalView {
 
     fn send_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         if let Err(error) = self.send(bytes) {
-            self.error = Some(format!("Input not sent: {error:#}"));
+            self.error = Some(format!(
+                "{}: {error:#}",
+                tr(self.lang, "terminal.input_not_sent")
+            ));
         }
         cx.notify();
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.notice = Some("The clipboard contains no text.".into());
+            self.notice = Some(tr(self.lang, "terminal.clipboard_empty").into());
             cx.notify();
             return;
         };
@@ -918,8 +961,8 @@ impl TerminalView {
         match text_input_bytes(&text, self.viewport.bracketed_paste()) {
             Ok(bytes) if !bytes.is_empty() => self.send_input(&bytes, cx),
             Ok(_) => {}
-            Err(error) => {
-                self.notice = Some(error.to_string());
+            Err(_) => {
+                self.notice = Some(tr(self.lang, "terminal.paste_blocked").into());
                 cx.notify();
             }
         }
@@ -940,7 +983,10 @@ impl TerminalView {
             if let Some(dir) = picked {
                 let _ = this.update(cx, |view, cx| {
                     if let Err(err) = view.accept_zmodem_receive(dir, cx) {
-                        view.error = Some(format!("ZMODEM receive failed: {err:#}"));
+                        view.error = Some(format!(
+                            "{}: {err:#}",
+                            tr(view.lang, "zmodem.receive_failed")
+                        ));
                         cx.notify();
                     }
                 });
@@ -957,7 +1003,10 @@ impl TerminalView {
             {
                 let _ = this.update(cx, |view, cx| {
                     if let Err(err) = view.start_zmodem_send(files, cx) {
-                        view.error = Some(format!("ZMODEM send failed: {err:#}"));
+                        view.error = Some(format!(
+                            "{}: {err:#}",
+                            tr(view.lang, "zmodem.send_failed")
+                        ));
                         cx.notify();
                     }
                 });
@@ -969,7 +1018,10 @@ impl TerminalView {
     fn toggle_recording_from_bar(&mut self, cx: &mut Context<Self>) {
         if self.is_recording() {
             if let Err(err) = self.stop_recording() {
-                self.error = Some(format!("Stop recording failed: {err:#}"));
+                self.error = Some(format!(
+                    "{}: {err:#}",
+                    tr(self.lang, "terminal.stop_recording_failed")
+                ));
             }
             cx.notify();
             return;
@@ -995,7 +1047,10 @@ impl TerminalView {
             if let Some(path) = picked {
                 let _ = this.update(cx, |view, cx| {
                     if let Err(err) = view.start_recording(path) {
-                        view.error = Some(format!("Start recording failed: {err:#}"));
+                        view.error = Some(format!(
+                            "{}: {err:#}",
+                            tr(view.lang, "terminal.start_recording_failed")
+                        ));
                     }
                     cx.notify();
                 });
@@ -1018,7 +1073,10 @@ impl TerminalView {
             && self.backend.supports_zmodem()
         {
             if let Err(err) = self.start_zmodem_send(files, cx) {
-                self.error = Some(format!("ZMODEM send failed: {err:#}"));
+                self.error = Some(format!(
+                    "{}: {err:#}",
+                    tr(self.lang, "zmodem.send_failed")
+                ));
                 cx.notify();
             }
             return;
@@ -1028,10 +1086,10 @@ impl TerminalView {
         if let Some(cb) = self.on_files_dropped_cb.clone() {
             cb(files.clone(), window, cx);
         }
-        self.notice = Some(format!(
-            "{} file(s) dropped onto terminal.",
-            files.len()
-        ));
+        self.notice = Some(match self.lang {
+            Lang::Zh => format!("已向终端拖入 {} 个文件。", files.len()),
+            Lang::En => format!("{} file(s) dropped onto terminal.", files.len()),
+        });
         cx.notify();
     }
 
@@ -1051,9 +1109,9 @@ impl TerminalView {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.notice = Some(
                     if self.selection.is_some() {
-                        "Selection copied."
+                        tr(self.lang, "terminal.copied_selection")
                     } else {
-                        "Visible screen copied (not scrollback)."
+                        tr(self.lang, "terminal.copied_screen")
                     }
                     .into(),
                 );
@@ -1107,7 +1165,12 @@ impl TerminalView {
                 self.viewport = self.backend.viewport();
                 self.highlight_cache = None;
             }
-            Err(error) => self.error = Some(format!("Terminal resize failed: {error:#}")),
+            Err(error) => {
+                self.error = Some(format!(
+                    "{}: {error:#}",
+                    tr(self.lang, "terminal.resize_failed")
+                ));
+            }
         }
     }
 
@@ -1320,8 +1383,10 @@ impl TerminalView {
                                         window,
                                         cx,
                                     ) {
-                                        paint_error =
-                                            Some(format!("Terminal drawing failed: {error:#}"));
+                                        paint_error = Some(format!(
+                                            "{}: {error:#}",
+                                            tr(self.lang, "terminal.draw_failed")
+                                        ));
                                     }
                                 },
                             );
@@ -1364,7 +1429,10 @@ impl TerminalView {
                 if let Err(error) =
                     line.paint(cursor_bounds.origin, self.cell_size.height, window, cx)
                 {
-                    paint_error = Some(format!("IME drawing failed: {error:#}"));
+                    paint_error = Some(format!(
+                        "{}: {error:#}",
+                        tr(self.lang, "terminal.ime_draw_failed")
+                    ));
                 }
                 self.ime_line = Some(line);
             }
@@ -1393,35 +1461,51 @@ impl TerminalView {
                 .border_t_1()
                 .border_color(theme::accent())
                 .text_xs()
-                .child(badge("ZMODEM", theme::accent()))
+                .child(icon_badge(AppIcon::Download, "ZMODEM", theme::accent()))
                 .child(div().text_color(theme::text()).child(tr(lang, "zmodem.receive").to_owned()))
                 .child(div().flex_1())
                 .child(
-                    banner_btn("zm-rx-default", "Save to Downloads", true).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            let dir = this
-                                .zmodem_download_dir
-                                .clone()
-                                .unwrap_or_else(default_downloads_dir);
-                            if let Err(err) = this.accept_zmodem_receive(dir, cx) {
-                                this.error = Some(format!("ZMODEM receive failed: {err:#}"));
-                                cx.notify();
-                            }
-                        },
-                    )),
+                    banner_btn(
+                        "zm-rx-default",
+                        AppIcon::Download,
+                        tr(lang, "zmodem.save_downloads").to_owned(),
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let dir = this
+                            .zmodem_download_dir
+                            .clone()
+                            .unwrap_or_else(default_downloads_dir);
+                        if let Err(err) = this.accept_zmodem_receive(dir, cx) {
+                            this.error = Some(format!(
+                                "{}: {err:#}",
+                                tr(this.lang, "zmodem.receive_failed")
+                            ));
+                            cx.notify();
+                        }
+                    })),
                 )
                 .child(
-                    banner_btn("zm-rx-pick", "Choose Folder...", false).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.prompt_zmodem_receive_folder(cx);
-                        },
-                    )),
+                    banner_btn(
+                        "zm-rx-pick",
+                        AppIcon::FolderOpen,
+                        tr(lang, "zmodem.choose_folder").to_owned(),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.prompt_zmodem_receive_folder(cx);
+                    })),
                 )
                 .child(
-                    banner_btn("zm-rx-cancel", tr(lang, "common.cancel").to_owned(), false)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let _ = this.cancel_zmodem(cx);
-                        })),
+                    banner_btn(
+                        "zm-rx-cancel",
+                        AppIcon::Close,
+                        tr(lang, "common.cancel").to_owned(),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.cancel_zmodem(cx);
+                    })),
                 ),
             ZmodemUiState::OfferSend => div()
                 .flex()
@@ -1433,21 +1517,30 @@ impl TerminalView {
                 .border_t_1()
                 .border_color(theme::accent())
                 .text_xs()
-                .child(badge("ZMODEM", theme::accent()))
+                .child(icon_badge(AppIcon::Upload, "ZMODEM", theme::accent()))
                 .child(div().text_color(theme::text()).child(tr(lang, "zmodem.send").to_owned()))
                 .child(div().flex_1())
                 .child(
-                    banner_btn("zm-tx-pick", "Choose Files...", true).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.prompt_zmodem_send_files(cx);
-                        },
-                    )),
+                    banner_btn(
+                        "zm-tx-pick",
+                        AppIcon::Upload,
+                        tr(lang, "zmodem.choose_files").to_owned(),
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.prompt_zmodem_send_files(cx);
+                    })),
                 )
                 .child(
-                    banner_btn("zm-tx-cancel", tr(lang, "common.cancel").to_owned(), false)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let _ = this.cancel_zmodem(cx);
-                        })),
+                    banner_btn(
+                        "zm-tx-cancel",
+                        AppIcon::Close,
+                        tr(lang, "common.cancel").to_owned(),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.cancel_zmodem(cx);
+                    })),
                 ),
             ZmodemUiState::Transferring {
                 direction,
@@ -1455,17 +1548,21 @@ impl TerminalView {
                 transferred_bytes,
                 total_bytes,
             } => {
-                let dir_tag = match direction {
-                    ZmodemDirection::Send => "UPLOAD",
-                    ZmodemDirection::Receive => "DOWNLOAD",
+                let (dir_tag, dir_icon) = match direction {
+                    ZmodemDirection::Send => (tr(lang, "zmodem.dir_upload"), AppIcon::Upload),
+                    ZmodemDirection::Receive => (tr(lang, "zmodem.dir_download"), AppIcon::Download),
                 };
                 let pct = total_bytes
                     .filter(|&t| t > 0)
                     .map(|t| format!(" ({:.0}%)", (*transferred_bytes as f64 / t as f64) * 100.0))
                     .unwrap_or_default();
                 let size_text = match total_bytes {
-                    Some(total) => format!("{transferred_bytes} / {total} B{pct}"),
-                    None => format!("{transferred_bytes} B"),
+                    Some(total) => format!(
+                        "{} / {}{pct}",
+                        monitor_ui::format_bytes(*transferred_bytes),
+                        monitor_ui::format_bytes(*total)
+                    ),
+                    None => monitor_ui::format_bytes(*transferred_bytes),
                 };
                 div()
                     .flex()
@@ -1477,15 +1574,20 @@ impl TerminalView {
                     .border_t_1()
                     .border_color(theme::green())
                     .text_xs()
-                    .child(badge(format!("ZMODEM {dir_tag}"), theme::green()))
-                    .child(div().text_color(theme::text()).child(filename.clone()))
+                    .child(icon_badge(dir_icon, format!("ZMODEM · {dir_tag}"), theme::green()))
+                    .child(div().text_color(theme::text()).truncate().child(filename.clone()))
                     .child(div().text_color(theme::muted()).child(size_text))
                     .child(div().flex_1())
                     .child(
-                        banner_btn("zm-abort", tr(lang, "common.cancel").to_owned(), false)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let _ = this.cancel_zmodem(cx);
-                            })),
+                        banner_btn(
+                            "zm-abort",
+                            AppIcon::Close,
+                            tr(lang, "common.cancel").to_owned(),
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = this.cancel_zmodem(cx);
+                        })),
                     )
             }
             ZmodemUiState::Completed {
@@ -1502,18 +1604,24 @@ impl TerminalView {
                 .border_t_1()
                 .border_color(theme::green())
                 .text_xs()
-                .child(badge("ZMODEM", theme::green()))
-                .child(div().text_color(theme::green()).child(format!(
-                    "{}: {filename} ({transferred_bytes} B)",
-                    tr(lang, "zmodem.completed")
+                .child(icon_badge(AppIcon::CircleCheck, "ZMODEM", theme::green()))
+                .child(div().text_color(theme::green()).truncate().child(format!(
+                    "{}: {filename} ({})",
+                    tr(lang, "zmodem.completed"),
+                    monitor_ui::format_bytes(*transferred_bytes)
                 )))
                 .child(div().flex_1())
                 .child(
-                    banner_btn("zm-done-dismiss", tr(lang, "common.close").to_owned(), false)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.zmodem_state = None;
-                            cx.notify();
-                        })),
+                    banner_btn(
+                        "zm-done-dismiss",
+                        AppIcon::Close,
+                        tr(lang, "common.close").to_owned(),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.zmodem_state = None;
+                        cx.notify();
+                    })),
                 ),
             ZmodemUiState::Failed { error, .. } => div()
                 .flex()
@@ -1525,19 +1633,25 @@ impl TerminalView {
                 .border_t_1()
                 .border_color(theme::red())
                 .text_xs()
-                .child(badge("ZMODEM", theme::red()))
+                .child(icon_badge(AppIcon::CircleX, "ZMODEM", theme::red()))
                 .child(
                     div()
                         .text_color(theme::red())
+                        .truncate()
                         .child(format!("{}: {error}", tr(lang, "zmodem.failed"))),
                 )
                 .child(div().flex_1())
                 .child(
-                    banner_btn("zm-fail-dismiss", tr(lang, "common.close").to_owned(), false)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.zmodem_state = None;
-                            cx.notify();
-                        })),
+                    banner_btn(
+                        "zm-fail-dismiss",
+                        AppIcon::Close,
+                        tr(lang, "common.close").to_owned(),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.zmodem_state = None;
+                        cx.notify();
+                    })),
                 ),
         };
         Some(banner)
@@ -1546,13 +1660,18 @@ impl TerminalView {
 
 fn banner_btn(
     id: impl Into<ElementId>,
+    kind: AppIcon,
     label: impl Into<SharedString>,
     accent: bool,
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .px_2()
-        .py_0p5()
+        .h(px(26.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2p5()
         .rounded_md()
         .border_1()
         .border_color(if accent {
@@ -1570,39 +1689,9 @@ fn banner_btn(
         } else {
             theme::text()
         })
+        .whitespace_nowrap()
         .cursor_pointer()
-        .child(label.into())
-}
-
-fn status_pill(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    active: bool,
-    active_color: Hsla,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px_2()
-        .py_0p5()
-        .rounded_md()
-        .border_1()
-        .border_color(if active {
-            active_color
-        } else {
-            theme::border()
-        })
-        .bg(if active {
-            active_color.opacity(0.16)
-        } else {
-            theme::panel()
-        })
-        .text_color(if active {
-            active_color
-        } else {
-            theme::muted()
-        })
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::elevated()))
+        .child(icon(kind, 12.))
         .child(label.into())
 }
 
@@ -1629,27 +1718,20 @@ impl Render for TerminalView {
         }
         let layout_view = cx.entity();
         let paint_view = cx.entity();
+        let lang = self.lang;
         let (status, status_color) = if let Some(error) = &self.error {
             (error.clone(), theme::red())
         } else if self.finished {
-            (
-                "Process exited — review terminal output for the exit reason.".into(),
-                theme::amber(),
-            )
+            (tr(lang, "terminal.status_exited").to_owned(), theme::amber())
         } else if let Some(notice) = &self.notice {
             (notice.clone(), theme::amber())
         } else {
-            (
-                "Process running · connection/authentication not verified".into(),
-                theme::muted(),
-            )
+            (tr(lang, "terminal.status_running").to_owned(), theme::muted())
         };
         let zmodem_banner = self.render_zmodem_banner(cx);
         let recording = self.is_recording();
-        let twemoji_on = self.twemoji_enabled;
-        let highlight_on = self.syntax_highlight_enabled;
-        let lang = self.lang;
-        let protocol = self.backend.protocol_label();
+        let protocol = self.localized_protocol_label(lang);
+        let proto_icon = self.protocol_icon();
 
         div()
             .id("terminal")
@@ -1700,56 +1782,32 @@ impl Render for TerminalView {
             .when_some(zmodem_banner, |el, banner| el.child(banner))
             .child(
                 div()
+                    .h(px(28.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_2()
-                    .py_1()
+                    .px_3()
+                    .bg(theme::sidebar())
                     .border_t_1()
                     .border_color(theme::border())
                     .text_xs()
-                    .child(badge(protocol, theme::muted()))
+                    .child(icon_badge(proto_icon, protocol, theme::muted()))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
+                            .truncate()
                             .text_color(status_color)
                             .child(status),
                     )
-                    .child(
-                        status_pill(
-                            "term-toggle-record",
-                            if recording {
-                                format!("● {}", tr(lang, "terminal.recording_active"))
-                            } else {
-                                "REC".into()
-                            },
-                            recording,
+                    .when(recording, |bar| {
+                        bar.child(icon_badge(
+                            AppIcon::CircleDot,
+                            tr(lang, "terminal.recording_active").to_owned(),
                             theme::red(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_recording_from_bar(cx);
-                        })),
-                    )
-                    .child(
-                        status_pill("term-toggle-twemoji", "Emoji", twemoji_on, theme::accent())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_twemoji_enabled(!this.twemoji_enabled, cx);
-                            })),
-                    )
-                    .child(
-                        status_pill(
-                            "term-toggle-highlight",
-                            "Highlight",
-                            highlight_on,
-                            theme::green(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_syntax_highlight_enabled(!this.syntax_highlight_enabled, cx);
-                        })),
-                    ),
+                        ))
+                    }),
             )
     }
 }
@@ -1817,8 +1875,8 @@ impl EntityInputHandler for TerminalView {
         match text_input_bytes(&committed, false) {
             Ok(bytes) if !bytes.is_empty() => self.send_input(&bytes, cx),
             Ok(_) => cx.notify(),
-            Err(error) => {
-                self.notice = Some(error.to_string());
+            Err(_) => {
+                self.notice = Some(tr(self.lang, "terminal.paste_blocked").into());
                 cx.notify();
             }
         }
@@ -1832,11 +1890,11 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Err(error) = text_input_bytes(text, false) {
+        if text_input_bytes(text, false).is_err() {
             self.preedit.clear();
             self.ime_selection = 0..0;
             self.ime_line = None;
-            self.notice = Some(error.to_string());
+            self.notice = Some(tr(self.lang, "terminal.paste_blocked").into());
             cx.notify();
             return;
         }
