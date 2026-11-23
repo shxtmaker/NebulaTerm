@@ -1,0 +1,600 @@
+use crate::{shell::Workspace, theme, widgets::*};
+use core_model::{Host, i18n::tr_code};
+use gpui::{prelude::*, *};
+use gpui_component::input::{Input, InputState};
+use ssh_transport::SftpClient;
+use std::sync::{
+    Arc, Once,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub const MAX_EDITOR_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingEditorAction {
+    Close,
+    Reload,
+}
+
+pub struct RemoteFileEditor {
+    pub host: Host,
+    pub remote_path: String,
+    pub file_name: String,
+    pub content: Entity<InputState>,
+    pub saved_content: String,
+    pub byte_size: usize,
+    pub line_ending: &'static str,
+    pub loading: bool,
+    pub saving: bool,
+    pub pending_confirm: Option<PendingEditorAction>,
+    pub error: Option<String>,
+    pub status: String,
+    pub request_id: u64,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl RemoteFileEditor {
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        !self.loading && self.content.read(cx).value().as_ref() != self.saved_content
+    }
+
+    pub fn line_count(&self, cx: &App) -> usize {
+        let text = self.content.read(cx).value();
+        if text.is_empty() {
+            1
+        } else {
+            text.as_ref().lines().count().max(1)
+        }
+    }
+}
+
+pub fn detect_line_ending(text: &str) -> &'static str {
+    if text.contains("\r\n") {
+        "CRLF"
+    } else {
+        "LF"
+    }
+}
+
+pub fn editor_language_for_path(path: &str) -> &'static str {
+    if path.to_ascii_lowercase().ends_with(".json") {
+        "json"
+    } else {
+        "text"
+    }
+}
+
+pub fn format_byte_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn remote_file_name(path: &str) -> String {
+    path.rsplit('/')
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(path)
+        .to_owned()
+}
+
+/// 为纯文本文件注册无高亮规则的 `"text"` 语言，保留行号槽与基本编辑能力而不触发 JSON 报错着色。
+fn ensure_plain_text_language_registered() {
+    use gpui_component::highlighter::{LanguageConfig, LanguageRegistry};
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let registry = LanguageRegistry::singleton();
+        if let Some(json) = registry.language("json") {
+            registry.register(
+                "text",
+                &LanguageConfig::new("text", json.language, vec![], "", "", ""),
+            );
+        }
+    });
+}
+
+impl Workspace {
+    /// 打开远端文本文件编辑器，并在后台线程通过 SFTP 读取文件内容。
+    pub fn open_remote_file_editor(
+        &mut self,
+        host: Host,
+        remote_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = &self.files.editor {
+            if existing.is_dirty(cx) {
+                self.message(
+                    tr_code(&self.data.preferences.language, "files.unsaved_changes"),
+                    true,
+                    cx,
+                );
+                return;
+            }
+            if let Some(cancel) = &existing.cancel {
+                cancel.store(true, Ordering::Release);
+            }
+        }
+
+        ensure_plain_text_language_registered();
+        let lang = editor_language_for_path(&remote_path);
+        let file_name = remote_file_name(&remote_path);
+        let content = cx.new(|cx| {
+            InputState::new(window, cx)
+                .code_editor(lang)
+                .line_number(true)
+                .soft_wrap(false)
+                .placeholder("Loading remote file...")
+        });
+        cx.observe(&content, |_, _, cx| cx.notify()).detach();
+
+        self.files.editor_seq = self.files.editor_seq.wrapping_add(1);
+        let request_id = self.files.editor_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.files.editor = Some(RemoteFileEditor {
+            host: host.clone(),
+            remote_path: remote_path.clone(),
+            file_name,
+            content,
+            saved_content: String::new(),
+            byte_size: 0,
+            line_ending: "LF",
+            loading: true,
+            saving: false,
+            pending_confirm: None,
+            error: None,
+            status: format!("Loading {remote_path}..."),
+            request_id,
+            cancel: Some(cancel.clone()),
+        });
+        cx.notify();
+
+        self.fetch_remote_editor_content(host, remote_path, request_id, cancel, window, cx);
+    }
+
+    fn fetch_remote_editor_content(
+        &mut self,
+        host: Host,
+        remote_path: String,
+        request_id: u64,
+        cancel: Arc<AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let askpass = match self.host_askpass(&host) {
+            Ok(secret) => secret,
+            Err(error) => {
+                if let Some(editor) = &mut self.files.editor
+                    && editor.request_id == request_id
+                {
+                    editor.loading = false;
+                    editor.error = Some(format!("{error:#}"));
+                    editor.status = "Failed to load saved credentials.".into();
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let options = self.transport_options();
+        let host_id = host.id.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let client = SftpClient::new(host, options)
+                        .with_optional_askpass(askpass)
+                        .cancellable(cancel);
+                    client.read_text_file(&remote_path, MAX_EDITOR_FILE_BYTES)
+                })
+                .await;
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(editor) = &mut this.files.editor else {
+                    return;
+                };
+                if editor.request_id != request_id {
+                    return;
+                }
+                editor.loading = false;
+                editor.cancel = None;
+                let remote_path = editor.remote_path.clone();
+                match result {
+                    Ok(text) => {
+                        editor.byte_size = text.len();
+                        editor.line_ending = detect_line_ending(&text);
+                        editor.saved_content = text.clone();
+                        editor.error = None;
+                        editor.pending_confirm = None;
+                        editor.status = format!("Loaded {remote_path}");
+                        let content_entity = editor.content.clone();
+                        content_entity.update(cx, |state, cx| {
+                            state.set_value(text, window, cx);
+                        });
+                        this.record(Some(host_id), "sftp.edit_open", &remote_path, "loaded");
+                    }
+                    Err(error) => {
+                        let msg = format!("{error:#}");
+                        editor.error = Some(msg.clone());
+                        editor.status = format!("Load failed: {msg}");
+                        this.record(Some(host_id), "sftp.edit_open", &remote_path, "failed");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn reload_remote_file_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &self.files.editor else {
+            return;
+        };
+        if editor.loading || editor.saving {
+            return;
+        }
+        if editor.is_dirty(cx) && editor.pending_confirm != Some(PendingEditorAction::Reload) {
+            if let Some(editor) = &mut self.files.editor {
+                editor.pending_confirm = Some(PendingEditorAction::Reload);
+            }
+            cx.notify();
+            return;
+        }
+        self.execute_reload_remote_file_editor(window, cx);
+    }
+
+    fn execute_reload_remote_file_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.files.editor_seq = self.files.editor_seq.wrapping_add(1);
+        let request_id = self.files.editor_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (host, remote_path) = {
+            let Some(editor) = &mut self.files.editor else {
+                return;
+            };
+            if let Some(prev_cancel) = editor.cancel.take() {
+                prev_cancel.store(true, Ordering::Release);
+            }
+            editor.loading = true;
+            editor.pending_confirm = None;
+            editor.error = None;
+            editor.request_id = request_id;
+            editor.cancel = Some(cancel.clone());
+            editor.status = format!("Reloading {}...", editor.remote_path);
+            (editor.host.clone(), editor.remote_path.clone())
+        };
+        cx.notify();
+        self.fetch_remote_editor_content(host, remote_path, request_id, cancel, window, cx);
+    }
+
+    pub fn save_remote_file_editor(&mut self, cx: &mut Context<Self>) {
+        let (host, remote_path, text, request_id) = {
+            let Some(editor) = &mut self.files.editor else {
+                return;
+            };
+            if editor.loading || editor.saving {
+                return;
+            }
+            let text = editor.content.read(cx).value().to_string();
+            editor.saving = true;
+            editor.pending_confirm = None;
+            editor.error = None;
+            editor.status = format!("Saving {}...", editor.remote_path);
+            (
+                editor.host.clone(),
+                editor.remote_path.clone(),
+                text,
+                editor.request_id,
+            )
+        };
+        cx.notify();
+
+        let askpass = match self.host_askpass(&host) {
+            Ok(secret) => secret,
+            Err(error) => {
+                if let Some(editor) = &mut self.files.editor
+                    && editor.request_id == request_id
+                {
+                    editor.saving = false;
+                    editor.error = Some(format!("{error:#}"));
+                    editor.status = "Failed to load saved credentials.".into();
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let options = self.transport_options();
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(editor) = &mut self.files.editor {
+            editor.cancel = Some(cancel.clone());
+        }
+        let host_id = host.id.clone();
+
+        cx.spawn(async move |this, cx| {
+            let saved_text = text.clone();
+            let path_for_task = remote_path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let client = SftpClient::new(host, options)
+                        .with_optional_askpass(askpass)
+                        .cancellable(cancel);
+                    client.write_text_file(&path_for_task, &text)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                let Some(editor) = &mut this.files.editor else {
+                    return;
+                };
+                if editor.request_id != request_id {
+                    return;
+                }
+                editor.saving = false;
+                editor.cancel = None;
+                let remote_path = editor.remote_path.clone();
+                let host = editor.host.clone();
+                match result {
+                    Ok(()) => {
+                        editor.byte_size = saved_text.len();
+                        editor.line_ending = detect_line_ending(&saved_text);
+                        editor.saved_content = saved_text;
+                        editor.error = None;
+                        editor.status = format!("Saved {remote_path}");
+                        this.record(Some(host_id), "sftp.edit_save", &remote_path, "saved");
+                        this.refresh_current_remote_if_matching(&host, &remote_path, cx);
+                    }
+                    Err(error) => {
+                        let msg = format!("{error:#}");
+                        editor.error = Some(msg.clone());
+                        editor.status = format!("Save failed: {msg}");
+                        this.record(Some(host_id), "sftp.edit_save", &remote_path, "failed");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn request_close_remote_file_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.files.editor else {
+            return;
+        };
+        if editor.is_dirty(cx) {
+            editor.pending_confirm = Some(PendingEditorAction::Close);
+            cx.notify();
+            return;
+        }
+        self.force_close_remote_file_editor(cx);
+    }
+
+    pub fn force_close_remote_file_editor(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.files.editor.take()
+            && let Some(cancel) = editor.cancel
+        {
+            cancel.store(true, Ordering::Release);
+        }
+        cx.notify();
+    }
+
+    pub fn render_remote_file_editor(
+        &self,
+        editor: &RemoteFileEditor,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let lang = &self.data.preferences.language;
+        let dirty = editor.is_dirty(cx);
+        let line_count = editor.line_count(cx);
+        let title = if dirty {
+            format!("{} *", editor.file_name)
+        } else {
+            editor.file_name.clone()
+        };
+        let save_label = tr_code(lang, "files.save_file");
+        let reload_label = tr_code(lang, "common.refresh");
+        let close_label = tr_code(lang, "common.close");
+        let unsaved_label = tr_code(lang, "files.unsaved_changes");
+        let busy = editor.loading || editor.saving;
+
+        div()
+            .id("remote-editor-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x000000a8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(1080.))
+                    .h_full()
+                    .max_h(px(780.))
+                    .flex()
+                    .flex_col()
+                    .bg(theme::panel())
+                    .border_1()
+                    .border_color(theme::border())
+                    .rounded_xl()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_5()
+                            .py_3()
+                            .bg(theme::sidebar())
+                            .border_b_1()
+                            .border_color(theme::border())
+                            .child(badge("EDIT", theme::accent()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .truncate()
+                                                    .child(title),
+                                            )
+                                            .when(dirty, |row| {
+                                                row.child(badge(unsaved_label, theme::amber()))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::muted())
+                                            .truncate()
+                                            .child(format!(
+                                                "{} · {}",
+                                                editor.host.label, editor.remote_path
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                button("editor-reload", reload_label)
+                                    .when(busy, |b| b.text_color(theme::muted()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reload_remote_file_editor(window, cx);
+                                    })),
+                            )
+                            .child(
+                                primary("editor-save", save_label)
+                                    .when(busy, |b| b.bg(theme::elevated()).border_color(theme::border()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_remote_file_editor(cx);
+                                    })),
+                            )
+                            .child(
+                                button("editor-close", close_label).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.request_close_remote_file_editor(cx);
+                                    },
+                                )),
+                            ),
+                    )
+                    .when_some(editor.pending_confirm, |body, pending| {
+                        let prompt = match pending {
+                            PendingEditorAction::Close => {
+                                "You have unsaved changes. Discard changes and close the editor?"
+                            }
+                            PendingEditorAction::Reload => {
+                                "You have unsaved changes. Discard local edits and reload from server?"
+                            }
+                        };
+                        let confirm_text = match pending {
+                            PendingEditorAction::Close => "Discard & Close",
+                            PendingEditorAction::Reload => "Discard & Reload",
+                        };
+                        body.child(
+                            div()
+                                .px_5()
+                                .py_3()
+                                .bg(theme::elevated())
+                                .border_b_1()
+                                .border_color(theme::amber())
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(div().flex_1().text_sm().text_color(theme::amber()).child(prompt))
+                                .child(button("editor-confirm-cancel", "Keep editing").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(editor) = &mut this.files.editor {
+                                            editor.pending_confirm = None;
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(
+                                    button("editor-confirm-discard", confirm_text)
+                                        .text_color(theme::red())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            match pending {
+                                                PendingEditorAction::Close => {
+                                                    this.force_close_remote_file_editor(cx);
+                                                }
+                                                PendingEditorAction::Reload => {
+                                                    this.execute_reload_remote_file_editor(window, cx);
+                                                }
+                                            }
+                                        })),
+                                ),
+                        )
+                    })
+                    .when_some(editor.error.as_ref(), |body, err| {
+                        body.child(
+                            div()
+                                .px_5()
+                                .py_2()
+                                .bg(theme::elevated())
+                                .border_b_1()
+                                .border_color(theme::red())
+                                .text_xs()
+                                .text_color(theme::red())
+                                .child(err.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .p_3()
+                            .bg(theme::background())
+                            .child(Input::new(&editor.content).h_full()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .px_5()
+                            .py_2()
+                            .bg(theme::sidebar())
+                            .border_t_1()
+                            .border_color(theme::border())
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .child("UTF-8")
+                            .child(editor.line_ending)
+                            .child(format_byte_size(editor.byte_size))
+                            .child(format!("{line_count} lines"))
+                            .child(div().flex_1().truncate().child(editor.status.clone())),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_line_ending, editor_language_for_path, format_byte_size};
+    use std::prelude::v1::test;
+
+    #[test]
+    fn detects_line_endings_and_language() {
+        assert_eq!(detect_line_ending("a\nb\n"), "LF");
+        assert_eq!(detect_line_ending("a\r\nb\r\n"), "CRLF");
+        assert_eq!(editor_language_for_path("/etc/app/config.json"), "json");
+        assert_eq!(editor_language_for_path("/etc/nginx/nginx.conf"), "text");
+    }
+
+    #[test]
+    fn formats_byte_sizes_human_readably() {
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(2048), "2.0 KiB");
+        assert_eq!(format_byte_size(1_572_864), "1.50 MiB");
+    }
+}

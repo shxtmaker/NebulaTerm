@@ -1,7 +1,11 @@
+#[path = "editor.rs"]
+pub mod editor;
+
 use crate::{shell::Workspace, theme, widgets::*};
+use core_model::i18n::tr_code;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputState};
-use ssh_transport::{RemoteEntry, SftpClient};
+use ssh_transport::{AskpassSecret, RemoteEntry, SftpClient};
 use std::{
     path::PathBuf,
     sync::{
@@ -105,11 +109,13 @@ impl JobStatus {
     }
 }
 
+type SftpRunFn = Box<dyn FnOnce(&SftpClient) -> anyhow::Result<()> + Send>;
+
 enum JobAction {
     List,
     Transfer {
         changes_remote: bool,
-        run: Box<dyn FnOnce(&SftpClient) -> anyhow::Result<()> + Send>,
+        run: SftpRunFn,
     },
 }
 
@@ -145,6 +151,8 @@ pub struct FilesState {
     rx: Option<Receiver<JobResult>>,
     queue: Vec<TransferJob>,
     next_job: u64,
+    pub editor: Option<editor::RemoteFileEditor>,
+    pub(crate) editor_seq: u64,
 }
 
 impl FilesState {
@@ -157,8 +165,9 @@ impl FilesState {
             host_id: None, remote_path: input(".", "Remote directory", window, cx), local_path,
             local_entries: Vec::new(), remote_entries: Vec::new(), selected_local: None, selected_remote: None,
             name: input("", "New name", window, cx), loaded_remote_path: String::new(), loaded_host: None,
-            status: "Select a host and open a directory. SFTP uses verified host keys and key/agent authentication.".into(), rx: None,
+            status: "Select an SSH host and open a directory. SFTP uses verified host keys and key, agent, or saved password authentication.".into(), rx: None,
             queue: Vec::new(), next_job: 0,
+            editor: None, editor_seq: 0,
         };
         if let Err(error) = state.refresh_local() {
             state.status = error.to_string();
@@ -191,6 +200,54 @@ impl FilesState {
 
 fn remote_join(parent: &str, name: &str) -> String {
     format!("{}/{}", parent.trim_end_matches('/'), name)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DroppedUploadPlan {
+    local_path: PathBuf,
+    name: String,
+    is_dir: bool,
+    remote_target: String,
+}
+
+fn plan_dropped_uploads(paths: &[PathBuf], remote_dir: &str) -> Vec<DroppedUploadPlan> {
+    let mut plans = Vec::new();
+    for path in paths {
+        let Some(name) = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty() && !n.contains(['/', '\\', '\n', '\r', '\0']))
+        else {
+            continue;
+        };
+        if path.is_dir() {
+            plans.push(DroppedUploadPlan {
+                local_path: path.clone(),
+                name,
+                is_dir: true,
+                remote_target: remote_dir.to_owned(),
+            });
+        } else if path.is_file() {
+            let remote_target = remote_join(remote_dir, &name);
+            plans.push(DroppedUploadPlan {
+                local_path: path.clone(),
+                name,
+                is_dir: false,
+                remote_target,
+            });
+        }
+    }
+    plans
+}
+
+pub(crate) fn load_host_askpass(
+    store: &workspace_store::Store,
+    host_id: &str,
+) -> anyhow::Result<Option<AskpassSecret>> {
+    match store.load_host_password(host_id)? {
+        Some(pw) if !pw.is_empty() => Ok(Some(AskpassSecret::new(pw)?)),
+        _ => Ok(None),
+    }
 }
 
 fn is_cancelled_error(error: &anyhow::Error) -> bool {
@@ -393,11 +450,11 @@ fn sync_sftp_host_state(
         }
     }
     let mut removed_selected = false;
-    if let Some(selected_id) = host_id.as_ref() {
-        if !hosts.iter().any(|host| &host.id == selected_id) {
-            *host_id = None;
-            removed_selected = true;
-        }
+    if let Some(selected_id) = host_id.as_ref()
+        && !hosts.iter().any(|host| &host.id == selected_id)
+    {
+        *host_id = None;
+        removed_selected = true;
     }
     for job in queue.iter_mut() {
         if job.status == JobStatus::Queued && !hosts.iter().any(|host| host.id == job.host.id) {
@@ -414,6 +471,24 @@ fn sync_sftp_host_state(
 }
 
 impl Workspace {
+    pub fn host_askpass(&self, host: &core_model::Host) -> anyhow::Result<Option<AskpassSecret>> {
+        load_host_askpass(&self.store, &host.id)
+    }
+
+    pub(crate) fn refresh_current_remote_if_matching(
+        &mut self,
+        host: &core_model::Host,
+        saved_remote_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let matches = self.files.loaded_host.as_ref() == Some(&SftpHostBinding::from_host(host))
+            && !self.files.loaded_remote_path.is_empty()
+            && saved_remote_path.starts_with(&self.files.loaded_remote_path);
+        if matches && !self.running_job() {
+            self.run_sftp_list(cx);
+        }
+    }
+
     pub fn sync_sftp_host_config(&mut self) {
         sync_sftp_host_state(
             &self.data.hosts,
@@ -447,12 +522,10 @@ impl Workspace {
                 },
                 result,
             );
-            if refresh_local {
-                if let Err(error) = self.files.refresh_local() {
-                    self.files
-                        .status
-                        .push_str(&format!(" · Local refresh failed: {error}"));
-                }
+            if refresh_local && let Err(error) = self.files.refresh_local() {
+                self.files
+                    .status
+                    .push_str(&format!(" · Local refresh failed: {error}"));
             }
             self.record(Some(host_id), "sftp", &operation, audit_outcome);
             self.sync_sftp_host_config();
@@ -480,20 +553,34 @@ impl Workspace {
         else {
             return;
         };
-        job.status = JobStatus::Running;
         let job_id = job.id;
         let cancel = job.cancel.clone();
         let operation = job.label.clone();
         let host = job.host.clone();
         let host_binding = SftpHostBinding::from_host(&host);
         let path = job.path.clone();
+        let askpass = match load_host_askpass(&self.store, &host.id) {
+            Ok(secret) => secret,
+            Err(error) => {
+                job.status = JobStatus::Failed;
+                job.detail = format!("Failed to load saved password: {error:#}");
+                self.files.status = format!("{operation} failed: {error:#}");
+                self.record(Some(host.id), "sftp", &operation, "failed");
+                self.pump_queue(cx);
+                cx.notify();
+                return;
+            }
+        };
+        job.status = JobStatus::Running;
         let action = job.action.take().unwrap_or(JobAction::List);
         let (tx, rx) = mpsc::channel();
         self.files.rx = Some(rx);
         self.files.status = format!("{operation} · {} · working...", host.label);
         let options = self.transport_options();
         std::thread::spawn(move || {
-            let client = SftpClient::new(host, options).cancellable(cancel.clone());
+            let client = SftpClient::new(host, options)
+                .with_optional_askpass(askpass)
+                .cancellable(cancel.clone());
             let outcome = match action {
                 JobAction::List => SftpJobOutcome::List(client.list(&path)),
                 JobAction::Transfer {
@@ -620,6 +707,7 @@ impl Workspace {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn confirm_transfer(
         &mut self,
         target: SftpTarget,
@@ -867,12 +955,53 @@ impl Workspace {
         .detach();
     }
 
+    fn handle_external_drop(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let Some(target) = self.remote_ready(cx) else {
+            return;
+        };
+        let plans = plan_dropped_uploads(paths, &target.path);
+        if plans.is_empty() {
+            self.message("No valid local files or folders were dropped.", true, cx);
+            return;
+        }
+        let count = plans.len();
+        for plan in plans {
+            let local_path = plan.local_path;
+            let remote_target = plan.remote_target;
+            if plan.is_dir {
+                self.run_sftp(
+                    format!("Upload folder {}", plan.name),
+                    true,
+                    move |client| client.upload_dir_into(&local_path, &remote_target),
+                    cx,
+                );
+            } else {
+                self.run_sftp(
+                    format!("Upload {}", plan.name),
+                    true,
+                    move |client| client.upload(&local_path, &remote_target),
+                    cx,
+                );
+            }
+        }
+        self.files.status = format!("Queued {count} dropped item(s) for upload to {}", target.path);
+        cx.notify();
+    }
+
     pub fn render_files(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Div {
         self.sync_sftp_host_config();
-        div().flex().flex_col().size_full()
+        let lang = &self.data.preferences.language;
+        let sftp_hosts: Vec<_> = self
+            .data
+            .hosts
+            .iter()
+            .filter(|host| host.protocol.supports_sftp())
+            .cloned()
+            .collect();
+        div().relative().flex().flex_col().size_full()
             .child(div().p_6().child(section_title("SFTP", "Move files between your computer and your infrastructure.")))
             .child(div().px_6().pb_4().flex().flex_wrap().gap_2()
-                .children(self.data.hosts.iter().enumerate().map(|(index, host)| {
+                .children(sftp_hosts.iter().enumerate().map(|(index, host)| {
                     let id = host.id.clone();
                     button(("sftp-host", index), host.label.clone()).when(self.files.host_id.as_ref() == Some(&host.id), |b| b.border_color(theme::accent()).text_color(theme::accent()))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -886,7 +1015,7 @@ impl Workspace {
                             }
                         }))
                 })))
-            .when(self.data.hosts.is_empty(), |body| body.child(empty("No saved hosts", "Add a host in Vaults first. Connect once in the terminal to verify its fingerprint before using SFTP.")))
+            .when(sftp_hosts.is_empty(), |body| body.child(empty("No SSH hosts", "Add an SSH host in Vaults first. SFTP and remote editing require SSH hosts.")))
             .child(div().flex().flex_1().min_h_0().border_t_1().border_color(theme::border())
                 .child(div().w(relative(0.5)).flex().flex_col().min_w_0()
                     .child(div().p_4().flex().flex_col().gap_3().border_b_1().border_color(theme::border())
@@ -909,9 +1038,15 @@ impl Workspace {
                             }))))
                             .on_click(cx.listener(move |this, _, _, cx| { this.files.selected_local = Some(index); cx.notify(); }))
                     }))))
-                .child(div().w(relative(0.5)).flex().flex_col().min_w_0().border_l_1().border_color(theme::border())
+                .child(div().id("remote-drop-zone").w(relative(0.5)).flex().flex_col().min_w_0().border_l_1().border_color(theme::border())
+                    .drag_over::<ExternalPaths>(|style, _, _, _| style.border_2().border_color(theme::accent()).bg(theme::elevated()))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        this.handle_external_drop(paths.paths(), cx);
+                    }))
                     .child(div().p_4().flex().flex_col().gap_3().border_b_1().border_color(theme::border())
-                        .child(badge("REMOTE", theme::accent()))
+                        .child(div().flex().items_center().justify_between().gap_2()
+                            .child(badge("REMOTE", theme::accent()))
+                            .child(div().text_xs().text_color(theme::muted()).child("Drop files here to upload")))
                         .child(div().flex().gap_2().child(div().flex_1().child(Input::new(&self.files.remote_path))).child(primary("remote-go", "Go").on_click(cx.listener(|this, _, _, cx| this.run_sftp_list(cx))))))
                     .child(button("remote-parent", "↑ Parent directory").on_click(cx.listener(|this, _, window, cx| {
                         if this.running_job() { return; }
@@ -922,11 +1057,19 @@ impl Workspace {
                     })))
                     .child(div().id("remote-files-scroll").overflow_y_scroll().flex_1().min_h_0().children(self.files.remote_entries.iter().enumerate().map(|(index, entry)| {
                         let path = remote_join(&self.files.loaded_remote_path, &entry.name);
+                        let edit_path = path.clone();
+                        let edit_label = tr_code(lang, "common.edit").to_owned();
                         div().id(("remote-file", index)).flex().items_center().gap_2().p_3().cursor_pointer()
                             .bg(if self.files.selected_remote == Some(index) { theme::elevated() } else { theme::background() }).hover(|s| s.bg(theme::panel()))
                             .child(div().text_color(if entry.is_dir { theme::accent() } else { theme::muted() }).child(if entry.is_dir { "□" } else { "·" }))
                             .child(div().flex_1().truncate().child(entry.name.clone()))
                             .child(div().text_xs().text_color(theme::muted()).child(entry.size.map(|size| format!("{size} B")).unwrap_or_default()))
+                            .when(!entry.is_dir, |body| body.child(button(("remote-edit", index), edit_label).on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(target) = this.remote_ready(cx) {
+                                    this.open_remote_file_editor(target.host, edit_path.clone(), window, cx);
+                                }
+                            }))))
                             .when(entry.is_dir, |body| body.child(button(("remote-open", index), "Open").on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation(); if this.running_job() { return; }
                                 this.files.remote_path.update(cx, |state, cx| state.set_value(path.clone(), window, cx)); this.run_sftp_list(cx);
@@ -935,14 +1078,17 @@ impl Workspace {
                     })))))
             .child(div().p_4().flex().flex_col().gap_3().border_t_1().border_color(theme::border())
                 .child(div().flex().flex_wrap().items_center().gap_2()
-                    .child(primary("upload-file", "Upload  →").on_click(cx.listener(|this, _, window, cx| this.upload_file(window, cx))))
-                    .child(button("download-file", "←  Download").on_click(cx.listener(|this, _, window, cx| this.download_file(window, cx))))
+                    .child(primary("upload-file", format!("{}  →", tr_code(lang, "files.upload"))).on_click(cx.listener(|this, _, window, cx| this.upload_file(window, cx))))
+                    .child(button("download-file", format!("←  {}", tr_code(lang, "files.download"))).on_click(cx.listener(|this, _, window, cx| this.download_file(window, cx))))
                     .child(div().w(px(155.)).child(Input::new(&self.files.name)))
-                    .child(button("remote-mkdir", "New folder").on_click(cx.listener(|this, _, window, cx| this.modify_remote(false, false, window, cx))))
-                    .child(button("remote-rename", "Rename").on_click(cx.listener(|this, _, window, cx| this.modify_remote(true, false, window, cx))))
-                    .child(button("remote-delete", "Remove").text_color(theme::red()).on_click(cx.listener(|this, _, window, cx| this.modify_remote(false, true, window, cx)))))
+                    .child(button("remote-mkdir", tr_code(lang, "files.new_folder").to_owned()).on_click(cx.listener(|this, _, window, cx| this.modify_remote(false, false, window, cx))))
+                    .child(button("remote-rename", tr_code(lang, "files.rename").to_owned()).on_click(cx.listener(|this, _, window, cx| this.modify_remote(true, false, window, cx))))
+                    .child(button("remote-delete", tr_code(lang, "files.delete").to_owned()).text_color(theme::red()).on_click(cx.listener(|this, _, window, cx| this.modify_remote(false, true, window, cx)))))
                 .when(!self.files.queue.is_empty(), |body| body.child(self.render_transfer_queue(cx)))
                 .child(div().text_xs().text_color(theme::muted()).child(self.files.status.clone())))
+            .when_some(self.files.editor.as_ref(), |body, editor| {
+                body.child(self.render_remote_file_editor(editor, cx))
+            })
     }
 
     fn render_transfer_queue(&self, cx: &mut Context<Self>) -> Div {
@@ -1045,7 +1191,7 @@ impl Workspace {
 mod tests {
     use super::{
         FileResult, FileViewState, JobStatus, SftpHostBinding, SftpJobOutcome, TransferJob,
-        apply_file_result, sync_sftp_host_state,
+        apply_file_result, load_host_askpass, plan_dropped_uploads, sync_sftp_host_state,
     };
     use core_model::Host;
     use ssh_transport::RemoteEntry;
@@ -1054,6 +1200,7 @@ mod tests {
         prelude::v1::test,
         sync::{Arc, atomic::AtomicBool},
     };
+    use workspace_store::Store;
 
     fn sample_host() -> Host {
         Host {
@@ -1359,5 +1506,32 @@ mod tests {
         );
         assert!(host_id.is_none());
         assert_eq!(queue[0].status, JobStatus::Cancelled);
+    }
+
+    #[test]
+    fn plans_dropped_files_and_directories_and_loads_host_askpass() {
+        let dir = std::env::temp_dir().join(format!("qshell-drop-test-{}", core_model::new_id()));
+        let sub = dir.join("bundle");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let missing = dir.join("missing.txt");
+
+        let plans = plan_dropped_uploads(&[file.clone(), sub.clone(), missing], "/srv/app/");
+        assert_eq!(plans.len(), 2);
+        assert!(!plans[0].is_dir);
+        assert_eq!(plans[0].name, "notes.txt");
+        assert_eq!(plans[0].remote_target, "/srv/app/notes.txt");
+        assert!(plans[1].is_dir);
+        assert_eq!(plans[1].name, "bundle");
+        assert_eq!(plans[1].remote_target, "/srv/app/");
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = Store::memory().unwrap();
+        assert!(load_host_askpass(&store, "host-1").unwrap().is_none());
+        store.save_host_password("host-1", "s3cr3t").unwrap();
+        let secret = load_host_askpass(&store, "host-1").unwrap().unwrap();
+        assert_eq!(secret.as_bytes(), b"s3cr3t");
     }
 }
