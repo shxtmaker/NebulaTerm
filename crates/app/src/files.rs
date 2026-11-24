@@ -1274,8 +1274,9 @@ impl Workspace {
             .child(
                 div()
                     .px_6()
-                    .pt_6()
-                    .pb_4()
+                    .py_5()
+                    .border_b_1()
+                    .border_color(theme::border())
                     .child(page_header(
                         AppIcon::FolderOpen,
                         tr(lang, "files.title").to_owned(),
@@ -1284,26 +1285,26 @@ impl Workspace {
             )
             .when(!sftp_hosts.is_empty(), |root| {
                 root.child(
-                    div().px_6().pb_4().flex().flex_wrap().gap_2().children(
+                    div().px_6().py_3().flex().flex_wrap().gap_2().children(
                         sftp_hosts.iter().enumerate().map(|(index, host)| {
                             let id = host.id.clone();
                             let active = self.files.host_id.as_ref() == Some(&host.id);
-                            icon_button(("sftp-host", index), AppIcon::Server, host.label.clone())
-                                .when(active, |b| {
-                                    b.bg(theme::accent_soft())
-                                        .border_color(theme::accent())
-                                        .text_color(theme::accent())
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.running_job() {
-                                        this.files.host_id = Some(id.clone());
-                                        this.files.remote_entries.clear();
-                                        this.files.loaded_host = None;
-                                        this.files.loaded_remote_path.clear();
-                                        this.files.selected_remote = None;
-                                        cx.notify();
-                                    }
-                                }))
+                            select_chip_with_icon(
+                                ("sftp-host", index),
+                                Some(AppIcon::Server),
+                                host.label.clone(),
+                                active,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.running_job() {
+                                    this.files.host_id = Some(id.clone());
+                                    this.files.remote_entries.clear();
+                                    this.files.loaded_host = None;
+                                    this.files.loaded_remote_path.clear();
+                                    this.files.selected_remote = None;
+                                    cx.notify();
+                                }
+                            }))
                         }),
                     ),
                 )

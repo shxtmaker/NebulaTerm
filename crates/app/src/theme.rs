@@ -1,5 +1,5 @@
 use core_model::ThemePreference;
-use gpui::{App, Hsla, Window, rgb, rgba};
+use gpui::{App, Hsla, Window, px, rgb, rgba};
 use gpui_component::{Theme, ThemeMode};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -49,7 +49,7 @@ pub fn detect_system_prefers_light() -> bool {
     }
 }
 
-/// 应用主题偏好并同步更新 `gpui_component::Theme`。
+/// 应用主题偏好并同步更新 `gpui_component::Theme` 及窗口深浅色边框。
 pub fn apply_theme(pref: ThemePreference, window: Option<&mut Window>, cx: &mut App) {
     let light = resolve_is_light(pref);
     LIGHT_MODE.store(light, Ordering::Release);
@@ -58,7 +58,73 @@ pub fn apply_theme(pref: ThemePreference, window: Option<&mut Window>, cx: &mut 
     } else {
         ThemeMode::Dark
     };
-    Theme::change(mode, window, cx);
+    Theme::change(mode, None, cx);
+    sync_gpui_component_theme(light, cx);
+    if let Some(ctrl) = cx.try_global::<crate::AppShellController>() {
+        ctrl.set_windows_dark_mode(!light);
+    }
+    if let Some(window) = window {
+        window.refresh();
+    }
+}
+
+/// 将 NebulaTerm 紫灰/浅灰语义色板同步到 `gpui_component::Theme`，
+/// 使输入框、焦点环、滚动条等内置组件与自定义控件保持高度视觉统一。
+fn sync_gpui_component_theme(light: bool, cx: &mut App) {
+    let theme = Theme::global_mut(cx);
+    theme.font_family = ui_font().into();
+    theme.radius = px(6.);
+    theme.radius_lg = px(10.);
+    theme.shadow = false;
+
+    let bg_input = input_bg();
+    let fg = text();
+    let fg_muted = muted();
+    let brd = border();
+    let acc = accent();
+    let acc_soft = accent_soft();
+    let pnl = panel();
+    let hov = hover();
+    let elev = elevated();
+    let sb = sidebar();
+    let white: Hsla = rgb(0xffffff).into();
+
+    theme.colors.background = bg_input;
+    theme.colors.foreground = fg;
+    theme.colors.muted = elev;
+    theme.colors.muted_foreground = fg_muted;
+    theme.colors.border = brd;
+    theme.colors.input = brd;
+    theme.colors.ring = acc;
+    theme.colors.caret = acc;
+    theme.colors.selection = acc.opacity(if light { 0.22 } else { 0.30 });
+    theme.colors.primary = acc;
+    theme.colors.primary_hover = acc.opacity(0.9);
+    theme.colors.primary_active = acc.opacity(0.8);
+    theme.colors.primary_foreground = white;
+    theme.colors.accent = acc_soft;
+    theme.colors.accent_foreground = acc;
+    theme.colors.secondary = pnl;
+    theme.colors.secondary_hover = hov;
+    theme.colors.secondary_active = elev;
+    theme.colors.secondary_foreground = fg;
+    theme.colors.popover = pnl;
+    theme.colors.popover_foreground = fg;
+    theme.colors.sidebar = sb;
+    theme.colors.sidebar_border = brd;
+    theme.colors.sidebar_foreground = fg;
+    theme.colors.title_bar = sb;
+    theme.colors.title_bar_border = brd;
+    theme.colors.scrollbar = rgba(0x00000000).into();
+    theme.colors.scrollbar_thumb = brd;
+    theme.colors.scrollbar_thumb_hover = fg_muted.opacity(0.65);
+    theme.colors.danger = red();
+    theme.colors.danger_hover = red().opacity(0.9);
+    theme.colors.danger_active = red().opacity(0.8);
+    theme.colors.danger_foreground = white;
+    theme.colors.success = green();
+    theme.colors.warning = amber();
+    theme.colors.info = blue();
 }
 
 /// 更新自定义背景图激活状态与透明度，以便各表面色自动保留轻微透底效果。
@@ -107,6 +173,12 @@ pub fn sidebar() -> Hsla {
 pub fn panel() -> Hsla {
     let hex = if is_light_mode() { 0xffffff } else { 0x1d1e25 };
     with_surface_alpha(hex, 0.90)
+}
+
+/// 输入框底色：在深色模式下采用柔和紫灰（介于画布与面板之间），避免生硬纯黑割裂。
+pub fn input_bg() -> Hsla {
+    let hex = if is_light_mode() { 0xffffff } else { 0x191a22 };
+    with_surface_alpha(hex, 0.92)
 }
 
 pub fn elevated() -> Hsla {

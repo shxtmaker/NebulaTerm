@@ -60,6 +60,14 @@ impl AppShellController {
             tray.set_language(lang);
         }
     }
+
+    pub fn set_windows_dark_mode(&self, is_dark: bool) {
+        for win in &self.inner.borrow().windows {
+            if let Some(hwnd) = win.hwnd {
+                tray::apply_window_theme(hwnd, is_dark);
+            }
+        }
+    }
 }
 
 fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> anyhow::Result<()> {
@@ -101,7 +109,8 @@ fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> a
             window_min_size: Some(size(px(960.), px(640.))),
             titlebar: Some(TitlebarOptions {
                 title: Some(tr(window_lang, "app.window_title").into()),
-                ..Default::default()
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(12.), px(14.))),
             }),
             ..Default::default()
         },
@@ -170,6 +179,7 @@ fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> a
     let captured_hwnd = after_hwnds.difference(&before_hwnds).next().copied();
     if let Some(hwnd) = captured_hwnd {
         tray::apply_window_icon(hwnd);
+        tray::apply_window_theme(hwnd, !theme::is_light_mode());
     }
     hwnd_cell.set(captured_hwnd);
 

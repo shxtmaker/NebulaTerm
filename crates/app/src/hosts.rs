@@ -1627,9 +1627,10 @@ impl Workspace {
                     .h_full()
                     .child(
                         div()
-                            .px_7()
-                            .pt_6()
-                            .pb_5()
+                            .px_6()
+                            .py_5()
+                            .border_b_1()
+                            .border_color(theme::border())
                             .flex()
                             .flex_wrap()
                             .items_center()
@@ -1683,8 +1684,9 @@ impl Workspace {
                             .flex_wrap()
                             .gap_2p5()
                             .items_center()
-                            .px_7()
-                            .pb_4()
+                            .px_6()
+                            .pt_4()
+                            .pb_3()
                             .child(
                                 div()
                                     .flex_1()
@@ -1700,68 +1702,76 @@ impl Workspace {
                                     ),
                             )
                             .child(
-                                icon_button(
-                                    "all-hosts",
-                                    AppIcon::Server,
-                                    tr(lang, "host.all_hosts").to_owned(),
-                                )
-                                .when(
-                                    self.group_filter.is_none() && !self.favorites_only,
-                                    |b| {
-                                        b.bg(theme::accent_soft())
-                                            .border_color(theme::accent())
-                                            .text_color(theme::accent())
-                                    },
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.group_filter = None;
-                                    this.favorites_only = false;
-                                    cx.notify();
-                                })),
+                                segmented_group(CONTROL_HEIGHT)
+                                    .child(
+                                        segment_item(
+                                            "all-hosts",
+                                            Some(AppIcon::Server),
+                                            tr(lang, "host.all_hosts").to_owned(),
+                                            self.group_filter.is_none() && !self.favorites_only,
+                                            theme::accent(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.group_filter = None;
+                                            this.favorites_only = false;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        segment_item(
+                                            "favorites-filter",
+                                            Some(if self.favorites_only {
+                                                AppIcon::StarFilled
+                                            } else {
+                                                AppIcon::Star
+                                            }),
+                                            tr(lang, "host.favorites_only").to_owned(),
+                                            self.favorites_only,
+                                            theme::amber(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.favorites_only = !this.favorites_only;
+                                            cx.notify();
+                                        })),
+                                    ),
                             )
                             .child(
-                                icon_button(
-                                    "favorites-filter",
-                                    if self.favorites_only {
-                                        AppIcon::StarFilled
-                                    } else {
-                                        AppIcon::Star
-                                    },
-                                    tr(lang, "host.favorites_only").to_owned(),
-                                )
-                                .when(self.favorites_only, |b| {
-                                    b.bg(theme::amber_soft())
-                                        .border_color(theme::amber())
-                                        .text_color(theme::amber())
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.favorites_only = !this.favorites_only;
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                icon_button(
-                                    "layout-toggle",
-                                    if self.list_view {
-                                        AppIcon::Grid2x2
-                                    } else {
-                                        AppIcon::List
-                                    },
-                                    if self.list_view {
-                                        tr(lang, "host.grid_view").to_owned()
-                                    } else {
-                                        tr(lang, "host.list_view").to_owned()
-                                    },
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.list_view = !this.list_view;
-                                    cx.notify();
-                                })),
+                                segmented_group(CONTROL_HEIGHT)
+                                    .child(
+                                        segment_item(
+                                            "view-grid",
+                                            Some(AppIcon::Grid2x2),
+                                            tr(lang, "host.grid_view").to_owned(),
+                                            !self.list_view,
+                                            theme::accent(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.list_view {
+                                                this.list_view = false;
+                                                cx.notify();
+                                            }
+                                        })),
+                                    )
+                                    .child(
+                                        segment_item(
+                                            "view-list",
+                                            Some(AppIcon::List),
+                                            tr(lang, "host.list_view").to_owned(),
+                                            self.list_view,
+                                            theme::accent(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.list_view {
+                                                this.list_view = true;
+                                                cx.notify();
+                                            }
+                                        })),
+                                    ),
                             ),
                     )
                     .child(
                         div()
-                            .px_7()
+                            .px_6()
                             .pb_3()
                             .flex()
                             .items_center()
@@ -1789,9 +1799,10 @@ impl Workspace {
                             .overflow_y_scroll()
                             .flex_1()
                             .min_h_0()
-                            .px_7()
-                            .pb_7()
+                            .px_6()
+                            .pb_6()
                             .when(hosts.is_empty(), |body| {
+                                let no_hosts_at_all = self.data.hosts.is_empty();
                                 body.child(
                                     div()
                                         .flex()
@@ -1801,7 +1812,7 @@ impl Workspace {
                                         .gap_4()
                                         .child(empty_with_icon(
                                             AppIcon::Terminal,
-                                            if self.data.hosts.is_empty() {
+                                            if no_hosts_at_all {
                                                 tr(lang, "host.empty_title").to_owned()
                                             } else {
                                                 tr(lang, "host.empty_no_match").to_owned()
@@ -1809,14 +1820,66 @@ impl Workspace {
                                             tr(lang, "host.empty_detail").to_owned(),
                                         ))
                                         .child(
-                                            icon_button(
-                                                "empty-local",
-                                                AppIcon::Terminal,
-                                                tr(lang, "host.open_local_terminal").to_owned(),
-                                            )
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.connect(None, window, cx)
-                                            })),
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2p5()
+                                                .when(no_hosts_at_all, |row| {
+                                                    row.child(
+                                                        primary_icon_button(
+                                                            "empty-new-host",
+                                                            AppIcon::Plus,
+                                                            tr(lang, "host.add").to_owned(),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.open_host_editor(
+                                                                    Host::default(),
+                                                                    window,
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .when(!no_hosts_at_all, |row| {
+                                                    row.child(
+                                                        primary_icon_button(
+                                                            "empty-clear-filters",
+                                                            AppIcon::RefreshCw,
+                                                            tr(lang, "host.clear_filters")
+                                                                .to_owned(),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.group_filter = None;
+                                                                this.favorites_only = false;
+                                                                this.search.update(
+                                                                    cx,
+                                                                    |input, cx| {
+                                                                        input.set_value(
+                                                                            "", window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .child(
+                                                    icon_button(
+                                                        "empty-local",
+                                                        AppIcon::Terminal,
+                                                        tr(lang, "host.open_local_terminal")
+                                                            .to_owned(),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.connect(None, window, cx)
+                                                        },
+                                                    )),
+                                                ),
                                         ),
                                 )
                             })

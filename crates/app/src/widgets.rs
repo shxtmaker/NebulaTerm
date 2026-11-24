@@ -40,14 +40,18 @@ pub fn confirm_dialog(
     cx.spawn(async move |_| answer.await == Ok(1))
 }
 
-pub fn icon_button(
+/// 统一控件尺寸常量：标准工具栏控件与 `gpui_component::Input` 均保持 32px 等高。
+pub const CONTROL_HEIGHT: f32 = 32.;
+pub const COMPACT_HEIGHT: f32 = 28.;
+
+fn icon_button_base(
     id: impl Into<ElementId>,
     kind: AppIcon,
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(34.))
+        .h(px(CONTROL_HEIGHT))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -58,13 +62,21 @@ pub fn icon_button(
         .border_1()
         .border_color(theme::border())
         .bg(theme::panel())
-        .text_sm()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
         .text_color(theme::text())
         .whitespace_nowrap()
         .cursor_pointer()
-        .hover(|style| style.bg(theme::hover()))
         .child(icon(kind, 14.))
         .child(label.into())
+}
+
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    kind: AppIcon,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    icon_button_base(id, kind, label).hover(|style| style.bg(theme::hover()))
 }
 
 pub fn primary_icon_button(
@@ -72,7 +84,7 @@ pub fn primary_icon_button(
     kind: AppIcon,
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
-    icon_button(id, kind, label)
+    icon_button_base(id, kind, label)
         .bg(theme::accent())
         .border_color(theme::accent())
         .text_color(rgb(0xffffff))
@@ -84,7 +96,7 @@ pub fn danger_icon_button(
     kind: AppIcon,
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
-    icon_button(id, kind, label)
+    icon_button_base(id, kind, label)
         .border_color(theme::red().opacity(0.45))
         .text_color(theme::red())
         .hover(|style| style.bg(theme::red_soft()))
@@ -93,7 +105,7 @@ pub fn danger_icon_button(
 pub fn compact_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(28.))
+        .h(px(COMPACT_HEIGHT))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -109,6 +121,32 @@ pub fn compact_button(id: impl Into<ElementId>, label: impl Into<SharedString>) 
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover()))
+        .child(label.into())
+}
+
+fn compact_icon_button_base(
+    id: impl Into<ElementId>,
+    kind: AppIcon,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(COMPACT_HEIGHT))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .px_2p5()
+        .rounded_md()
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::panel())
+        .text_xs()
+        .text_color(theme::text())
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .child(icon(kind, 13.))
         .child(label.into())
 }
 
@@ -117,9 +155,18 @@ pub fn compact_icon_button(
     kind: AppIcon,
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
+    compact_icon_button_base(id, kind, label).hover(|style| style.bg(theme::hover()))
+}
+
+/// 顶部一体栏专用轻量按钮，弱化外框以与标题栏底色自然融合。
+pub fn titlebar_icon_button(
+    id: impl Into<ElementId>,
+    kind: AppIcon,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(28.))
+        .h(px(COMPACT_HEIGHT))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -128,14 +175,162 @@ pub fn compact_icon_button(
         .px_2p5()
         .rounded_md()
         .border_1()
-        .border_color(theme::border())
-        .bg(theme::panel())
+        .border_color(theme::subtle_border())
+        .bg(theme::panel().opacity(0.65))
         .text_xs()
-        .text_color(theme::text())
+        .text_color(theme::muted())
         .whitespace_nowrap()
         .cursor_pointer()
-        .hover(|style| style.bg(theme::hover()))
+        .hover(|style| {
+            style
+                .bg(theme::hover())
+                .border_color(theme::border())
+                .text_color(theme::text())
+        })
         .child(icon(kind, 13.))
+        .child(label.into())
+}
+
+/// 顶部一体栏专用强调态按钮（如 AI 助手开关）。
+pub fn titlebar_accent_button(
+    id: impl Into<ElementId>,
+    kind: AppIcon,
+    label: impl Into<SharedString>,
+    active: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(COMPACT_HEIGHT))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .px_2p5()
+        .rounded_md()
+        .border_1()
+        .border_color(if active {
+            theme::accent()
+        } else {
+            theme::accent().opacity(0.35)
+        })
+        .bg(if active {
+            theme::accent_soft()
+        } else {
+            theme::panel().opacity(0.85)
+        })
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::accent())
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(|style| {
+            style
+                .bg(theme::accent_soft())
+                .border_color(theme::accent())
+                .text_color(theme::accent())
+        })
+        .child(icon(kind, 13.))
+        .child(label.into())
+}
+
+/// 顶部一体栏专用方形图标按钮。
+pub fn titlebar_square_button(id: impl Into<ElementId>, kind: AppIcon) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(COMPACT_HEIGHT))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .border_1()
+        .border_color(theme::subtle_border())
+        .bg(theme::panel().opacity(0.65))
+        .text_color(theme::muted())
+        .cursor_pointer()
+        .hover(|style| {
+            style
+                .bg(theme::hover())
+                .border_color(theme::border())
+                .text_color(theme::text())
+        })
+        .child(icon(kind, 13.))
+}
+
+/// 统一的分段切换容器（用于顶栏工作区切换、筛选切换、视图切换等）。
+pub fn segmented_group(height_px: f32) -> Div {
+    div()
+        .h(px(height_px))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_0p5()
+        .p(px(2.))
+        .rounded_lg()
+        .bg(theme::background())
+        .border_1()
+        .border_color(theme::border())
+}
+
+/// 分段切换容器内的单项按钮。
+pub fn segment_item(
+    id: impl Into<ElementId>,
+    kind: Option<AppIcon>,
+    label: impl Into<SharedString>,
+    active: bool,
+    accent_color: Hsla,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .px_2p5()
+        .rounded_md()
+        .border_1()
+        .border_color(if active {
+            accent_color.opacity(0.38)
+        } else {
+            rgba(0x00000000).into()
+        })
+        .bg(if active {
+            theme::elevated()
+        } else {
+            rgba(0x00000000).into()
+        })
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            theme::text()
+        } else {
+            theme::muted()
+        })
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(|style| {
+            style
+                .bg(if active {
+                    theme::elevated()
+                } else {
+                    theme::hover().opacity(0.65)
+                })
+                .text_color(theme::text())
+        })
+        .when_some(kind, |el, k| {
+            el.child(
+                div()
+                    .text_color(if active { accent_color } else { theme::muted() })
+                    .child(icon(k, 13.)),
+            )
+        })
         .child(label.into())
 }
 
@@ -144,7 +339,7 @@ pub fn compact_primary_button(
     kind: AppIcon,
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
-    compact_icon_button(id, kind, label)
+    compact_icon_button_base(id, kind, label)
         .bg(theme::accent())
         .border_color(theme::accent())
         .text_color(rgb(0xffffff))
@@ -156,7 +351,7 @@ pub fn compact_danger_button(
     kind: AppIcon,
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
-    compact_icon_button(id, kind, label)
+    compact_icon_button_base(id, kind, label)
         .border_color(theme::red().opacity(0.45))
         .text_color(theme::red())
         .hover(|style| style.bg(theme::red_soft()))
@@ -243,7 +438,7 @@ pub fn checkbox_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(34.))
+        .h(px(CONTROL_HEIGHT))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -261,7 +456,8 @@ pub fn checkbox_button(
         } else {
             theme::panel()
         })
-        .text_sm()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
         .text_color(if checked {
             theme::text()
         } else {
@@ -462,33 +658,35 @@ pub fn empty_with_icon(
         .items_center()
         .justify_center()
         .gap_3()
-        .py_10()
+        .pt_10()
+        .pb_5()
         .px_6()
         .w_full()
         .child(
             div()
-                .size(px(64.))
+                .size(px(60.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded_2xl()
-                .bg(theme::panel())
+                .bg(theme::accent_soft())
                 .border_1()
-                .border_color(theme::border())
+                .border_color(theme::accent().opacity(0.28))
                 .text_color(theme::accent())
-                .child(icon(kind, 28.)),
+                .child(icon(kind, 26.)),
         )
         .child(
             div()
                 .text_lg()
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text())
                 .child(title.into()),
         )
         .child(
             div()
                 .text_sm()
                 .text_color(theme::muted())
-                .max_w(px(440.))
+                .max_w(px(580.))
                 .text_center()
                 .child(detail.into()),
         )

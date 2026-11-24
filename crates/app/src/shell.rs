@@ -2766,20 +2766,30 @@ impl Workspace {
         page: Page,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let selected = self.page == page;
+        let selected = if page == Page::Hosts {
+            self.page == Page::Hosts && self.group_filter.is_none()
+        } else {
+            self.page == page
+        };
         div()
             .id(id)
-            .h(px(36.))
+            .h(px(34.))
             .flex()
             .items_center()
             .gap_2p5()
             .px_2p5()
             .rounded_md()
+            .border_1()
+            .border_color(if selected {
+                theme::subtle_border()
+            } else {
+                rgba(0x00000000).into()
+            })
             .cursor_pointer()
             .bg(if selected {
                 theme::elevated()
             } else {
-                theme::sidebar()
+                rgba(0x00000000).into()
             })
             .text_sm()
             .font_weight(if selected {
@@ -2792,11 +2802,19 @@ impl Workspace {
             } else {
                 theme::muted()
             })
-            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+            .hover(|style| {
+                style
+                    .bg(if selected {
+                        theme::elevated()
+                    } else {
+                        theme::hover().opacity(0.75)
+                    })
+                    .text_color(theme::text())
+            })
             .child(
                 div()
                     .w(px(3.))
-                    .h(px(16.))
+                    .h(px(15.))
                     .rounded_full()
                     .bg(if selected {
                         theme::accent()
@@ -2806,7 +2824,7 @@ impl Workspace {
             )
             .child(
                 div()
-                    .w_5()
+                    .w_4()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2815,11 +2833,14 @@ impl Workspace {
                     } else {
                         theme::muted()
                     })
-                    .child(icon(marker, 16.)),
+                    .child(icon(marker, 15.)),
             )
             .child(div().flex_1().truncate().child(label.into()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.page = page;
+                if page == Page::Hosts {
+                    this.group_filter = None;
+                }
                 this.host_editor = None;
                 this.library_editor = None;
                 this.sync_terminal_visibility(cx);
@@ -2839,54 +2860,28 @@ impl Workspace {
             .bg(theme::sidebar())
             .border_r_1()
             .border_color(theme::border())
-            .p_3p5()
+            .px_3()
+            .py_3()
             .gap_1()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_2()
-                    .py_2p5()
-                    .mb_2()
-                    .child(
-                        img(BRAND_LOGO_PATH)
-                            .size(px(36.))
-                            .flex_shrink_0()
-                            .rounded_lg()
-                            .object_fit(ObjectFit::Contain),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("NebulaTerm"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::muted())
-                                    .truncate()
-                                    .child(tr(lang, "app.brand_subtitle").to_owned()),
-                            ),
-                    ),
+                    .px_2p5()
+                    .pb_1()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::muted())
+                    .child(tr(lang, "nav.workspace").to_owned()),
             )
             .child(self.nav("nav-hosts", tr(lang, "nav.hosts").to_owned(), AppIcon::Server, Page::Hosts, cx))
             .child(self.nav("nav-keys", tr(lang, "nav.keys").to_owned(), AppIcon::KeyRound, Page::Keys, cx))
             .child(self.nav("nav-snippets", tr(lang, "nav.snippets").to_owned(), AppIcon::Zap, Page::Snippets, cx))
             .child(self.nav("nav-forwards", tr(lang, "nav.tunnels").to_owned(), AppIcon::Network, Page::Forwards, cx))
-            .child(self.nav("nav-monitor", tr(lang, "nav.monitor").to_owned(), AppIcon::Activity, Page::Monitor, cx))
             .child(self.nav("nav-audit", tr(lang, "nav.audit").to_owned(), AppIcon::ShieldCheck, Page::Activity, cx))
+            .child(div().h(px(1.)).mx_2().my_2().bg(theme::subtle_border()))
             .child(
                 div()
-                    .mt_3()
                     .px_2p5()
-                    .py_1()
+                    .pb_1()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::muted())
@@ -2915,18 +2910,42 @@ impl Workspace {
                             .gap_2()
                             .px_2p5()
                             .rounded_md()
+                            .border_1()
+                            .border_color(if active {
+                                theme::subtle_border()
+                            } else {
+                                rgba(0x00000000).into()
+                            })
                             .cursor_pointer()
                             .bg(if active {
                                 theme::elevated()
                             } else {
-                                theme::sidebar()
+                                rgba(0x00000000).into()
                             })
                             .text_color(if active {
                                 theme::text()
                             } else {
                                 theme::muted()
                             })
-                            .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                            .hover(|s| {
+                                s.bg(if active {
+                                    theme::elevated()
+                                } else {
+                                    theme::hover().opacity(0.75)
+                                })
+                                .text_color(theme::text())
+                            })
+                            .child(
+                                div()
+                                    .w(px(3.))
+                                    .h(px(14.))
+                                    .rounded_full()
+                                    .bg(if active {
+                                        theme::accent()
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    }),
+                            )
                             .child(
                                 div()
                                     .text_color(if active {
@@ -2939,9 +2958,12 @@ impl Workspace {
                             .child(div().flex_1().min_w_0().truncate().text_xs().child(display))
                             .child(
                                 div()
+                                    .min_w(px(20.))
                                     .px_1p5()
+                                    .py(px(1.))
                                     .rounded_md()
                                     .bg(theme::panel())
+                                    .text_center()
                                     .text_xs()
                                     .text_color(theme::muted())
                                     .child(count.to_string()),
@@ -2963,50 +2985,6 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(
-                        div()
-                            .id("ai-sidebar")
-                            .h(px(36.))
-                            .flex()
-                            .items_center()
-                            .gap_2p5()
-                            .px_2p5()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(if self.ai_visible {
-                                theme::accent()
-                            } else {
-                                theme::border()
-                            })
-                            .bg(if self.ai_visible {
-                                theme::accent_soft()
-                            } else {
-                                theme::panel()
-                            })
-                            .text_color(theme::accent())
-                            .hover(|s| s.bg(theme::accent_soft()))
-                            .child(div().w(px(3.)).h(px(16.)))
-                            .child(
-                                div()
-                                    .w_5()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon(AppIcon::Sparkles, 16.)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(tr(lang, "nav.assistant").to_owned()),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ai_visible = !this.ai_visible;
-                                cx.notify();
-                            })),
-                    )
                     .child(self.nav(
                         "nav-settings",
                         tr(lang, "nav.settings").to_owned(),
@@ -3017,70 +2995,102 @@ impl Workspace {
             )
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
+    fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let lang = self.lang();
-        let top_tab = |id: &'static str, kind: AppIcon, label: String, active: bool| {
-            div()
-                .id(id)
-                .h(px(30.))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .px_2p5()
-                .rounded_md()
-                .border_1()
-                .border_color(if active {
-                    theme::accent().opacity(0.45)
-                } else {
-                    theme::border()
-                })
-                .bg(if active {
-                    theme::elevated()
-                } else {
-                    theme::panel()
-                })
-                .text_xs()
-                .font_weight(if active {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if active {
-                    theme::text()
-                } else {
-                    theme::muted()
-                })
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
-                .child(
-                    div()
-                        .text_color(if active {
-                            theme::accent()
-                        } else {
-                            theme::muted()
-                        })
-                        .child(icon(kind, 13.)),
-                )
-                .child(label)
+        let sidebar_visible = !matches!(self.page, Page::Terminal | Page::Sftp | Page::Monitor);
+        let is_maximized = window.is_maximized();
+        let is_fullscreen = window.is_fullscreen();
+        let is_windows = cfg!(target_os = "windows");
+        let is_macos = cfg!(target_os = "macos");
+        let is_linux_csd = cfg!(target_os = "linux")
+            && matches!(window.window_decorations(), Decorations::Client { .. });
+        let show_window_controls = is_windows || is_linux_csd;
+        // 窗口非最大化时顶部预留 4px 边缘供 Windows 原生 HTTOP 纵向缩放。
+        let drag_top_inset = if is_windows && !is_maximized {
+            px(4.)
+        } else {
+            px(0.)
         };
 
-        div()
+        let make_drag_region = |id: &'static str, content: Div| {
+            div()
+                .size_full()
+                .pt(drag_top_inset)
+                .child(
+                    content
+                        .id(id)
+                        .size_full()
+                        .window_control_area(WindowControlArea::Drag)
+                        .when(is_macos, |d| {
+                            d.on_mouse_down(MouseButton::Left, |ev, window, _| {
+                                if ev.click_count == 2 {
+                                    window.titlebar_double_click();
+                                }
+                            })
+                        })
+                        .when(is_linux_csd, |d| {
+                            d.on_mouse_down(MouseButton::Left, |ev, window, _| {
+                                if ev.click_count == 2 {
+                                    window.zoom_window();
+                                } else {
+                                    window.start_window_move();
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Right, |ev, window, _| {
+                                window.show_window_menu(ev.position);
+                            })
+                        }),
+                )
+        };
+
+        let brand_inner = div()
             .flex()
             .items_center()
-            .gap_1p5()
-            .h(px(46.))
-            .px_3()
-            .bg(theme::sidebar())
-            .border_b_1()
-            .border_color(theme::border())
+            .gap_2()
+            .px_3p5()
+            .pb(drag_top_inset)
+            .when(is_macos && !is_fullscreen, |d| d.pl(px(76.)))
             .child(
-                top_tab(
+                img(BRAND_LOGO_PATH)
+                    .size(px(20.))
+                    .flex_shrink_0()
+                    .rounded(px(5.))
+                    .object_fit(ObjectFit::Contain),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .whitespace_nowrap()
+                    .child("NebulaTerm"),
+            )
+            .when(sidebar_visible, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .truncate()
+                        .child(tr(lang, "app.brand_short").to_owned()),
+                )
+            });
+
+        let brand_zone = div()
+            .h_full()
+            .flex_shrink_0()
+            .when(sidebar_visible, |d| d.w(px(228.)))
+            .border_r_1()
+            .border_color(theme::border())
+            .child(make_drag_region("titlebar-brand-drag", brand_inner));
+
+        let workspace_switcher = segmented_group(30.)
+            .child(
+                segment_item(
                     "vault-tab",
-                    AppIcon::Server,
+                    Some(AppIcon::Server),
                     tr(lang, "nav.hosts").to_owned(),
-                    !matches!(self.page, Page::Terminal | Page::Sftp | Page::Monitor),
+                    sidebar_visible,
+                    theme::accent(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.page = Page::Hosts;
@@ -3090,11 +3100,12 @@ impl Workspace {
                 })),
             )
             .child(
-                top_tab(
+                segment_item(
                     "sftp-tab",
-                    AppIcon::FolderOpen,
+                    Some(AppIcon::FolderOpen),
                     tr(lang, "nav.files").to_owned(),
                     self.page == Page::Sftp,
+                    theme::accent(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.page = Page::Sftp;
@@ -3104,11 +3115,12 @@ impl Workspace {
                 })),
             )
             .child(
-                top_tab(
+                segment_item(
                     "monitor-tab",
-                    AppIcon::Activity,
+                    Some(AppIcon::Activity),
                     tr(lang, "nav.monitor").to_owned(),
                     self.page == Page::Monitor,
+                    theme::accent(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.page = Page::Monitor;
@@ -3117,127 +3129,283 @@ impl Workspace {
                     this.sync_monitor_visibility(cx);
                     cx.notify();
                 })),
-            )
-            .child(div().w(px(1.)).h(px(18.)).mx_1().bg(theme::border()))
-            .child(
+            );
+
+        let window_control_btn =
+            |id: &'static str, kind: AppIcon, area: WindowControlArea, is_close: bool| {
                 div()
-                    .id("session-tabs-scroll")
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_x_scroll()
+                    .id(id)
+                    .w(px(44.))
+                    .h_full()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .children(self.sessions.iter().enumerate().map(|(index, tab)| {
-                        let active =
-                            self.page == Page::Terminal && self.active_session == Some(index);
-                        let proto_icon = tab.terminal.read(cx).protocol_icon();
+                    .justify_center()
+                    .text_color(theme::muted())
+                    .hover(move |s| {
+                        if is_close {
+                            s.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff))
+                        } else {
+                            s.bg(theme::hover()).text_color(theme::text())
+                        }
+                    })
+                    .when(is_windows, |d| d.window_control_area(area))
+                    .when(is_linux_csd, |d| {
+                        d.on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            match area {
+                                WindowControlArea::Min => window.minimize_window(),
+                                WindowControlArea::Max => window.zoom_window(),
+                                WindowControlArea::Close => window.remove_window(),
+                                WindowControlArea::Drag => {}
+                            }
+                        })
+                    })
+                    .child(icon(kind, 12.))
+            };
+
+        div()
+            .flex()
+            .items_center()
+            .h(px(44.))
+            .flex_shrink_0()
+            .bg(theme::sidebar())
+            .border_b_1()
+            .border_color(theme::border())
+            .child(brand_zone)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl_3()
+                    .pr_2()
+                    .child(workspace_switcher)
+                    .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(theme::border()))
+                    .child(
                         div()
-                            .id(("tab", index))
-                            .h(px(30.))
-                            .flex_shrink_0()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .px_2p5()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(if active {
-                                theme::accent().opacity(0.45)
-                            } else {
-                                theme::border()
+                            .gap_1p5()
+                            .when(!self.sessions.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .id("session-tabs-scroll")
+                                        .min_w_0()
+                                        .overflow_x_scroll()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .children(self.sessions.iter().enumerate().map(
+                                            |(index, tab)| {
+                                                let active = self.page == Page::Terminal
+                                                    && self.active_session == Some(index);
+                                                let proto_icon =
+                                                    tab.terminal.read(cx).protocol_icon();
+                                                div()
+                                                    .id(("tab", index))
+                                                    .h(px(COMPACT_HEIGHT))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .px_2p5()
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .border_color(if active {
+                                                        theme::accent().opacity(0.45)
+                                                    } else {
+                                                        theme::subtle_border()
+                                                    })
+                                                    .bg(if active {
+                                                        theme::elevated()
+                                                    } else {
+                                                        theme::panel().opacity(0.7)
+                                                    })
+                                                    .text_xs()
+                                                    .font_weight(if active {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if active {
+                                                        theme::text()
+                                                    } else {
+                                                        theme::muted()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::hover())
+                                                            .text_color(theme::text())
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_color(if active {
+                                                                theme::accent()
+                                                            } else {
+                                                                theme::muted()
+                                                            })
+                                                            .child(icon(proto_icon, 13.)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .max_w(px(156.))
+                                                            .truncate()
+                                                            .child(tab.label.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("close-tab", index))
+                                                            .size(px(18.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .rounded_sm()
+                                                            .text_color(theme::muted())
+                                                            .hover(|s| {
+                                                                s.bg(theme::panel())
+                                                                    .text_color(theme::red())
+                                                            })
+                                                            .child(icon(AppIcon::Close, 11.))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.close_session(
+                                                                        index, window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.activate_session(
+                                                                index, window, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            },
+                                        )),
+                                )
                             })
-                            .bg(if active {
-                                theme::elevated()
-                            } else {
-                                theme::panel()
-                            })
-                            .text_xs()
-                            .text_color(if active {
-                                theme::text()
-                            } else {
-                                theme::muted()
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
-                            .child(div().text_color(theme::accent()).child(icon(proto_icon, 13.)))
                             .child(
-                                div()
-                                    .max_w(px(160.))
-                                    .truncate()
-                                    .child(tab.label.clone()),
+                                titlebar_square_button("new-terminal", AppIcon::Plus).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.connect(None, window, cx)
+                                    }),
+                                ),
                             )
                             .child(
                                 div()
-                                    .id(("close-tab", index))
-                                    .size(px(18.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_sm()
-                                    .text_color(theme::muted())
-                                    .hover(|s| s.bg(theme::panel()).text_color(theme::red()))
-                                    .child(icon(AppIcon::Close, 11.))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.close_session(index, window, cx);
-                                    })),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.activate_session(index, window, cx);
-                            }))
-                    }))
-                    .child(
-                        square_icon_button("new-terminal", AppIcon::Plus, 30.)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.connect(None, window, cx)
-                            })),
+                                    .flex_1()
+                                    .min_w(px(24.))
+                                    .h_full()
+                                    .child(make_drag_region("titlebar-drag-spacer", div())),
+                            ),
                     ),
             )
             .child(
-                compact_icon_button(
-                    "quick-lang-toggle",
-                    AppIcon::Languages,
-                    if lang == Lang::En { "EN / 中文" } else { "中文 / EN" },
-                )
-                .h(px(30.))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    let next = this.lang().toggle();
-                    this.set_language(next, window, cx);
-                })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .pr_2p5()
+                    .child(
+                        titlebar_square_button(
+                            "quick-theme-toggle",
+                            if theme::is_light_mode() {
+                                AppIcon::Moon
+                            } else {
+                                AppIcon::Sun
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let next = if theme::is_light_mode() {
+                                ThemePreference::Dark
+                            } else {
+                                ThemePreference::Light
+                            };
+                            this.set_theme_preference(next, window, cx);
+                        })),
+                    )
+                    .child(
+                        titlebar_icon_button(
+                            "quick-lang-toggle",
+                            AppIcon::Languages,
+                            if lang == Lang::En {
+                                "EN / 中文"
+                            } else {
+                                "中文 / EN"
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let next = this.lang().toggle();
+                            this.set_language(next, window, cx);
+                        })),
+                    )
+                    .child(
+                        titlebar_icon_button(
+                            "new-window-tab-btn",
+                            AppIcon::AppWindow,
+                            tr(lang, "nav.new_window_short").to_owned(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_new_window(cx))),
+                    )
+                    .child(
+                        titlebar_accent_button(
+                            "ai-toggle",
+                            AppIcon::Sparkles,
+                            tr(lang, "nav.assistant").to_owned(),
+                            self.ai_visible,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ai_visible = !this.ai_visible;
+                            cx.notify();
+                        })),
+                    ),
             )
-            .child(
-                compact_icon_button(
-                    "new-window-tab-btn",
-                    AppIcon::AppWindow,
-                    tr(lang, "nav.new_window_short").to_owned(),
-                )
-                .h(px(30.))
-                .on_click(cx.listener(|this, _, _, cx| this.open_new_window(cx))),
-            )
-            .child(
-                compact_icon_button(
-                    "ai-toggle",
-                    AppIcon::Sparkles,
-                    tr(lang, "nav.assistant").to_owned(),
-                )
-                .h(px(30.))
-                .border_color(if self.ai_visible {
-                    theme::accent()
-                } else {
-                    theme::border()
-                })
-                .bg(if self.ai_visible {
-                    theme::accent_soft()
-                } else {
-                    theme::panel()
-                })
-                .text_color(theme::accent())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.ai_visible = !this.ai_visible;
-                    cx.notify();
-                })),
-            )
+            .when(show_window_controls, |bar| {
+                bar.child(div().w(px(1.)).h(px(18.)).flex_shrink_0().bg(theme::border()))
+                    .child(
+                        div()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(window_control_btn(
+                                "win-minimize",
+                                AppIcon::WindowMinimize,
+                                WindowControlArea::Min,
+                                false,
+                            ))
+                            .child(window_control_btn(
+                                "win-maximize",
+                                if is_maximized {
+                                    AppIcon::WindowRestore
+                                } else {
+                                    AppIcon::WindowMaximize
+                                },
+                                WindowControlArea::Max,
+                                false,
+                            ))
+                            .child(window_control_btn(
+                                "win-close",
+                                AppIcon::WindowClose,
+                                WindowControlArea::Close,
+                                true,
+                            )),
+                    )
+            })
     }
 
     fn render_terminal(&self, cx: &mut Context<Self>) -> Div {
@@ -3729,7 +3897,7 @@ impl Render for Workspace {
                     this.activate_session(index, window, cx);
                 }
             }))
-            .child(self.render_tabs(cx))
+            .child(self.render_titlebar(window, cx))
             .when(!self.notice.is_empty(), |body| {
                 let err_flag = self.notice_error;
                 body.child(
@@ -3825,19 +3993,29 @@ impl Render for Workspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .px_4()
+                    .gap_2p5()
+                    .px_3p5()
                     .h(px(28.))
+                    .flex_shrink_0()
                     .bg(theme::sidebar())
                     .border_t_1()
                     .border_color(theme::border())
                     .text_xs()
                     .text_color(theme::muted())
-                    .child(icon_badge(
-                        AppIcon::ShieldCheck,
-                        tr(lang, "app.local_vault").to_owned(),
-                        theme::accent(),
-                    ))
+                    .child(
+                        div()
+                            .h(px(20.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .rounded_sm()
+                            .bg(theme::accent_soft())
+                            .text_color(theme::accent())
+                            .child(icon(AppIcon::ShieldCheck, 12.))
+                            .child(tr(lang, "app.local_vault").to_owned()),
+                    )
+                    .child(div().w(px(1.)).h(px(12.)).bg(theme::border()))
                     .child(
                         div()
                             .flex()
@@ -3850,6 +4028,7 @@ impl Render for Workspace {
                                 tr(lang, "app.hosts_unit")
                             )),
                     )
+                    .child(div().w(px(1.)).h(px(12.)).bg(theme::border()))
                     .child(
                         div()
                             .flex()

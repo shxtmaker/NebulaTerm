@@ -1072,6 +1072,141 @@ impl Render for ResourceMonitorView {
                 .child(disk_card)
         };
 
+        let header_controls = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .child(icon_badge(
+                if self.mode == MonitorMode::Local {
+                    AppIcon::HardDrive
+                } else {
+                    AppIcon::Server
+                },
+                if self.mode == MonitorMode::Local {
+                    tr(lang, "monitor.local").to_owned()
+                } else {
+                    format!("{} · {remote_label}", tr(lang, "monitor.remote"))
+                },
+                if self.mode == MonitorMode::Local {
+                    theme::green()
+                } else {
+                    theme::accent()
+                },
+            ))
+            .child(
+                segmented_group(COMPACT_HEIGHT + 2.)
+                    .child(
+                        segment_item(
+                            "mon-local",
+                            Some(AppIcon::HardDrive),
+                            tr(lang, "monitor.local").to_owned(),
+                            self.mode == MonitorMode::Local,
+                            theme::accent(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_mode(MonitorMode::Local, cx);
+                        })),
+                    )
+                    .child(
+                        segment_item(
+                            "mon-remote",
+                            Some(AppIcon::Server),
+                            tr(lang, "monitor.remote").to_owned(),
+                            self.mode == MonitorMode::Remote,
+                            theme::accent(),
+                        )
+                        .when(!has_remote && self.mode != MonitorMode::Remote, |b| {
+                            b.text_color(theme::muted())
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_mode(MonitorMode::Remote, cx);
+                        })),
+                    ),
+            )
+            .child(
+                compact_icon_button(
+                    "mon-pause",
+                    if self.paused { AppIcon::Play } else { AppIcon::Pause },
+                    if self.paused {
+                        tr(lang, "monitor.resume").to_owned()
+                    } else {
+                        tr(lang, "monitor.pause").to_owned()
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.paused = !this.paused;
+                    if !this.paused {
+                        this.trigger_sample(cx);
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                compact_icon_button(
+                    "mon-refresh",
+                    AppIcon::RefreshCw,
+                    tr(lang, "common.refresh").to_owned(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.trigger_sample(cx);
+                })),
+            )
+            .child(
+                compact_primary_button(
+                    "mon-processes",
+                    AppIcon::Cpu,
+                    tr(lang, "process.title").to_owned(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_processes_modal(cx);
+                })),
+            );
+
+        let header = if self.compact {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2p5()
+                .flex_wrap()
+                .px_4()
+                .py_3()
+                .border_b_1()
+                .border_color(theme::border())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_color(theme::accent()).child(icon(AppIcon::Activity, 16.)))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(tr(lang, "monitor.title").to_owned()),
+                        ),
+                )
+                .child(header_controls)
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .flex_wrap()
+                .px_6()
+                .py_5()
+                .border_b_1()
+                .border_color(theme::border())
+                .child(page_header(
+                    AppIcon::Activity,
+                    tr(lang, "monitor.title").to_owned(),
+                    tr(lang, "monitor.subtitle").to_owned(),
+                ))
+                .child(header_controls)
+        };
+
         div()
             .id("resource-monitor-root")
             .relative()
@@ -1080,121 +1215,13 @@ impl Render for ResourceMonitorView {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_4()
-            .p_5()
             .bg(theme::background())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().text_color(theme::accent()).child(icon(AppIcon::Activity, 18.)))
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(tr(lang, "monitor.title").to_owned()),
-                            ),
-                    )
-                    .child(icon_badge(
-                        if self.mode == MonitorMode::Local {
-                            AppIcon::HardDrive
-                        } else {
-                            AppIcon::Server
-                        },
-                        if self.mode == MonitorMode::Local {
-                            tr(lang, "monitor.local").to_owned()
-                        } else {
-                            format!("{} · {remote_label}", tr(lang, "monitor.remote"))
-                        },
-                        if self.mode == MonitorMode::Local {
-                            theme::green()
-                        } else {
-                            theme::accent()
-                        },
-                    ))
-                    .child(div().flex_1())
-                    .child(
-                        compact_icon_button(
-                            "mon-local",
-                            AppIcon::HardDrive,
-                            tr(lang, "monitor.local").to_owned(),
-                        )
-                        .when(self.mode == MonitorMode::Local, |b| {
-                            b.bg(theme::accent_soft())
-                                .border_color(theme::accent())
-                                .text_color(theme::accent())
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_mode(MonitorMode::Local, cx);
-                        })),
-                    )
-                    .child(
-                        compact_icon_button(
-                            "mon-remote",
-                            AppIcon::Server,
-                            tr(lang, "monitor.remote").to_owned(),
-                        )
-                        .when(self.mode == MonitorMode::Remote, |b| {
-                            b.bg(theme::accent_soft())
-                                .border_color(theme::accent())
-                                .text_color(theme::accent())
-                        })
-                        .when(!has_remote && self.mode != MonitorMode::Remote, |b| {
-                            b.text_color(theme::muted())
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_mode(MonitorMode::Remote, cx);
-                        })),
-                    )
-                    .child(
-                        compact_icon_button(
-                            "mon-pause",
-                            if self.paused { AppIcon::Play } else { AppIcon::Pause },
-                            if self.paused {
-                                tr(lang, "monitor.resume").to_owned()
-                            } else {
-                                tr(lang, "monitor.pause").to_owned()
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.paused = !this.paused;
-                            if !this.paused {
-                                this.trigger_sample(cx);
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        compact_icon_button(
-                            "mon-refresh",
-                            AppIcon::RefreshCw,
-                            tr(lang, "common.refresh").to_owned(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.trigger_sample(cx);
-                        })),
-                    )
-                    .child(
-                        compact_primary_button(
-                            "mon-processes",
-                            AppIcon::Cpu,
-                            tr(lang, "process.title").to_owned(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_processes_modal(cx);
-                        })),
-                    ),
-            )
+            .child(header)
             .when_some(self.last_error.as_ref(), |el, err| {
                 el.child(
                     div()
+                        .mx_6()
+                        .mt_4()
                         .flex()
                         .items_center()
                         .gap_2()
@@ -1213,6 +1240,8 @@ impl Render for ResourceMonitorView {
             .child(
                 div()
                     .id("monitor-cards-scroll")
+                    .px_6()
+                    .py_5()
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()

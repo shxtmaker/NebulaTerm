@@ -182,6 +182,14 @@ pub fn apply_window_icon(hwnd: isize) {
     let _ = hwnd;
 }
 
+/// 同步 Windows DWM 窗口边框与深浅色沉浸外观，确保窗口外框与应用主题保持一致。
+pub fn apply_window_theme(hwnd: isize, is_dark: bool) {
+    #[cfg(windows)]
+    win32_tray::apply_window_theme(hwnd, is_dark);
+    #[cfg(not(windows))]
+    let _ = (hwnd, is_dark);
+}
+
 /// 将字符串编码为带结尾 NUL 的定长 UTF-16 缓冲区。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
@@ -402,6 +410,16 @@ mod win32_tray {
         ) -> u32;
     }
 
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: Hwnd,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
     struct TrayThreadState {
         tx: Sender<TrayCommand>,
         labels: Arc<Mutex<TrayLabels>>,
@@ -453,6 +471,32 @@ mod win32_tray {
             let big = load_embedded_icon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
             if !big.is_null() {
                 SendMessageW(h, WM_SETICON, ICON_BIG, big as isize);
+            }
+        }
+    }
+
+    pub fn apply_window_theme(hwnd: isize, is_dark: bool) {
+        if hwnd == 0 {
+            return;
+        }
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+        let value: i32 = i32::from(is_dark);
+        let h = hwnd as Hwnd;
+        unsafe {
+            let hr = DwmSetWindowAttribute(
+                h,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const value).cast::<c_void>(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            if hr != 0 {
+                let _ = DwmSetWindowAttribute(
+                    h,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                    (&raw const value).cast::<c_void>(),
+                    std::mem::size_of::<i32>() as u32,
+                );
             }
         }
     }

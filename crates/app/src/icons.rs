@@ -357,6 +357,11 @@ pub enum AppIcon {
     Info,
     CircleCheck,
     CircleX,
+    // 窗口控制图标
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    WindowClose,
 }
 
 impl AppIcon {
@@ -425,6 +430,10 @@ impl AppIcon {
         Self::Info,
         Self::CircleCheck,
         Self::CircleX,
+        Self::WindowMinimize,
+        Self::WindowMaximize,
+        Self::WindowRestore,
+        Self::WindowClose,
     ];
 }
 
@@ -495,6 +504,10 @@ impl IconNamed for AppIcon {
             Self::Info => IconName::Info.path(),
             Self::CircleCheck => IconName::CircleCheck.path(),
             Self::CircleX => IconName::CircleX.path(),
+            Self::WindowMinimize => IconName::WindowMinimize.path(),
+            Self::WindowMaximize => IconName::WindowMaximize.path(),
+            Self::WindowRestore => IconName::WindowRestore.path(),
+            Self::WindowClose => IconName::WindowClose.path(),
         }
     }
 }

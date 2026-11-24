@@ -56,6 +56,7 @@ impl Lang {
 const TRANSLATIONS: &[(&str, &str, &str)] = &[
     // App Shell
     ("app.window_title", "NebulaTerm — AI SSH", "NebulaTerm 星云终端 — AI 终端工作台"),
+    ("app.brand_short", "AI SSH", "星云终端"),
     ("app.brand_subtitle", "AI SSH WORKSPACE", "星云终端 · AI 工作台"),
     ("app.startup_error", "NebulaTerm — Startup Error", "NebulaTerm — 启动错误"),
     ("app.local_vault", "Local Vault", "本地加密库"),
@@ -74,6 +75,7 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     ("nav.monitor", "Resource Monitor", "资源监控"),
     ("nav.collapse", "Collapse Sidebar", "收起侧边栏"),
     ("nav.expand", "Expand Sidebar", "展开侧边栏"),
+    ("nav.workspace", "Workspace", "工作区"),
     ("nav.groups", "Groups", "分组"),
     ("nav.all_groups", "All Connections", "全部连接"),
     ("nav.new_window_short", "New Win", "新窗口"),
@@ -142,12 +144,9 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     ("host.list_view", "List", "列表"),
     ("host.all_connections", "All Connections", "全部连接"),
     ("host.total_prefix", "Total", "共"),
-    (
-        "host.empty_title",
-        "Your next connection starts here",
-        "从这里开启你的下一次连接",
-    ),
+    ("host.empty_title", "Your next connection starts here", "从这里开启你的下一次连接"),
     ("host.empty_no_match", "No matching hosts", "未找到匹配的主机"),
+    ("host.clear_filters", "Show All Hosts", "显示全部主机"),
     (
         "host.empty_detail",
         "Save a host or import an OpenSSH config. Credentials stay on your computer; AI actions remain under your control.",
@@ -408,6 +407,11 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     ("broadcast.active_count", "Broadcast Targets", "广播目标数"),
     // Resource Monitor
     ("monitor.title", "System Resources", "系统资源监控"),
+    (
+        "monitor.subtitle",
+        "Real-time CPU, memory, network, disk, and process telemetry.",
+        "实时监控 CPU、内存、网络、磁盘吞吐与远程进程状态。",
+    ),
     ("monitor.cpu", "CPU", "处理器"),
     ("monitor.memory", "Memory", "内存"),
     ("monitor.disk", "Disk", "磁盘"),
