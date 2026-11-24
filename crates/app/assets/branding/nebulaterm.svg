@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bg-base" x1="48" y1="24" x2="464" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#19182e"/>
+      <stop offset="55%" stop-color="#121321"/>
+      <stop offset="100%" stop-color="#0d0e18"/>
+    </linearGradient>
+    <radialGradient id="nebula-glow" cx="46%" cy="42%" r="48%" fx="44%" fy="38%">
+      <stop offset="0%" stop-color="#7c5cff" stop-opacity="0.72"/>
+      <stop offset="45%" stop-color="#6d4aff" stop-opacity="0.34"/>
+      <stop offset="78%" stop-color="#4829b8" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#121321" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="star-aura" cx="68%" cy="38%" r="22%">
+      <stop offset="0%" stop-color="#c4b2ff" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#6d4aff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim-stroke" x1="32" y1="32" x2="480" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c8b6ff" stop-opacity="0.58"/>
+      <stop offset="50%" stop-color="#9474f4" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#6d4aff" stop-opacity="0.34"/>
+    </linearGradient>
+    <linearGradient id="prompt-fill" x1="140" y1="168" x2="368" y2="352" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="65%" stop-color="#efeaff"/>
+      <stop offset="100%" stop-color="#dcd2ff"/>
+    </linearGradient>
+    <linearGradient id="spark-fill" x1="316" y1="154" x2="348" y2="254" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#e7dcff"/>
+      <stop offset="100%" stop-color="#b49cff"/>
+    </linearGradient>
+    <filter id="soft-glow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="7" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- 现代圆角方形底座（带玻璃渐变内描边） -->
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#bg-base)"/>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#nebula-glow)"/>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#star-aura)"/>
+  <rect x="19" y="19" width="474" height="474" rx="105" stroke="url(#rim-stroke)" stroke-width="6"/>
+
+  <!-- 终端提示符 > -->
+  <path
+    d="M164 186L234 256L164 326"
+    stroke="#9474f4"
+    stroke-opacity="0.55"
+    stroke-width="46"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    filter="url(#soft-glow)"
+  />
+  <path
+    d="M164 186L234 256L164 326"
+    stroke="url(#prompt-fill)"
+    stroke-width="34"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- 终端光标下划线 _ -->
+  <rect
+    x="244"
+    y="306"
+    width="124"
+    height="36"
+    rx="18"
+    fill="#9474f4"
+    fill-opacity="0.45"
+    filter="url(#soft-glow)"
+  />
+  <rect x="248" y="309" width="116" height="30" rx="15" fill="url(#prompt-fill)"/>
+
+  <!-- AI 四角星芒与伴星 -->
+  <path
+    d="M318 152C322.5 186.5 331.5 195.5 366 200C331.5 204.5 322.5 213.5 318 248C313.5 213.5 304.5 204.5 270 200C304.5 195.5 313.5 186.5 318 152Z"
+    fill="url(#spark-fill)"
+    filter="url(#soft-glow)"
+  />
+  <path
+    d="M356 154C357.6 164.2 360.8 167.4 371 169C360.8 170.6 357.6 173.8 356 184C354.4 173.8 351.2 170.6 341 169C351.2 167.4 354.4 164.2 356 154Z"
+    fill="#efeaff"
+  />
+  <circle cx="354" cy="233" r="5" fill="#d7c9ff" fill-opacity="0.9"/>
+</svg>

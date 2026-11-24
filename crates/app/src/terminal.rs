@@ -413,7 +413,7 @@ impl SessionRecorder {
             .open(&path)
             .with_context(|| format!("Open session log {}", path.display()))?;
         let mut writer = BufWriter::new(file);
-        writeln!(writer, "# Qshell session log started at {} UTC", utc_timestamp_now())
+        writeln!(writer, "# NebulaTerm session log started at {} UTC", utc_timestamp_now())
             .context("Write session log header")?;
         writer.flush().context("Flush session log header")?;
         Ok(Self {
@@ -464,7 +464,7 @@ impl SessionRecorder {
             writeln!(self.writer)?;
             self.at_line_start = true;
         }
-        writeln!(self.writer, "# Qshell session log stopped at {} UTC", utc_timestamp_now())?;
+        writeln!(self.writer, "# NebulaTerm session log stopped at {} UTC", utc_timestamp_now())?;
         self.writer.flush()?;
         Ok(())
     }
@@ -515,7 +515,7 @@ fn default_recording_file_path(dir: Option<&Path>) -> PathBuf {
         .map(Path::to_path_buf)
         .unwrap_or_else(default_downloads_dir);
     let stamp = utc_timestamp_now().replace([' ', ':'], "-");
-    base.join(format!("qshell-session-{stamp}.log"))
+    base.join(format!("nebulaterm-session-{stamp}.log"))
 }
 
 type FilesDroppedCallback = Rc<dyn Fn(Vec<PathBuf>, &mut Window, &mut App)>;
@@ -1034,7 +1034,7 @@ impl TerminalView {
         let filename = suggested
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("qshell-session.log")
+            .unwrap_or("nebulaterm-session.log")
             .to_owned();
         cx.spawn(async move |this, cx| {
             let picked = smol::unblock(move || {
@@ -2411,7 +2411,7 @@ mod tests {
     #[test]
     fn session_recorder_writes_clean_timestamped_lines_to_disk() {
         let temp_dir = std::env::temp_dir().join(format!(
-            "qshell-rec-test-{}",
+            "nebulaterm-rec-test-{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -2426,10 +2426,10 @@ mod tests {
             rec.finish().unwrap();
         }
         let saved = std::fs::read_to_string(&log_path).unwrap();
-        assert!(saved.contains("# Qshell session log started at"));
+        assert!(saved.contains("# NebulaTerm session log started at"));
         assert!(saved.contains("hello 中文\n"));
         assert!(saved.contains("second line\n"));
-        assert!(saved.contains("# Qshell session log stopped at"));
+        assert!(saved.contains("# NebulaTerm session log stopped at"));
         assert!(!saved.contains("\x1b"));
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

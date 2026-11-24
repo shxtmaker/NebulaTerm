@@ -1,12 +1,14 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$dataDir = if (-not [string]::IsNullOrWhiteSpace($env:AI_SSH_DATA_DIR)) {
+$dataDir = if (-not [string]::IsNullOrWhiteSpace($env:NEBULATERM_DATA_DIR)) {
+    $env:NEBULATERM_DATA_DIR
+} elseif (-not [string]::IsNullOrWhiteSpace($env:AI_SSH_DATA_DIR)) {
     $env:AI_SSH_DATA_DIR
 } elseif (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-    Join-Path $env:LOCALAPPDATA 'AI-SSH'
+    Join-Path $env:LOCALAPPDATA 'NebulaTerm'
 } else {
-    throw 'Either AI_SSH_DATA_DIR or LOCALAPPDATA must be set.'
+    throw 'Either NEBULATERM_DATA_DIR, AI_SSH_DATA_DIR or LOCALAPPDATA must be set.'
 }
 
 $destination = Join-Path $dataDir 'tools\qoder'

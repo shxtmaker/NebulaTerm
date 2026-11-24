@@ -571,12 +571,23 @@ fn standard_cli_install_dirs() -> Vec<PathBuf> {
 }
 
 fn default_data_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("AI_SSH_DATA_DIR") {
+    if let Some(dir) = std::env::var_os("NEBULATERM_DATA_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(|root| PathBuf::from(root).join("AI-SSH"))
+    if let Some(dir) = std::env::var_os("AI_SSH_DATA_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let root = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("HOME"))?;
+    let root_path = PathBuf::from(root);
+    let primary = root_path.join("NebulaTerm");
+    if primary.exists() {
+        return Some(primary);
+    }
+    let legacy = root_path.join("AI-SSH");
+    if legacy.exists() {
+        return Some(legacy);
+    }
+    Some(primary)
 }
 
 fn local_qoder_binary_path(data_dir: &Path) -> PathBuf {

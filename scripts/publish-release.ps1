@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    生成校验清单并将 Qshell 发行产物发布到 Gitea Release。
+    生成校验清单并将 NebulaTerm 发行产物发布到 Gitea Release。
 
 .DESCRIPTION
     1. 通过 `git credential fill` 动态获取 Gitea 凭据（严禁硬编码或输出任何凭据/Authorization 头）。
@@ -25,7 +25,7 @@
     可选内联 Release Notes 文本。
 
 .PARAMETER ReleaseName
-    可选 Release 标题，默认为 "Qshell <Tag>"。
+    可选 Release 标题，默认为 "NebulaTerm <Tag>"。
 
 .PARAMETER TargetCommitish
     创建新 Release 时可选指定的目标分支或提交哈希。
@@ -300,7 +300,7 @@ if (-not (Test-Path -LiteralPath $resolvedDistDir -PathType Container)) {
 }
 
 $resolvedReleaseName = if ([string]::IsNullOrWhiteSpace($ReleaseName)) {
-    "Qshell $cleanTag"
+    "NebulaTerm $cleanTag"
 } else {
     $ReleaseName.Trim()
 }
@@ -346,7 +346,7 @@ if ($PSCmdlet.ShouldProcess($shaSumsPath, 'Generate SHA256SUMS.txt')) {
 
 if (-not $hasExplicitNotes) {
     $assetBullets = ($installerFiles | ForEach-Object { "- $($_.Name)" }) -join "`n"
-    $resolvedNotes = "Qshell $cleanTag release packages:`n`n$assetBullets`n- SHA256SUMS.txt"
+    $resolvedNotes = "NebulaTerm $cleanTag release packages:`n`n$assetBullets`n- SHA256SUMS.txt"
 }
 
 $filesToUpload = New-Object System.Collections.Generic.List[System.IO.FileInfo]
@@ -360,7 +360,7 @@ if (Test-Path -LiteralPath $shaSumsPath -PathType Leaf) {
 $apiRepoBase = "$($repoInfo.BaseUrl)/api/v1/repos/$($repoInfo.Owner)/$($repoInfo.Repo)"
 $escapedTag = [Uri]::EscapeDataString($cleanTag)
 
-Write-Output "=== Qshell Gitea Release 发布 ==="
+Write-Output "=== NebulaTerm Gitea Release 发布 ==="
 Write-Output "目标仓库 : $($repoInfo.BaseUrl)/$($repoInfo.Owner)/$($repoInfo.Repo)"
 Write-Output "目标标签 : $cleanTag"
 Write-Output "发行目录 : $resolvedDistDir"
@@ -371,7 +371,7 @@ $httpClient = [System.Net.Http.HttpClient]::new()
 try {
     $httpClient.Timeout = [TimeSpan]::FromMinutes(10)
     $httpClient.DefaultRequestHeaders.TryAddWithoutValidation('Authorization', $authHeaderValue) | Out-Null
-    $httpClient.DefaultRequestHeaders.TryAddWithoutValidation('User-Agent', 'Qshell-Release-Publisher') | Out-Null
+    $httpClient.DefaultRequestHeaders.TryAddWithoutValidation('User-Agent', 'NebulaTerm-Release-Publisher') | Out-Null
     $authHeaderValue = $null
 
     # 2. 检查指定 Tag 的 Release 是否已存在。

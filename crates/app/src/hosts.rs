@@ -527,7 +527,7 @@ impl Workspace {
 
     fn export_vault(&mut self, cx: &mut Context<Self>) {
         let lang = self.lang();
-        let selected = save_path(cx, &self.data_dir, "ai-ssh-workspace.json");
+        let selected = save_path(cx, &self.data_dir, "nebulaterm-workspace.json");
         let data = self.data.clone();
         cx.spawn(async move |this, cx| {
             let result = match selected.await {

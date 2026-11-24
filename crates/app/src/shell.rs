@@ -3,7 +3,7 @@ use crate::{
     assistant::{AssistantState, active_cli_display_name},
     files::FilesState,
     hosts::HostEditor,
-    icons::{AppIcon, icon},
+    icons::{AppIcon, BRAND_LOGO_PATH, icon},
     library::LibraryEditor,
     terminal::{TerminalView, monitor_ui::ResourceMonitorView},
     theme,
@@ -2850,16 +2850,11 @@ impl Workspace {
                     .py_2p5()
                     .mb_2()
                     .child(
-                        div()
+                        img(BRAND_LOGO_PATH)
                             .size(px(36.))
                             .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(theme::accent())
-                            .text_color(rgb(0xffffff))
                             .rounded_lg()
-                            .child(icon(AppIcon::Terminal, 18.)),
+                            .object_fit(ObjectFit::Contain),
                     )
                     .child(
                         div()
@@ -2870,7 +2865,7 @@ impl Workspace {
                                 div()
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Qshell"),
+                                    .child("NebulaTerm"),
                             )
                             .child(
                                 div()
@@ -3868,7 +3863,7 @@ impl Render for Workspace {
                             )),
                     )
                     .child(div().flex_1())
-                    .child(format!("Qshell v{}", env!("CARGO_PKG_VERSION"))),
+                    .child(format!("NebulaTerm v{}", env!("CARGO_PKG_VERSION"))),
             )
             .when_some(self.confirmation.clone(), |body, action| {
                 body.child(self.render_confirmation(&action, cx))

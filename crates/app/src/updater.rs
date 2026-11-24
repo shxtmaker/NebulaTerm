@@ -359,7 +359,7 @@ fn fetch_json_with_status(url: &str) -> Result<(u16, String)> {
         "-H",
         "Accept: application/json",
         "-H",
-        "User-Agent: Qshell-Updater",
+        "User-Agent: NebulaTerm-Updater",
         "--write-out",
         "\n%{http_code}",
         url,
@@ -462,7 +462,7 @@ pub fn download_asset(url: &str, dest_dir: &Path, filename: &str) -> Result<Path
         "--max-time",
         "120",
         "-H",
-        "User-Agent: Qshell-Updater",
+        "User-Agent: NebulaTerm-Updater",
         "-o",
     ]);
     cmd.arg(&destination);

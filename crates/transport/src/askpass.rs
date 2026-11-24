@@ -16,10 +16,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-pub const ENV_HELPER_FLAG: &str = "QSHELL_ASKPASS_HELPER";
-pub const ENV_ADDR: &str = "QSHELL_ASKPASS_ADDR";
-pub const ENV_TOKEN: &str = "QSHELL_ASKPASS_TOKEN";
-pub const ENV_BIN_OVERRIDE: &str = "QSHELL_ASKPASS_BIN";
+pub const ENV_HELPER_FLAG: &str = "NEBULATERM_ASKPASS_HELPER";
+pub const ENV_ADDR: &str = "NEBULATERM_ASKPASS_ADDR";
+pub const ENV_TOKEN: &str = "NEBULATERM_ASKPASS_TOKEN";
+pub const ENV_BIN_OVERRIDE: &str = "NEBULATERM_ASKPASS_BIN";
+const LEGACY_ENV_BIN_OVERRIDE: &str = "QSHELL_ASKPASS_BIN";
 
 static SELF_HELPER_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -171,7 +172,7 @@ impl AskpassSession {
         vec![
             ("SSH_ASKPASS".into(), self.helper_path.as_os_str().to_owned()),
             ("SSH_ASKPASS_REQUIRE".into(), "force".into()),
-            ("DISPLAY".into(), "qshell:0".into()),
+            ("DISPLAY".into(), "nebulaterm:0".into()),
             (ENV_HELPER_FLAG.into(), "1".into()),
             (ENV_ADDR.into(), self.addr.to_string().into()),
             (ENV_TOKEN.into(), self.token.clone().into()),
@@ -251,7 +252,9 @@ fn handle_client(
 }
 
 pub fn resolve_helper_executable() -> Result<PathBuf> {
-    if let Some(override_bin) = std::env::var_os(ENV_BIN_OVERRIDE) {
+    if let Some(override_bin) = std::env::var_os(ENV_BIN_OVERRIDE)
+        .or_else(|| std::env::var_os(LEGACY_ENV_BIN_OVERRIDE))
+    {
         let path = PathBuf::from(override_bin);
         if path.is_file() {
             return Ok(path);
@@ -259,9 +262,9 @@ pub fn resolve_helper_executable() -> Result<PathBuf> {
     }
 
     let bin_name = if cfg!(windows) {
-        "qshell-askpass.exe"
+        "nebulaterm-askpass.exe"
     } else {
-        "qshell-askpass"
+        "nebulaterm-askpass"
     };
 
     if let Ok(exe) = std::env::current_exe() {
@@ -362,7 +365,7 @@ mod tests {
         // Verify env wiring never leaks password value.
         let envs = session.env_vars();
         assert!(envs.iter().any(|(k, v)| k == "SSH_ASKPASS_REQUIRE" && v == "force"));
-        assert!(envs.iter().any(|(k, v)| k == "DISPLAY" && v == "qshell:0"));
+        assert!(envs.iter().any(|(k, v)| k == "DISPLAY" && v == "nebulaterm:0"));
         assert!(
             !envs
                 .iter()

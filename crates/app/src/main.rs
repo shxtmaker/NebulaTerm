@@ -47,7 +47,7 @@ impl Global for AppShellController {}
 impl AppShellController {
     pub fn open_new_window(&self, cx: &mut App) {
         if let Err(error) = open_workspace_window(&self.inner, cx) {
-            eprintln!("Could not open new Qshell window: {error:#}");
+            eprintln!("Could not open new NebulaTerm window: {error:#}");
         }
     }
 
@@ -168,6 +168,9 @@ fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> a
 
     let after_hwnds = tray::snapshot_visible_thread_windows();
     let captured_hwnd = after_hwnds.difference(&before_hwnds).next().copied();
+    if let Some(hwnd) = captured_hwnd {
+        tray::apply_window_icon(hwnd);
+    }
     hwnd_cell.set(captured_hwnd);
 
     if let Some(workspace) = workspace_cell.borrow_mut().take() {
@@ -222,7 +225,7 @@ fn main() {
     ssh_transport::askpass::enable_self_helper();
 
     if let Err(error) = run() {
-        eprintln!("Qshell could not start: {error:#}");
+        eprintln!("NebulaTerm could not start: {error:#}");
         rfd::MessageDialog::new()
             .set_title(tr(Lang::default(), "app.startup_error"))
             .set_description(format!("{error:#}"))
@@ -231,16 +234,97 @@ fn main() {
     }
 }
 
+/// 解析 NebulaTerm 用户数据目录，并在首次升级时无损迁移旧版 `AI-SSH` 目录数据。
+fn resolve_and_migrate_data_dir() -> anyhow::Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("NEBULATERM_DATA_DIR").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(dir);
+        std::fs::create_dir_all(&path)?;
+        return Ok(path);
+    }
+    if let Some(dir) = std::env::var_os("AI_SSH_DATA_DIR").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(dir);
+        std::fs::create_dir_all(&path)?;
+        return Ok(path);
+    }
+
+    let root = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("HOME"))
+        .unwrap_or_else(|| ".".into());
+    let root_path = PathBuf::from(root);
+    let target_dir = root_path.join("NebulaTerm");
+    let legacy_dir = root_path.join("AI-SSH");
+
+    if let Err(err) = migrate_legacy_data_dir_if_needed(&legacy_dir, &target_dir) {
+        eprintln!("Warning: legacy AI-SSH data migration skipped: {err:#}");
+    }
+    std::fs::create_dir_all(&target_dir)?;
+    Ok(target_dir)
+}
+
+/// 当新数据目录尚无 `workspace.db` 且旧版 `AI-SSH` 目录存在数据时，执行无损复制迁移。
+fn migrate_legacy_data_dir_if_needed(
+    legacy_dir: &std::path::Path,
+    target_dir: &std::path::Path,
+) -> std::io::Result<bool> {
+    if target_dir.join("workspace.db").exists() || !legacy_dir.join("workspace.db").is_file() {
+        return Ok(false);
+    }
+
+    std::fs::create_dir_all(target_dir)?;
+    for file_name in [
+        "workspace.db",
+        "workspace.db-wal",
+        "workspace.db-shm",
+        "known_hosts",
+    ] {
+        let src = legacy_dir.join(file_name);
+        let dst = target_dir.join(file_name);
+        if !dst.exists()
+            && std::fs::symlink_metadata(&src)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+        {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+
+    for dir_name in ["ai", "logs", "tools", "twemoji", "wallpapers"] {
+        let src = legacy_dir.join(dir_name);
+        let dst = target_dir.join(dir_name);
+        if std::fs::symlink_metadata(&src)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false)
+        {
+            copy_dir_non_destructive(&src, &dst)?;
+        }
+    }
+
+    Ok(true)
+}
+
+fn copy_dir_non_destructive(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let target_path = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_non_destructive(&entry.path(), &target_path)?;
+        } else if file_type.is_file() && !target_path.exists() {
+            std::fs::copy(entry.path(), target_path)?;
+        }
+    }
+    Ok(())
+}
+
 fn run() -> anyhow::Result<()> {
-    let data_dir = std::env::var_os("AI_SSH_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let root = std::env::var_os("LOCALAPPDATA")
-                .or_else(|| std::env::var_os("HOME"))
-                .unwrap_or_else(|| ".".into());
-            PathBuf::from(root).join("AI-SSH")
-        });
-    std::fs::create_dir_all(&data_dir)?;
+    let data_dir = resolve_and_migrate_data_dir()?;
     let store = Store::open(data_dir.join("workspace.db"))?;
     let initial_data = store.load()?;
     drop(store);
@@ -335,4 +419,58 @@ fn run() -> anyhow::Result<()> {
             cx.activate(true);
         });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::migrate_legacy_data_dir_if_needed;
+
+    #[test]
+    fn migrates_legacy_ai_ssh_data_dir_non_destructively_and_never_overwrites() {
+        let base = std::env::temp_dir().join(format!(
+            "nebulaterm-migrate-test-{}",
+            core_model::new_id()
+        ));
+        let legacy = base.join("AI-SSH");
+        let target = base.join("NebulaTerm");
+
+        std::fs::create_dir_all(legacy.join("ai")).unwrap();
+        std::fs::create_dir_all(legacy.join("tools").join("qoder")).unwrap();
+        std::fs::write(legacy.join("workspace.db"), b"legacy-sqlite-data").unwrap();
+        std::fs::write(legacy.join("known_hosts"), b"example.com ssh-ed25519 AAAA\n").unwrap();
+        std::fs::write(legacy.join("ai").join("history.json"), b"{\"ok\":true}").unwrap();
+        std::fs::write(legacy.join("tools").join("qoder").join("flag.txt"), b"v1").unwrap();
+
+        // 首次启动：目标目录尚无 workspace.db，应自动无损迁移并保留旧目录。
+        let migrated = migrate_legacy_data_dir_if_needed(&legacy, &target).unwrap();
+        assert!(migrated);
+        assert_eq!(
+            std::fs::read(target.join("workspace.db")).unwrap(),
+            b"legacy-sqlite-data"
+        );
+        assert_eq!(
+            std::fs::read(target.join("known_hosts")).unwrap(),
+            b"example.com ssh-ed25519 AAAA\n"
+        );
+        assert_eq!(
+            std::fs::read(target.join("ai").join("history.json")).unwrap(),
+            b"{\"ok\":true}"
+        );
+        assert_eq!(
+            std::fs::read(target.join("tools").join("qoder").join("flag.txt")).unwrap(),
+            b"v1"
+        );
+        assert!(legacy.join("workspace.db").is_file(), "旧目录文件必须无损保留");
+
+        // 二次启动：目标目录已存在 workspace.db，绝不覆盖新数据。
+        std::fs::write(target.join("workspace.db"), b"new-nebulaterm-data").unwrap();
+        let migrated_again = migrate_legacy_data_dir_if_needed(&legacy, &target).unwrap();
+        assert!(!migrated_again);
+        assert_eq!(
+            std::fs::read(target.join("workspace.db")).unwrap(),
+            b"new-nebulaterm-data"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

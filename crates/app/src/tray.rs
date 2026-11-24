@@ -71,7 +71,7 @@ impl TrayController {
             let stopped_ref = Arc::clone(&stopped);
             let (ready_tx, ready_rx) = mpsc::sync_channel::<anyhow::Result<()>>(1);
             let handle = std::thread::Builder::new()
-                .name("qshell-tray".into())
+                .name("nebulaterm-tray".into())
                 .spawn(move || {
                     win32_tray::run_tray_loop(tx, labels_ref, hwnd_ref, stopped_ref, ready_tx);
                 })?;
@@ -174,6 +174,14 @@ pub fn show_window(hwnd: isize) {
     let _ = hwnd;
 }
 
+/// 将内嵌的 NebulaTerm 多分辨率应用图标应用到主窗口标题栏与任务栏。
+pub fn apply_window_icon(hwnd: isize) {
+    #[cfg(windows)]
+    win32_tray::apply_window_icon(hwnd);
+    #[cfg(not(windows))]
+    let _ = hwnd;
+}
+
 /// 将字符串编码为带结尾 NUL 的定长 UTF-16 缓冲区。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
@@ -209,6 +217,7 @@ mod win32_tray {
     const WM_NULL: u32 = 0x0000;
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
+    const WM_SETICON: u32 = 0x0080;
     const WM_COMMAND: u32 = 0x0111;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
@@ -217,6 +226,16 @@ mod win32_tray {
     const WM_APP: u32 = 0x8000;
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
     const WM_TRAY_REFRESH_TIP: u32 = WM_APP + 2;
+
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const IMAGE_ICON: u32 = 1;
+    const LR_SHARED: u32 = 0x0000_8000;
+    const SM_CXICON: i32 = 11;
+    const SM_CYICON: i32 = 12;
+    const SM_CXSMICON: i32 = 49;
+    const SM_CYSMICON: i32 = 50;
+    const APP_ICON_RES_ID: *const u16 = std::ptr::without_provenance(1);
 
     const GWLP_USERDATA: i32 = -21;
     const HWND_MESSAGE: Hwnd = -3isize as Hwnd;
@@ -328,7 +347,17 @@ mod win32_tray {
         fn TranslateMessage(lp_msg: *const MSG) -> i32;
         fn DispatchMessageW(lp_msg: *const MSG) -> isize;
         fn PostMessageW(h_wnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn SendMessageW(h_wnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize;
         fn LoadIconW(h_instance: Hinstance, lp_icon_name: *const u16) -> Hicon;
+        fn LoadImageW(
+            h_inst: Hinstance,
+            name: *const u16,
+            img_type: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> Hicon;
+        fn GetSystemMetrics(n_index: i32) -> i32;
         fn DestroyIcon(h_icon: Hicon) -> i32;
         fn CreatePopupMenu() -> Hmenu;
         fn AppendMenuW(
@@ -383,7 +412,19 @@ mod win32_tray {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    fn load_embedded_icon(cx: i32, cy: i32) -> Hicon {
+        unsafe {
+            let h_instance = GetModuleHandleW(null());
+            LoadImageW(h_instance, APP_ICON_RES_ID, IMAGE_ICON, cx, cy, LR_SHARED)
+        }
+    }
+
     fn load_app_icon() -> (Hicon, bool) {
+        let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
+        let shared_small = load_embedded_icon(cx, cy);
+        if !shared_small.is_null() {
+            return (shared_small, false);
+        }
         if let Ok(exe) = std::env::current_exe() {
             let wide = to_wide_null(&exe.to_string_lossy());
             let mut small: Hicon = null_mut();
@@ -394,6 +435,26 @@ mod win32_tray {
         }
         let fallback = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
         (fallback, false)
+    }
+
+    pub fn apply_window_icon(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let h = hwnd as Hwnd;
+        unsafe {
+            let small = load_embedded_icon(
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+            );
+            if !small.is_null() {
+                SendMessageW(h, WM_SETICON, ICON_SMALL, small as isize);
+            }
+            let big = load_embedded_icon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
+            if !big.is_null() {
+                SendMessageW(h, WM_SETICON, ICON_BIG, big as isize);
+            }
+        }
     }
 
     fn build_nid(hwnd: Hwnd, h_icon: Hicon, tooltip: &str) -> NOTIFYICONDATAW {
@@ -447,7 +508,7 @@ mod win32_tray {
                         .labels
                         .lock()
                         .map(|g| g.tooltip.clone())
-                        .unwrap_or_else(|_| "Qshell — AI SSH".into());
+                        .unwrap_or_else(|_| "NebulaTerm — AI SSH".into());
                     let nid = build_nid(hwnd, state.h_icon, &tooltip);
                     unsafe {
                         Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -549,7 +610,7 @@ mod win32_tray {
         ready_tx: SyncSender<anyhow::Result<()>>,
     ) {
         let class_name = to_wide_null(&format!(
-            "QshellTrayWindow_{}_{}",
+            "NebulaTermTrayWindow_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -574,7 +635,7 @@ mod win32_tray {
             return;
         }
 
-        let title = to_wide_null("QshellTray");
+        let title = to_wide_null("NebulaTermTray");
         let hwnd = unsafe {
             CreateWindowExW(
                 0,
@@ -610,7 +671,7 @@ mod win32_tray {
         let tooltip = labels
             .lock()
             .map(|g| g.tooltip.clone())
-            .unwrap_or_else(|_| "Qshell — AI SSH".into());
+            .unwrap_or_else(|_| "NebulaTerm — AI SSH".into());
         let nid = build_nid(hwnd, h_icon, &tooltip);
         if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } == 0 {
             unsafe {

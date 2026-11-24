@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build and package Qshell Linux x86_64 release installers (.deb and .tar.gz).
+# Build and package NebulaTerm Linux x86_64 release installers (.deb and .tar.gz).
 #
 # Usage:
-#   scripts/package-linux.sh [--version 0.2.0] [--out-dir DIR] [--target-dir DIR] [--binary PATH] [--skip-build]
+#   scripts/package-linux.sh [--version 0.3.0] [--out-dir DIR] [--target-dir DIR] [--binary PATH] [--skip-build]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -41,7 +41,7 @@ Options:
   --out-dir <dir>      Output directory for .deb and .tar.gz
                        (default: /mnt/h/AI/antigravity/Qshell/dist on WSL2, else <repo>/dist)
   --target-dir <dir>   Cargo target directory (default: /tmp/qshell-linux-target)
-  --binary <path>      Pre-built release binary path (default: <target-dir>/release/ai-ssh)
+  --binary <path>      Pre-built release binary path (default: <target-dir>/release/nebulaterm)
   --skip-build         Skip cargo build --release and package existing binary
   -h, --help           Show this help message
 EOF
@@ -109,15 +109,15 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
         echo "error: cargo not found in PATH (install Rust via rustup first)" >&2
         exit 1
     fi
-    echo "==> Building Qshell ${VERSION} release binary for Linux x86_64..."
+    echo "==> Building NebulaTerm ${VERSION} release binary for Linux x86_64..."
     (
         cd "${REPO_ROOT}"
-        cargo build --release --locked -p ai-ssh --target-dir "${TARGET_DIR}"
+        cargo build --release --locked -p nebulaterm --target-dir "${TARGET_DIR}"
     )
 fi
 
 if [[ -z "${BINARY_PATH}" ]]; then
-    BINARY_PATH="${TARGET_DIR}/release/ai-ssh"
+    BINARY_PATH="${TARGET_DIR}/release/nebulaterm"
 fi
 if [[ ! -f "${BINARY_PATH}" ]]; then
     echo "error: release binary not found: ${BINARY_PATH}" >&2
@@ -133,31 +133,36 @@ fi
 
 mkdir -p "${OUT_DIR}"
 
-WORK_TMP="$(mktemp -d /tmp/qshell-pkg-XXXXXX)"
+WORK_TMP="$(mktemp -d /tmp/nebulaterm-pkg-XXXXXX)"
 cleanup() {
     rm -rf "${WORK_TMP}"
 }
 trap cleanup EXIT
 
+BRAND_DIR="${REPO_ROOT}/crates/app/assets/branding"
+
 DESKTOP_CONTENT='[Desktop Entry]
 Version=1.0
 Type=Application
-Name=Qshell
-GenericName=AI SSH Terminal Client
+Name=NebulaTerm
+Name[zh_CN]=星云终端 NebulaTerm
+GenericName=AI SSH Terminal Workspace
+GenericName[zh_CN]=AI 终端工作台
 Comment=GPU-accelerated SSH, SFTP, Serial, Telnet & AI-assisted terminal client
-Exec=/usr/bin/qshell
-Icon=utilities-terminal
+Comment[zh_CN]=GPU 加速的 SSH、SFTP、串口、Telnet 与 AI 终端工作台
+Exec=/usr/bin/nebulaterm
+Icon=nebulaterm
 Terminal=false
 Categories=System;TerminalEmulator;Network;Development;
-Keywords=ssh;sftp;terminal;shell;telnet;serial;ai;
+Keywords=ssh;sftp;terminal;shell;telnet;serial;ai;nebulaterm;
 StartupNotify=true
-StartupWMClass=Qshell
+StartupWMClass=NebulaTerm
 '
 
 # ----------------------------------------------------------------------------
-# 1. Build Debian package: Qshell-<Version>-linux-x86_64.deb
+# 1. Build Debian package: NebulaTerm-<Version>-linux-x86_64.deb
 # ----------------------------------------------------------------------------
-DEB_NAME="Qshell-${VERSION}-linux-x86_64.deb"
+DEB_NAME="NebulaTerm-${VERSION}-linux-x86_64.deb"
 DEB_STAGE="${WORK_TMP}/deb-root"
 DEB_OUT_TMP="${WORK_TMP}/${DEB_NAME}"
 DEB_OUT="${OUT_DIR}/${DEB_NAME}"
@@ -165,17 +170,24 @@ DEB_OUT="${OUT_DIR}/${DEB_NAME}"
 mkdir -p \
     "${DEB_STAGE}/DEBIAN" \
     "${DEB_STAGE}/usr/bin" \
-    "${DEB_STAGE}/usr/share/applications"
+    "${DEB_STAGE}/usr/share/applications" \
+    "${DEB_STAGE}/usr/share/icons/hicolor/scalable/apps" \
+    "${DEB_STAGE}/usr/share/icons/hicolor/128x128/apps" \
+    "${DEB_STAGE}/usr/share/icons/hicolor/256x256/apps" \
+    "${DEB_STAGE}/usr/share/icons/hicolor/512x512/apps"
 
-install -m 0755 "${BINARY_PATH}" "${DEB_STAGE}/usr/bin/qshell"
-ln -s qshell "${DEB_STAGE}/usr/bin/ai-ssh"
-printf '%s' "${DESKTOP_CONTENT}" > "${DEB_STAGE}/usr/share/applications/qshell.desktop"
-chmod 0644 "${DEB_STAGE}/usr/share/applications/qshell.desktop"
+install -m 0755 "${BINARY_PATH}" "${DEB_STAGE}/usr/bin/nebulaterm"
+printf '%s' "${DESKTOP_CONTENT}" > "${DEB_STAGE}/usr/share/applications/nebulaterm.desktop"
+chmod 0644 "${DEB_STAGE}/usr/share/applications/nebulaterm.desktop"
+install -m 0644 "${BRAND_DIR}/nebulaterm.svg" "${DEB_STAGE}/usr/share/icons/hicolor/scalable/apps/nebulaterm.svg"
+install -m 0644 "${BRAND_DIR}/nebulaterm-128.png" "${DEB_STAGE}/usr/share/icons/hicolor/128x128/apps/nebulaterm.png"
+install -m 0644 "${BRAND_DIR}/nebulaterm-256.png" "${DEB_STAGE}/usr/share/icons/hicolor/256x256/apps/nebulaterm.png"
+install -m 0644 "${BRAND_DIR}/nebulaterm-512.png" "${DEB_STAGE}/usr/share/icons/hicolor/512x512/apps/nebulaterm.png"
 
 INSTALLED_KB="$(du -sk "${DEB_STAGE}/usr" | awk '{print $1}')"
 
 cat > "${DEB_STAGE}/DEBIAN/control" <<EOF
-Package: qshell
+Package: nebulaterm
 Version: ${VERSION}
 Section: net
 Priority: optional
@@ -183,11 +195,14 @@ Architecture: amd64
 Installed-Size: ${INSTALLED_KB}
 Depends: libc6, libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1, libwayland-client0
 Recommends: openssh-client, curl, xdg-utils
-Maintainer: Qshell Contributors <noreply@qshell.local>
-Description: GPU-accelerated AI SSH, SFTP, Serial & Telnet desktop client
- Qshell is a fast native desktop terminal built with Rust and GPUI, featuring
- SSH/SFTP file management, ZMODEM, port forwarding, real-time resource
- monitoring, and multi-CLI AI assistant integration.
+Provides: qshell
+Replaces: qshell
+Conflicts: qshell
+Maintainer: NebulaTerm Contributors <noreply@nebulaterm.local>
+Description: GPU-accelerated AI SSH, SFTP, Serial & Telnet desktop workspace
+ NebulaTerm is a fast native desktop terminal built with Rust and GPUI,
+ featuring SSH/SFTP file management, ZMODEM, port forwarding, real-time
+ resource monitoring, and multi-CLI AI assistant integration.
 EOF
 chmod 0644 "${DEB_STAGE}/DEBIAN/control"
 chmod 0755 "${DEB_STAGE}/DEBIAN"
@@ -201,31 +216,35 @@ dpkg-deb --info "${DEB_OUT_TMP}"
 dpkg-deb --contents "${DEB_OUT_TMP}"
 
 # ----------------------------------------------------------------------------
-# 2. Build portable tarball: Qshell-<Version>-linux-x86_64.tar.gz
+# 2. Build portable tarball: NebulaTerm-<Version>-linux-x86_64.tar.gz
 # ----------------------------------------------------------------------------
-TAR_DIR_NAME="Qshell-${VERSION}-linux-x86_64"
+TAR_DIR_NAME="NebulaTerm-${VERSION}-linux-x86_64"
 TAR_NAME="${TAR_DIR_NAME}.tar.gz"
 TAR_STAGE="${WORK_TMP}/tar-root"
 TAR_PKG_DIR="${TAR_STAGE}/${TAR_DIR_NAME}"
 TAR_OUT_TMP="${WORK_TMP}/${TAR_NAME}"
 TAR_OUT="${OUT_DIR}/${TAR_NAME}"
 
-mkdir -p "${TAR_PKG_DIR}"
-install -m 0755 "${BINARY_PATH}" "${TAR_PKG_DIR}/qshell"
-printf '%s' "${DESKTOP_CONTENT}" > "${TAR_PKG_DIR}/qshell.desktop"
-chmod 0644 "${TAR_PKG_DIR}/qshell.desktop"
+mkdir -p "${TAR_PKG_DIR}/icons"
+install -m 0755 "${BINARY_PATH}" "${TAR_PKG_DIR}/nebulaterm"
+printf '%s' "${DESKTOP_CONTENT}" > "${TAR_PKG_DIR}/nebulaterm.desktop"
+chmod 0644 "${TAR_PKG_DIR}/nebulaterm.desktop"
+install -m 0644 "${BRAND_DIR}/nebulaterm.svg" "${TAR_PKG_DIR}/icons/nebulaterm.svg"
+install -m 0644 "${BRAND_DIR}/nebulaterm-128.png" "${TAR_PKG_DIR}/icons/nebulaterm-128.png"
+install -m 0644 "${BRAND_DIR}/nebulaterm-256.png" "${TAR_PKG_DIR}/icons/nebulaterm-256.png"
+install -m 0644 "${BRAND_DIR}/nebulaterm-512.png" "${TAR_PKG_DIR}/icons/nebulaterm-512.png"
 
 cat > "${TAR_PKG_DIR}/install.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Install or uninstall Qshell from the portable Linux x86_64 tarball.
+# Install or uninstall NebulaTerm from the portable Linux x86_64 tarball.
 #
 # Usage:
 #   ./install.sh                  # User install into ~/.local (no root required)
 #   ./install.sh --system         # System-wide install into /usr/local (requires root/sudo)
 #   ./install.sh --prefix DIR     # Custom install prefix
-#   ./install.sh --uninstall      # Remove Qshell from the selected prefix
+#   ./install.sh --uninstall      # Remove NebulaTerm from the selected prefix
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${HOME}/.local"
@@ -258,64 +277,96 @@ done
 
 BIN_DIR="${PREFIX}/bin"
 APP_DIR="${PREFIX}/share/applications"
+ICON_BASE="${PREFIX}/share/icons/hicolor"
 
 if [[ "${UNINSTALL}" -eq 1 ]]; then
-    rm -f "${BIN_DIR}/qshell" "${BIN_DIR}/ai-ssh" "${APP_DIR}/qshell.desktop"
+    rm -f \
+        "${BIN_DIR}/nebulaterm" \
+        "${APP_DIR}/nebulaterm.desktop" \
+        "${ICON_BASE}/scalable/apps/nebulaterm.svg" \
+        "${ICON_BASE}/128x128/apps/nebulaterm.png" \
+        "${ICON_BASE}/256x256/apps/nebulaterm.png" \
+        "${ICON_BASE}/512x512/apps/nebulaterm.png"
     if command -v update-desktop-database >/dev/null 2>&1 && [[ -d "${APP_DIR}" ]]; then
         update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
     fi
-    echo "Uninstalled Qshell from ${PREFIX}."
+    if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -d "${ICON_BASE}" ]]; then
+        gtk-update-icon-cache -f -t "${ICON_BASE}" >/dev/null 2>&1 || true
+    fi
+    echo "Uninstalled NebulaTerm from ${PREFIX}."
     exit 0
 fi
 
-if [[ ! -f "${SCRIPT_DIR}/qshell" ]]; then
-    echo "error: qshell binary not found next to install.sh" >&2
+if [[ ! -f "${SCRIPT_DIR}/nebulaterm" ]]; then
+    echo "error: nebulaterm binary not found next to install.sh" >&2
     exit 1
 fi
 
-mkdir -p "${BIN_DIR}" "${APP_DIR}"
-install -m 0755 "${SCRIPT_DIR}/qshell" "${BIN_DIR}/qshell"
-ln -sf qshell "${BIN_DIR}/ai-ssh"
+mkdir -p \
+    "${BIN_DIR}" \
+    "${APP_DIR}" \
+    "${ICON_BASE}/scalable/apps" \
+    "${ICON_BASE}/128x128/apps" \
+    "${ICON_BASE}/256x256/apps" \
+    "${ICON_BASE}/512x512/apps"
 
-sed "s|^Exec=.*|Exec=${BIN_DIR}/qshell|" "${SCRIPT_DIR}/qshell.desktop" > "${APP_DIR}/qshell.desktop"
-chmod 0644 "${APP_DIR}/qshell.desktop"
+install -m 0755 "${SCRIPT_DIR}/nebulaterm" "${BIN_DIR}/nebulaterm"
+if [[ -f "${SCRIPT_DIR}/icons/nebulaterm.svg" ]]; then
+    install -m 0644 "${SCRIPT_DIR}/icons/nebulaterm.svg" "${ICON_BASE}/scalable/apps/nebulaterm.svg"
+fi
+if [[ -f "${SCRIPT_DIR}/icons/nebulaterm-128.png" ]]; then
+    install -m 0644 "${SCRIPT_DIR}/icons/nebulaterm-128.png" "${ICON_BASE}/128x128/apps/nebulaterm.png"
+fi
+if [[ -f "${SCRIPT_DIR}/icons/nebulaterm-256.png" ]]; then
+    install -m 0644 "${SCRIPT_DIR}/icons/nebulaterm-256.png" "${ICON_BASE}/256x256/apps/nebulaterm.png"
+fi
+if [[ -f "${SCRIPT_DIR}/icons/nebulaterm-512.png" ]]; then
+    install -m 0644 "${SCRIPT_DIR}/icons/nebulaterm-512.png" "${ICON_BASE}/512x512/apps/nebulaterm.png"
+fi
+
+sed "s|^Exec=.*|Exec=${BIN_DIR}/nebulaterm|" "${SCRIPT_DIR}/nebulaterm.desktop" > "${APP_DIR}/nebulaterm.desktop"
+chmod 0644 "${APP_DIR}/nebulaterm.desktop"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
 fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "${ICON_BASE}" >/dev/null 2>&1 || true
+fi
 
-echo "Installed Qshell into ${PREFIX}:"
-echo "  Binary:  ${BIN_DIR}/qshell (alias: ${BIN_DIR}/ai-ssh)"
-echo "  Desktop: ${APP_DIR}/qshell.desktop"
+echo "Installed NebulaTerm into ${PREFIX}:"
+echo "  Binary:  ${BIN_DIR}/nebulaterm"
+echo "  Desktop: ${APP_DIR}/nebulaterm.desktop"
+echo "  Icons:   ${ICON_BASE}/{scalable,128x128,256x256,512x512}/apps/nebulaterm.*"
 case ":${PATH}:" in
     *":${BIN_DIR}:"*) ;;
     *)
-        echo "Note: add '${BIN_DIR}' to your PATH to launch 'qshell' from any shell."
+        echo "Note: add '${BIN_DIR}' to your PATH to launch 'nebulaterm' from any shell."
         ;;
 esac
 EOF
 chmod 0755 "${TAR_PKG_DIR}/install.sh"
 
 cat > "${TAR_PKG_DIR}/README.txt" <<EOF
-Qshell ${VERSION} (Linux x86_64)
-================================
+NebulaTerm ${VERSION} (Linux x86_64)
+====================================
 
-GPU-accelerated SSH, SFTP, Serial, Telnet, and AI-assisted terminal client.
+GPU-accelerated SSH, SFTP, Serial, Telnet, and AI-assisted terminal workspace.
 
 Quick Install (User, no root required):
   ./install.sh
-  ~/.local/bin/qshell
+  ~/.local/bin/nebulaterm
 
 System-wide Install:
   sudo ./install.sh --system
-  qshell
+  nebulaterm
 
 Uninstall:
   ./install.sh --uninstall
   # or: sudo ./install.sh --system --uninstall
 
 Run Directly Without Installing:
-  ./qshell
+  ./nebulaterm
 
 Runtime Requirements (Debian/Ubuntu):
   libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1,
@@ -323,7 +374,8 @@ Runtime Requirements (Debian/Ubuntu):
   openssh-client, curl
 
 Configuration & Data Directory:
-  Default: \$HOME/AI-SSH (override with AI_SSH_DATA_DIR)
+  Default: \$HOME/NebulaTerm (auto-migrates legacy \$HOME/AI-SSH on first launch;
+           override with NEBULATERM_DATA_DIR or legacy AI_SSH_DATA_DIR)
 EOF
 chmod 0644 "${TAR_PKG_DIR}/README.txt"
 

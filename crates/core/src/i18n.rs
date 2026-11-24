@@ -55,9 +55,9 @@ impl Lang {
 /// 翻译条目：`(key, english, simplified_chinese)`。
 const TRANSLATIONS: &[(&str, &str, &str)] = &[
     // App Shell
-    ("app.window_title", "Qshell — AI SSH", "Qshell — AI 终端工作台"),
-    ("app.brand_subtitle", "AI SSH WORKSPACE", "AI 终端工作台"),
-    ("app.startup_error", "Qshell — Startup Error", "Qshell — 启动错误"),
+    ("app.window_title", "NebulaTerm — AI SSH", "NebulaTerm 星云终端 — AI 终端工作台"),
+    ("app.brand_subtitle", "AI SSH WORKSPACE", "星云终端 · AI 工作台"),
+    ("app.startup_error", "NebulaTerm — Startup Error", "NebulaTerm — 启动错误"),
     ("app.local_vault", "Local Vault", "本地加密库"),
     ("app.hosts_unit", "hosts", "台主机"),
     ("app.sessions_unit", "sessions", "个会话"),
@@ -943,8 +943,8 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     ("window.new_window", "New Window", "新建窗口"),
     ("window.minimize_to_tray", "Minimize to Tray", "最小化到托盘"),
     ("window.tray_keep_alive", "Keep Running in System Tray", "关闭窗口时保留系统托盘"),
-    ("window.show_window", "Show Qshell", "显示主窗口"),
-    ("window.quit_app", "Quit Qshell", "退出 Qshell"),
+    ("window.show_window", "Show NebulaTerm", "显示主窗口"),
+    ("window.quit_app", "Quit NebulaTerm", "退出 NebulaTerm"),
     (
         "window.confirm_exit",
         "Active sessions exist. Minimize to tray or quit?",

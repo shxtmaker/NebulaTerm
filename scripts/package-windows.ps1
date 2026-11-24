@@ -1,12 +1,12 @@
 ﻿<#
 .SYNOPSIS
-    构建并打包 Qshell Windows 发行包（IExpress 安装程序 .exe 与便携压缩包 .zip）。
+    构建并打包 NebulaTerm Windows 发行包（IExpress 安装程序 .exe 与便携压缩包 .zip）。
 
 .DESCRIPTION
-    从 target\release\ai-ssh.exe 生成两个与内置更新器（crates/app/src/updater.rs）
+    从 target\release\nebulaterm.exe 生成两个与内置更新器（crates/app/src/updater.rs）
     命名规范对齐的 Windows x86_64 发行产物：
-      1. Qshell-<Version>-windows-x86_64-setup.exe     （原生 iexpress.exe 自解压安装程序）
-      2. Qshell-<Version>-windows-x86_64-portable.zip  （绿色便携包，含 qshell.exe、README.txt、install.ps1）
+      1. NebulaTerm-<Version>-windows-x86_64-setup.exe     （原生 iexpress.exe 自解压安装程序）
+      2. NebulaTerm-<Version>-windows-x86_64-portable.zip  （绿色便携包，含 nebulaterm.exe、README.txt、install.ps1）
 
 .PARAMETER Version
     发行版本号（例如 "0.2.0" 或 "v0.2.0"）。留空时自动从 Cargo.toml 的 [workspace.package] 读取。
@@ -18,7 +18,7 @@
     跳过 Cargo Release 编译，直接复用已存在的二进制文件。
 
 .PARAMETER BinaryPath
-    可选源可执行文件路径，默认为 <repo>\target\release\ai-ssh.exe。
+    可选源可执行文件路径，默认为 <repo>\target\release\nebulaterm.exe。
 #>
 [CmdletBinding()]
 param(
@@ -127,14 +127,14 @@ function New-UninstallScriptContent {
     $template = @'
 <#
 .SYNOPSIS
-    卸载当前用户安装的 Qshell（__APP_VERSION__）。
+    卸载当前用户安装的 NebulaTerm（__APP_VERSION__）。
 #>
 [CmdletBinding()]
 param(
     [string]$InstallDir = '',
     [string]$StartMenuDir = '',
     [string]$DesktopDir = '',
-    [string]$RegistryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Qshell',
+    [string]$RegistryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NebulaTerm',
     [switch]$Quiet,
     [switch]$DryRun
 )
@@ -146,10 +146,10 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
         throw '环境变量 LOCALAPPDATA 未设置，请显式指定 -InstallDir。'
     }
-    $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\Qshell'
+    $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\NebulaTerm'
 }
 if ([string]::IsNullOrWhiteSpace($StartMenuDir) -and -not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
-    $StartMenuDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Qshell'
+    $StartMenuDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\NebulaTerm'
 }
 if ([string]::IsNullOrWhiteSpace($DesktopDir)) {
     $DesktopDir = [Environment]::GetFolderPath('Desktop')
@@ -199,10 +199,10 @@ function Test-IsInteractiveConsole {
 }
 
 $resolvedInstallDir = Assert-SafeTargetDirectory -PathToCheck $InstallDir
-$targetExe = Join-Path $resolvedInstallDir 'qshell.exe'
+$targetExe = Join-Path $resolvedInstallDir 'nebulaterm.exe'
 
 if (-not $Quiet -and -not $DryRun -and (Test-IsInteractiveConsole)) {
-    $reply = Read-Host "确认从 `"$resolvedInstallDir`" 卸载 Qshell __APP_VERSION__？[Y/n]"
+    $reply = Read-Host "确认从 `"$resolvedInstallDir`" 卸载 NebulaTerm __APP_VERSION__？[Y/n]"
     if (-not [string]::IsNullOrWhiteSpace($reply) -and $reply.Trim() -notmatch '^(?i:y|yes)$') {
         Write-Output '已取消卸载。'
         exit 0
@@ -215,8 +215,8 @@ if (-not [string]::IsNullOrWhiteSpace($env:TEMP) -and (Test-Path -LiteralPath $e
     [System.IO.Directory]::SetCurrentDirectory($env:TEMP)
 }
 
-# 仅停止路径位于当前安装目录内的 qshell 进程。
-$runningProcs = @(Get-Process -Name 'qshell' -ErrorAction SilentlyContinue)
+# 仅停止路径位于当前安装目录内的 nebulaterm 进程。
+$runningProcs = @(Get-Process -Name 'nebulaterm' -ErrorAction SilentlyContinue)
 foreach ($proc in $runningProcs) {
     $procPath = $null
     try {
@@ -228,7 +228,7 @@ foreach ($proc in $runningProcs) {
         if ($DryRun) {
             Write-Output "[DryRun] 将停止正在运行的进程: $($proc.Id) ($procPath)"
         } else {
-            Write-Output "正在关闭运行中的 Qshell (PID $($proc.Id))..."
+            Write-Output "正在关闭运行中的 NebulaTerm (PID $($proc.Id))..."
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
             Start-Sleep -Milliseconds 300
         }
@@ -237,7 +237,7 @@ foreach ($proc in $runningProcs) {
 
 # 删除指向当前安装目录的桌面快捷方式。
 if (-not [string]::IsNullOrWhiteSpace($DesktopDir)) {
-    $desktopShortcut = Join-Path (Resolve-LocalFullPath -PathValue $DesktopDir) 'Qshell.lnk'
+    $desktopShortcut = Join-Path (Resolve-LocalFullPath -PathValue $DesktopDir) 'NebulaTerm.lnk'
     if (Test-Path -LiteralPath $desktopShortcut -PathType Leaf) {
         $shouldRemoveShortcut = $true
         try {
@@ -283,7 +283,7 @@ if (-not [string]::IsNullOrWhiteSpace($RegistryPath) -and (Test-Path -LiteralPat
     }
 }
 
-# 删除安装目录文件（保留 %LOCALAPPDATA%\AI-SSH 用户配置与会话数据）。
+# 删除安装目录文件（保留 %LOCALAPPDATA%\NebulaTerm 用户配置与会话数据）。
 if (Test-Path -LiteralPath $resolvedInstallDir) {
     $dirItem = Get-Item -LiteralPath $resolvedInstallDir -Force
     if ($dirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
@@ -304,7 +304,7 @@ if (Test-Path -LiteralPath $resolvedInstallDir) {
     }
 }
 
-Write-Output 'Qshell 卸载完成（用户数据目录 %LOCALAPPDATA%\AI-SSH 已保留）。'
+Write-Output 'NebulaTerm 卸载完成（用户数据目录 %LOCALAPPDATA%\NebulaTerm 已保留）。'
 '@
     return $template.Replace('__APP_VERSION__', $AppVersion)
 }
@@ -324,14 +324,14 @@ function New-InstallScriptContent {
     $template = @'
 <#
 .SYNOPSIS
-    将 Qshell __APP_VERSION__ 安装到当前用户目录，创建快捷方式并注册卸载信息。
+    将 NebulaTerm __APP_VERSION__ 安装到当前用户目录，创建快捷方式并注册卸载信息。
 #>
 [CmdletBinding()]
 param(
     [string]$InstallDir = '',
     [string]$StartMenuDir = '',
     [string]$DesktopDir = '',
-    [string]$RegistryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Qshell',
+    [string]$RegistryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NebulaTerm',
     [switch]$NoDesktopShortcut,
     [switch]$NoStartMenuShortcut,
     [switch]$NoRegistry,
@@ -343,7 +343,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$appName = 'Qshell'
+$appName = 'NebulaTerm'
 $appVersion = '__APP_VERSION__'
 $repoUrl = '__REPO_URL__'
 $embeddedUninstallBase64 = '__UNINSTALL_BASE64__'
@@ -352,10 +352,10 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
         throw '环境变量 LOCALAPPDATA 未设置，请显式指定 -InstallDir。'
     }
-    $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\Qshell'
+    $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\NebulaTerm'
 }
 if ([string]::IsNullOrWhiteSpace($StartMenuDir) -and -not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
-    $StartMenuDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Qshell'
+    $StartMenuDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\NebulaTerm'
 }
 if ([string]::IsNullOrWhiteSpace($DesktopDir)) {
     $DesktopDir = [Environment]::GetFolderPath('Desktop')
@@ -419,7 +419,7 @@ function New-ShortcutFile {
 
 try {
     $sourceDir = $PSScriptRoot
-    $sourceExe = Join-Path $sourceDir 'qshell.exe'
+    $sourceExe = Join-Path $sourceDir 'nebulaterm.exe'
     $sourceUninstall = Join-Path $sourceDir 'uninstall.ps1'
 
     if (-not (Test-Path -LiteralPath $sourceExe -PathType Leaf)) {
@@ -427,13 +427,13 @@ try {
     }
 
     $resolvedInstallDir = Resolve-LocalFullPath -PathValue $InstallDir
-    $targetExe = Join-Path $resolvedInstallDir 'qshell.exe'
+    $targetExe = Join-Path $resolvedInstallDir 'nebulaterm.exe'
     $targetUninstall = Join-Path $resolvedInstallDir 'uninstall.ps1'
 
     Write-Output "正在安装 $appName $appVersion 到: $resolvedInstallDir"
 
-    # 检查目标路径是否有运行中的 Qshell 实例，避免覆盖时文件被锁。
-    $running = @(Get-Process -Name 'qshell' -ErrorAction SilentlyContinue)
+    # 检查目标路径是否有运行中的 NebulaTerm 实例，避免覆盖时文件被锁。
+    $running = @(Get-Process -Name 'nebulaterm' -ErrorAction SilentlyContinue)
     foreach ($proc in $running) {
         $procPath = $null
         try {
@@ -443,9 +443,9 @@ try {
         }
         if ($procPath -and $procPath.Equals($targetExe, [System.StringComparison]::OrdinalIgnoreCase)) {
             if ($DryRun) {
-                Write-Output "[DryRun] 检测到运行中的 Qshell 进程 (PID $($proc.Id))。"
+                Write-Output "[DryRun] 检测到运行中的 NebulaTerm 进程 (PID $($proc.Id))。"
             } else {
-                throw "检测到 Qshell 正在从 $targetExe 运行（PID $($proc.Id)），请先关闭 Qshell 后重试安装。"
+                throw "检测到 NebulaTerm 正在从 $targetExe 运行（PID $($proc.Id)），请先关闭 NebulaTerm 后重试安装。"
             }
         }
     }
@@ -468,8 +468,8 @@ try {
     # 创建开始菜单快捷方式。
     if (-not $NoStartMenuShortcut -and -not [string]::IsNullOrWhiteSpace($StartMenuDir)) {
         $resolvedStartMenu = Resolve-LocalFullPath -PathValue $StartMenuDir
-        $startMenuAppLnk = Join-Path $resolvedStartMenu 'Qshell.lnk'
-        $startMenuUninstallLnk = Join-Path $resolvedStartMenu 'Uninstall Qshell.lnk'
+        $startMenuAppLnk = Join-Path $resolvedStartMenu 'NebulaTerm.lnk'
+        $startMenuUninstallLnk = Join-Path $resolvedStartMenu 'Uninstall NebulaTerm.lnk'
         $uninstallWorkDir = if (-not [string]::IsNullOrWhiteSpace($env:TEMP)) { $env:TEMP } else { $env:LOCALAPPDATA }
 
         if ($DryRun) {
@@ -483,13 +483,13 @@ try {
                 -TargetPath $targetExe `
                 -WorkingDirectory $resolvedInstallDir `
                 -IconLocation "$targetExe,0" `
-                -Description 'Qshell - SSH & AI Terminal Workspace'
+                -Description 'NebulaTerm - SSH & AI Terminal Workspace'
             New-ShortcutFile `
                 -ShortcutPath $startMenuUninstallLnk `
                 -TargetPath 'powershell.exe' `
                 -Arguments "-NoProfile -ExecutionPolicy Bypass -File `"$targetUninstall`"" `
                 -WorkingDirectory $uninstallWorkDir `
-                -Description 'Uninstall Qshell'
+                -Description 'Uninstall NebulaTerm'
             Write-Output "已创建开始菜单快捷方式: $resolvedStartMenu"
         }
     }
@@ -497,7 +497,7 @@ try {
     # 创建桌面快捷方式。
     if (-not $NoDesktopShortcut -and -not [string]::IsNullOrWhiteSpace($DesktopDir)) {
         $resolvedDesktop = Resolve-LocalFullPath -PathValue $DesktopDir
-        $desktopAppLnk = Join-Path $resolvedDesktop 'Qshell.lnk'
+        $desktopAppLnk = Join-Path $resolvedDesktop 'NebulaTerm.lnk'
         if ($DryRun) {
             Write-Output "[DryRun] 将创建桌面快捷方式: $desktopAppLnk"
         } else {
@@ -509,7 +509,7 @@ try {
                 -TargetPath $targetExe `
                 -WorkingDirectory $resolvedInstallDir `
                 -IconLocation "$targetExe,0" `
-                -Description 'Qshell - SSH & AI Terminal Workspace'
+                -Description 'NebulaTerm - SSH & AI Terminal Workspace'
             Write-Output "已创建桌面快捷方式: $desktopAppLnk"
         }
     }
@@ -527,7 +527,7 @@ try {
             New-Item -Path $RegistryPath -Force | Out-Null
             New-ItemProperty -Path $RegistryPath -Name 'DisplayName' -Value $appName -PropertyType String -Force | Out-Null
             New-ItemProperty -Path $RegistryPath -Name 'DisplayVersion' -Value $appVersion -PropertyType String -Force | Out-Null
-            New-ItemProperty -Path $RegistryPath -Name 'Publisher' -Value 'Qshell Contributors' -PropertyType String -Force | Out-Null
+            New-ItemProperty -Path $RegistryPath -Name 'Publisher' -Value 'NebulaTerm Contributors' -PropertyType String -Force | Out-Null
             New-ItemProperty -Path $RegistryPath -Name 'InstallLocation' -Value $resolvedInstallDir -PropertyType String -Force | Out-Null
             New-ItemProperty -Path $RegistryPath -Name 'DisplayIcon' -Value "$targetExe,0" -PropertyType String -Force | Out-Null
             New-ItemProperty -Path $RegistryPath -Name 'UninstallString' -Value $uninstallCmd -PropertyType String -Force | Out-Null
@@ -543,7 +543,7 @@ try {
 
     Write-Output "$appName $appVersion 安装完成。"
 
-    # 交互式模式下询问是否立即启动 Qshell（从安装目录启动，避免锁定 IExpress 临时解压目录）。
+    # 交互式模式下询问是否立即启动 NebulaTerm（从安装目录启动，避免锁定 IExpress 临时解压目录）。
     if (-not $DryRun -and -not $Quiet -and -not $NoLaunch -and (Test-IsInteractiveConsole)) {
         $answer = Read-Host "是否立即启动 $appName？[Y/n]"
         if ([string]::IsNullOrWhiteSpace($answer) -or $answer.Trim() -match '^(?i:y|yes)$') {
@@ -569,19 +569,20 @@ function New-PortableReadmeContent {
     param([string]$AppVersion, [string]$RepoHomeUrl)
 
     $content = @"
-Qshell $AppVersion (Windows x86_64 Portable)
+NebulaTerm $AppVersion (Windows x86_64 Portable)
 ================================================
 
 快速开始 / Quick Start:
-1. 绿色便携运行：直接双击本目录中的 qshell.exe 即可运行，无需管理员权限。
+1. 绿色便携运行：直接双击本目录中的 nebulaterm.exe 即可运行，无需管理员权限。
 2. 本地标准安装（可选）：右键或通过 PowerShell 运行 install.ps1：
      powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
-   安装脚本会将 Qshell 复制到 %LOCALAPPDATA%\Programs\Qshell\，
+   安装脚本会将 NebulaTerm 复制到 %LOCALAPPDATA%\Programs\NebulaTerm\，
    创建开始菜单与桌面快捷方式，并注册到 Windows「应用与功能」以便随时卸载。
 
 数据目录 / Data Directory:
-- 默认用户数据目录：%LOCALAPPDATA%\AI-SSH
-- 可通过环境变量 AI_SSH_DATA_DIR 自定义数据目录。
+- 默认用户数据目录：%LOCALAPPDATA%\NebulaTerm
+- 首次升级时自动无损迁移旧版 %LOCALAPPDATA%\AI-SSH 中的配置与连接数据。
+- 可通过环境变量 NEBULATERM_DATA_DIR（兼容 AI_SSH_DATA_DIR）自定义数据目录。
 
 项目与更新地址 / Repository & Releases:
 - $RepoHomeUrl
@@ -596,12 +597,12 @@ $resolvedOutDir = if ([string]::IsNullOrWhiteSpace($OutDir)) {
     Resolve-FullPath -PathValue $OutDir
 }
 $resolvedBinaryPath = if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
-    Join-Path $repoRoot 'target\release\ai-ssh.exe'
+    Join-Path $repoRoot 'target\release\nebulaterm.exe'
 } else {
     Resolve-FullPath -PathValue $BinaryPath
 }
 
-Write-Output "=== Qshell Windows 打包开始 ==="
+Write-Output "=== NebulaTerm Windows 打包开始 ==="
 Write-Output "版本号   : $resolvedVersion"
 Write-Output "输出目录 : $resolvedOutDir"
 
@@ -613,10 +614,10 @@ if (-not $SkipBuild) {
     $pwshCmd = Get-Command 'pwsh' -ErrorAction SilentlyContinue
     $shellExe = if ($pwshCmd) { $pwshCmd.Source } else { 'powershell.exe' }
 
-    Write-Output "正在执行 Release 构建: $shellExe -NoProfile -ExecutionPolicy Bypass -File scripts\cargo.ps1 build --release -p ai-ssh"
+    Write-Output "正在执行 Release 构建: $shellExe -NoProfile -ExecutionPolicy Bypass -File scripts\cargo.ps1 build --release -p nebulaterm"
     Push-Location -LiteralPath $repoRoot
     try {
-        & $shellExe -NoProfile -ExecutionPolicy Bypass -File $cargoScript build --release -p ai-ssh
+        & $shellExe -NoProfile -ExecutionPolicy Bypass -File $cargoScript build --release -p nebulaterm
         if ($LASTEXITCODE -ne 0) {
             throw "Cargo release 构建失败，退出码: $LASTEXITCODE"
         }
@@ -635,13 +636,13 @@ if (-not (Test-Path -LiteralPath $iexpressPath -PathType Leaf)) {
 
 New-Item -ItemType Directory -Path $resolvedOutDir -Force | Out-Null
 
-$setupFileName = "Qshell-$resolvedVersion-windows-x86_64-setup.exe"
-$portableFileName = "Qshell-$resolvedVersion-windows-x86_64-portable.zip"
+$setupFileName = "NebulaTerm-$resolvedVersion-windows-x86_64-setup.exe"
+$portableFileName = "NebulaTerm-$resolvedVersion-windows-x86_64-portable.zip"
 $finalSetupPath = Join-Path $resolvedOutDir $setupFileName
 $finalPortablePath = Join-Path $resolvedOutDir $portableFileName
 
 # 在纯 ASCII 临时目录中构建 IExpress（避免 SED 使用 ANSI 读取非 ASCII 输出路径时出错）。
-$tempRoot = Join-Path $env:TEMP ("qshell-win-pkg-" + [guid]::NewGuid().ToString('N'))
+$tempRoot = Join-Path $env:TEMP ("nebulaterm-win-pkg-" + [guid]::NewGuid().ToString('N'))
 $setupStageDir = Join-Path $tempRoot 'setup'
 $portableStageDir = Join-Path $tempRoot 'portable'
 $iexpressOutDir = Join-Path $tempRoot 'out'
@@ -656,13 +657,13 @@ try {
     $installContent = (New-InstallScriptContent -AppVersion $resolvedVersion -RepoHomeUrl $repoUrl -UninstallScriptText $uninstallContent) -replace "`r?`n", "`r`n"
     $readmeContent = New-PortableReadmeContent -AppVersion $resolvedVersion -RepoHomeUrl $repoUrl
 
-    # 1. 准备 IExpress 安装包暂存文件（qshell.exe + install.ps1 + uninstall.ps1）
-    Copy-Item -LiteralPath $resolvedBinaryPath -Destination (Join-Path $setupStageDir 'qshell.exe') -Force
+    # 1. 准备 IExpress 安装包暂存文件（nebulaterm.exe + install.ps1 + uninstall.ps1）
+    Copy-Item -LiteralPath $resolvedBinaryPath -Destination (Join-Path $setupStageDir 'nebulaterm.exe') -Force
     [System.IO.File]::WriteAllText((Join-Path $setupStageDir 'install.ps1'), $installContent, $utf8Bom)
     [System.IO.File]::WriteAllText((Join-Path $setupStageDir 'uninstall.ps1'), $uninstallContent, $utf8Bom)
 
     $stagedSetupExe = Join-Path $iexpressOutDir $setupFileName
-    $sedPath = Join-Path $tempRoot 'qshell-setup.sed'
+    $sedPath = Join-Path $tempRoot 'nebulaterm-setup.sed'
 
     $sedContent = @"
 [Version]
@@ -681,7 +682,7 @@ InstallPrompt=
 DisplayLicense=
 FinishMessage=
 TargetName=$stagedSetupExe
-FriendlyName=Qshell $resolvedVersion Setup
+FriendlyName=NebulaTerm $resolvedVersion Setup
 AppLaunched=powershell.exe -NoProfile -ExecutionPolicy Bypass -File install.ps1
 PostInstallCmd=<None>
 AdminQuietInstCmd=powershell.exe -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Quiet -NoLaunch
@@ -690,7 +691,7 @@ SourceFiles=SourceFiles
 CompressionType=LZX
 CompressionMemory=21
 [Strings]
-FILE0="qshell.exe"
+FILE0="nebulaterm.exe"
 FILE1="install.ps1"
 FILE2="uninstall.ps1"
 [SourceFiles]
@@ -717,8 +718,8 @@ SourceFiles0=$setupStageDir\
     Copy-Item -LiteralPath $stagedSetupExe -Destination $finalSetupPath -Force
     Write-Output ("安装程序验证通过: {0} ({1:N0} 字节, 架构 {2})" -f $finalSetupPath, $setupPe.Size, $setupPe.Machine)
 
-    # 2. 准备并打包便携版 ZIP（qshell.exe + README.txt + install.ps1）
-    Copy-Item -LiteralPath $resolvedBinaryPath -Destination (Join-Path $portableStageDir 'qshell.exe') -Force
+    # 2. 准备并打包便携版 ZIP（nebulaterm.exe + README.txt + install.ps1）
+    Copy-Item -LiteralPath $resolvedBinaryPath -Destination (Join-Path $portableStageDir 'nebulaterm.exe') -Force
     [System.IO.File]::WriteAllText((Join-Path $portableStageDir 'README.txt'), $readmeContent, $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $portableStageDir 'install.ps1'), $installContent, $utf8Bom)
 
@@ -742,7 +743,7 @@ SourceFiles0=$setupStageDir\
     $zipArchive = [System.IO.Compression.ZipFile]::OpenRead($finalPortablePath)
     try {
         $entryNames = @($zipArchive.Entries | ForEach-Object { $_.FullName })
-        foreach ($requiredEntry in @('qshell.exe', 'README.txt', 'install.ps1')) {
+        foreach ($requiredEntry in @('nebulaterm.exe', 'README.txt', 'install.ps1')) {
             if ($entryNames -notcontains $requiredEntry) {
                 throw "便携压缩包缺少必要文件 '$requiredEntry'，当前条目: $($entryNames -join ', ')"
             }

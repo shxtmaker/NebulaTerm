@@ -357,15 +357,29 @@ pub fn scan_emoji_clusters(s: &str) -> Vec<(Range<usize>, EmojiCluster)> {
     results
 }
 
-/// 返回本地 Twemoji 资源缓存目录（优先使用 `AI_SSH_TWEMOJI_DIR` 环境变量）。
+/// 返回本地 Twemoji 资源缓存目录（优先 `NEBULATERM_TWEMOJI_DIR`，兼容回退 `AI_SSH_TWEMOJI_DIR`）。
 pub fn default_twemoji_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("NEBULATERM_TWEMOJI_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
     if let Some(dir) = std::env::var_os("AI_SSH_TWEMOJI_DIR")
         && !dir.is_empty()
     {
         return Some(PathBuf::from(dir));
     }
     let root = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("HOME"))?;
-    Some(PathBuf::from(root).join("AI-SSH").join("twemoji"))
+    let root_path = PathBuf::from(root);
+    let primary = root_path.join("NebulaTerm").join("twemoji");
+    if primary.exists() {
+        return Some(primary);
+    }
+    let legacy = root_path.join("AI-SSH").join("twemoji");
+    if legacy.exists() {
+        return Some(legacy);
+    }
+    Some(primary)
 }
 
 enum CachedBitmap {
