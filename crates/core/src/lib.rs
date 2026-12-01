@@ -533,12 +533,12 @@ impl Default for Preferences {
         Self {
             terminal_font_size: 14.0,
             terminal_scrollback: 10_000,
-            qoder_executable: "qodercli".into(),
+            qoder_executable: PathBuf::new(),
             language: "zh-CN".into(),
             theme_mode: ThemePreference::Dark,
             wallpaper: WallpaperConfig::default(),
             ai_cli_id: "auto".into(),
-            ai_cli_executable: "qodercli".into(),
+            ai_cli_executable: PathBuf::new(),
             tray_keep_alive: true,
             terminal_twemoji: true,
             terminal_syntax_highlight: true,
@@ -552,9 +552,7 @@ impl Default for Preferences {
 impl Preferences {
     /// 返回当前生效的 AI CLI 可执行路径，兼容旧版 `qoder_executable` 字段。
     pub fn effective_ai_cli_executable(&self) -> &Path {
-        if !self.ai_cli_executable.as_os_str().is_empty()
-            && self.ai_cli_executable != Path::new("qodercli")
-        {
+        if !self.ai_cli_executable.as_os_str().is_empty() {
             &self.ai_cli_executable
         } else if !self.qoder_executable.as_os_str().is_empty() {
             &self.qoder_executable
@@ -827,5 +825,10 @@ mod tests {
         assert!(!is_legacy_default_update_repo_url(
             "https://gitea.example.com/team/NebulaTerm"
         ));
+
+        let default_prefs = Preferences::default();
+        assert!(default_prefs.ai_cli_executable.as_os_str().is_empty());
+        assert!(default_prefs.qoder_executable.as_os_str().is_empty());
+        assert!(default_prefs.effective_ai_cli_executable().as_os_str().is_empty());
     }
 }

@@ -1157,3 +1157,133 @@ fn v3_migration_updates_legacy_update_repo_url_to_github_and_preserves_custom_ur
     );
     Ok(())
 }
+
+#[test]
+fn v4_migration_clears_legacy_default_qoder_cli_and_preserves_custom_cli() -> Result<()> {
+    // 1. 旧版自动检测模式下默认的 `qodercli` 路径应清空为空。
+    let legacy_file = TestDatabase::new();
+    {
+        let conn = Connection::open(&legacy_file.0)?;
+        let mut legacy_ws = WorkspaceData::default();
+        legacy_ws.preferences.ai_cli_id = "auto".into();
+        legacy_ws.preferences.ai_cli_executable = "qodercli".into();
+        legacy_ws.preferences.qoder_executable = "qodercli".into();
+        conn.execute_batch(
+            "CREATE TABLE workspace (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                revision INTEGER NOT NULL DEFAULT 1,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE audit_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                timestamp TEXT NOT NULL,
+                host_id TEXT,
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                outcome TEXT NOT NULL
+            );
+            CREATE TABLE host_credentials (
+                host_id TEXT PRIMARY KEY,
+                secret BLOB NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            PRAGMA user_version = 4;",
+        )?;
+        conn.execute(
+            "INSERT INTO workspace (id, revision, data) VALUES (1, 3, ?1)",
+            [serde_json::to_string(&legacy_ws)?],
+        )?;
+    }
+    let store = Store::open(&legacy_file.0)?;
+    let loaded = store.load()?;
+    assert!(loaded.preferences.ai_cli_executable.as_os_str().is_empty());
+    assert!(loaded.preferences.qoder_executable.as_os_str().is_empty());
+    assert!(
+        loaded
+            .preferences
+            .effective_ai_cli_executable()
+            .as_os_str()
+            .is_empty()
+    );
+
+    // 2. 用户明确自定义的 CLI 路径在 v4 -> v5 迁移时必须完整保留。
+    let custom_file = TestDatabase::new();
+    {
+        let conn = Connection::open(&custom_file.0)?;
+        let mut custom_ws = WorkspaceData::default();
+        custom_ws.preferences.ai_cli_id = "custom".into();
+        custom_ws.preferences.ai_cli_executable = "C:/tools/my-cli.exe".into();
+        custom_ws.preferences.qoder_executable = "C:/tools/my-cli.exe".into();
+        conn.execute_batch(
+            "CREATE TABLE workspace (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                revision INTEGER NOT NULL DEFAULT 1,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE audit_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                timestamp TEXT NOT NULL,
+                host_id TEXT,
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                outcome TEXT NOT NULL
+            );
+            CREATE TABLE host_credentials (
+                host_id TEXT PRIMARY KEY,
+                secret BLOB NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            PRAGMA user_version = 4;",
+        )?;
+        conn.execute(
+            "INSERT INTO workspace (id, revision, data) VALUES (1, 2, ?1)",
+            [serde_json::to_string(&custom_ws)?],
+        )?;
+    }
+    let custom_store = Store::open(&custom_file.0)?;
+    assert_eq!(
+        custom_store.load()?.preferences.effective_ai_cli_executable(),
+        Path::new("C:/tools/my-cli.exe")
+    );
+    Ok(())
+}
+
+#[test]
+fn backup_to_creates_consistent_copy_with_credentials_audits_and_special_paths() -> Result<()> {
+    let src_file = TestDatabase::new();
+    let expected = workspace();
+    let event = audit("backup-audit");
+
+    let mut store = Store::open(&src_file.0)?;
+    store.save(&expected)?;
+    store.append_audit(&event)?;
+    store.save_host_password("host-1", "backup-secret-pw")?;
+
+    let backup_dir = std::env::temp_dir().join(format!(
+        "nebulaterm backup's 中文 {}",
+        new_id()
+    ));
+    let dst_file = backup_dir.join("workspace.db");
+
+    store.backup_to(&dst_file)?;
+    // 目标文件已存在时不得静默覆盖。
+    assert!(store.backup_to(&dst_file).is_err());
+
+    let restored = Store::open(&dst_file)?;
+    assert_eq!(restored.load()?, expected);
+    assert_eq!(restored.audit_events(10)?, vec![event]);
+    assert_eq!(
+        restored.load_host_password("host-1")?,
+        Some("backup-secret-pw".into())
+    );
+    let version: i64 = restored
+        .connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    assert_eq!(version, SCHEMA_VERSION);
+
+    drop(restored);
+    let _ = fs::remove_dir_all(&backup_dir);
+    Ok(())
+}

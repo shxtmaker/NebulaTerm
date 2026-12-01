@@ -1733,7 +1733,7 @@ impl Workspace {
             Page::Activity => (
                 AppIcon::ShieldCheck,
                 tr(lang, "audit.title"),
-                tr(lang, "audit.subtitle"),
+                tr(lang, "audit.details_subtitle"),
                 None,
             ),
             _ => return div(),
@@ -1768,6 +1768,21 @@ impl Workspace {
                             .py_5()
                             .border_b_1()
                             .border_color(theme::border())
+                            .when(page == Page::Activity, |header| {
+                                header.child(
+                                    icon_button(
+                                        "back-to-settings",
+                                        AppIcon::ArrowLeft,
+                                        tr(lang, "audit.back_to_settings").to_owned(),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.page = Page::Settings;
+                                        this.sync_terminal_visibility(cx);
+                                        this.sync_monitor_visibility(cx);
+                                        cx.notify();
+                                    })),
+                                )
+                            })
                             .child(page_header(page_icon, title.to_owned(), subtitle.to_owned()))
                             .child(div().flex_1())
                             .when_some(create, |body, label| {

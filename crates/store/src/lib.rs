@@ -16,7 +16,7 @@ mod vault;
 pub use import::{ImportCounts, WorkspaceImport};
 pub use ssh_config::import_ssh_config;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// 保存工作区时检测到并发修改冲突。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,8 +132,9 @@ impl Store {
                              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                          );",
                     )
-                    .context("Migrate workspace schema from version 1 to version 4")?;
+                    .context("Migrate workspace schema from version 1 to version 5")?;
                 migrate_legacy_update_repo_url(&transaction)?;
+                migrate_legacy_default_cli_executable(&transaction)?;
                 transaction
                     .pragma_update(None, "user_version", SCHEMA_VERSION)
                     .context("Set database schema version")?;
@@ -150,18 +151,30 @@ impl Store {
                              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                          );",
                     )
-                    .context("Migrate workspace schema from version 2 to version 4")?;
+                    .context("Migrate workspace schema from version 2 to version 5")?;
                 migrate_legacy_update_repo_url(&transaction)?;
+                migrate_legacy_default_cli_executable(&transaction)?;
                 transaction
                     .pragma_update(None, "user_version", SCHEMA_VERSION)
                     .context("Set database schema version")?;
             }
             3 => {
-                // v3 -> v4：校验表结构并将仍使用旧版内网默认更新地址的工作区一次性迁移至 GitHub 官方地址。
+                // v3 -> v5：校验表结构、迁移旧版内网默认更新地址及旧版默认 AI CLI 路径。
                 read_workspace(&transaction)?;
                 validate_audit_schema(&transaction)?;
                 validate_credentials_schema(&transaction)?;
                 migrate_legacy_update_repo_url(&transaction)?;
+                migrate_legacy_default_cli_executable(&transaction)?;
+                transaction
+                    .pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .context("Set database schema version")?;
+            }
+            4 => {
+                // v4 -> v5：自动检测模式下将旧版默认 `qodercli` 路径清空为空，保留用户自定义路径。
+                read_workspace(&transaction)?;
+                validate_audit_schema(&transaction)?;
+                validate_credentials_schema(&transaction)?;
+                migrate_legacy_default_cli_executable(&transaction)?;
                 transaction
                     .pragma_update(None, "user_version", SCHEMA_VERSION)
                     .context("Set database schema version")?;
@@ -280,6 +293,29 @@ impl Store {
             .context("Query audit events")?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("Read audit events")
+    }
+
+    /// 使用 SQLite 原生 `VACUUM INTO` 导出一致的独立数据库快照（不覆盖已存在的目标文件）。
+    pub fn backup_to(&self, dest_path: impl AsRef<Path>) -> Result<()> {
+        let dest_path = dest_path.as_ref();
+        ensure!(
+            !dest_path.exists(),
+            "Refusing to overwrite existing database at {}",
+            dest_path.display()
+        );
+        if let Some(parent) = dest_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Create parent directory {}", parent.display()))?;
+        }
+        let dest_str = dest_path
+            .to_str()
+            .context("Destination database path must be valid UTF-8")?;
+        self.connection
+            .execute("VACUUM INTO ?1", params![dest_str])
+            .with_context(|| format!("Backup workspace database to {}", dest_path.display()))?;
+        Ok(())
     }
 }
 
@@ -603,6 +639,29 @@ fn migrate_legacy_update_repo_url(connection: &Connection) -> Result<()> {
         connection
             .execute("UPDATE workspace SET data = ?1 WHERE id = 1", [data])
             .context("Persist migrated update_repo_url")?;
+    }
+    Ok(())
+}
+
+fn migrate_legacy_default_cli_executable(connection: &Connection) -> Result<()> {
+    let (_, mut workspace) = read_workspace(connection)?;
+    let is_auto = workspace.preferences.ai_cli_id.trim().is_empty()
+        || workspace.preferences.ai_cli_id.eq_ignore_ascii_case("auto");
+    let is_legacy_or_empty = |path: &Path| {
+        path.as_os_str().is_empty() || path == Path::new("qodercli")
+    };
+    if is_auto
+        && is_legacy_or_empty(&workspace.preferences.ai_cli_executable)
+        && is_legacy_or_empty(&workspace.preferences.qoder_executable)
+        && (!workspace.preferences.ai_cli_executable.as_os_str().is_empty()
+            || !workspace.preferences.qoder_executable.as_os_str().is_empty())
+    {
+        workspace.preferences.ai_cli_executable = std::path::PathBuf::new();
+        workspace.preferences.qoder_executable = std::path::PathBuf::new();
+        let data = serde_json::to_string(&workspace).context("Serialize migrated workspace")?;
+        connection
+            .execute("UPDATE workspace SET data = ?1 WHERE id = 1", [data])
+            .context("Persist migrated ai_cli_executable")?;
     }
     Ok(())
 }

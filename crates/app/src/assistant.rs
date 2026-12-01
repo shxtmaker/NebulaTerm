@@ -179,6 +179,9 @@ impl Workspace {
         if let Some(path) = custom_executable {
             self.data.preferences.ai_cli_executable = path.clone();
             self.data.preferences.qoder_executable = path;
+        } else if cli_id.trim().is_empty() || cli_id.eq_ignore_ascii_case("auto") {
+            self.data.preferences.ai_cli_executable = PathBuf::new();
+            self.data.preferences.qoder_executable = PathBuf::new();
         } else if let Some(found) = self
             .assistant
             .detected_clis

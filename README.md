@@ -6,7 +6,7 @@
 
 **基于 Rust 与 GPUI 构建的 GPU 加速多协议远程终端与 AI 运维工作台**
 
-[![Version](https://img.shields.io/badge/version-v0.4.2-9474f4?style=flat-square)](https://github.com/shxtmaker/NebulaTerm/tags)
+[![Version](https://img.shields.io/badge/version-v0.4.3-9474f4?style=flat-square)](https://github.com/shxtmaker/NebulaTerm/tags)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-GPUI%200.2-5bc0de?style=flat-square)](https://www.gpui.rs/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-6bd4a2?style=flat-square)](#从源码构建与运行)
@@ -86,7 +86,7 @@
 
 ```text
 NebulaTerm/
-├── Cargo.toml                  # Workspace 清单（v0.4.2，Rust Edition 2024）
+├── Cargo.toml                  # Workspace 清单（v0.4.3，Rust Edition 2024）
 ├── crates/
 │   ├── app/                    # nebulaterm 主程序：GPUI 界面、主题、终端视图、SFTP/编辑器、监控、托盘与更新器
 │   ├── core/                   # core-model：核心数据结构、协议校验规则、中英文国际化词典
@@ -147,12 +147,12 @@ cargo build --release -p nebulaterm
 
 ```powershell
 # Windows x86_64（生成支持自定义安装位置的图形化向导 setup.exe 与 portable.zip）
-.\scripts\package-windows.ps1 -Version 0.4.2 -OutDir dist\v0.4.2
+.\scripts\package-windows.ps1 -Version 0.4.3 -OutDir dist\v0.4.3
 ```
 
 ```bash
 # Linux x86_64（生成 .deb 与 .tar.gz，内含支持 --prefix / --interactive 的 install.sh）
-bash scripts/package-linux.sh --version 0.4.2 --out-dir dist/v0.4.2
+bash scripts/package-linux.sh --version 0.4.3 --out-dir dist/v0.4.3
 ```
 
 ---
@@ -165,7 +165,7 @@ bash scripts/package-linux.sh --version 0.4.2 --out-dir dist/v0.4.2
 - **本地数据目录**：
   - Windows：`%LOCALAPPDATA%\NebulaTerm`
   - Linux / macOS：`$HOME/NebulaTerm`
-  - 可通过环境变量 `NEBULATERM_DATA_DIR` 自定义独立数据目录（便于多环境隔离或便携使用）。
+  - 可在「设置 → 本地工作区」中直接选择新目录并执行无损自动迁移，也可通过环境变量 `NEBULATERM_DATA_DIR` 自定义独立数据目录（便于多环境隔离或便携使用）。
 - **内置更新检查**：默认更新仓库为官方 GitHub 仓库（`https://github.com/shxtmaker/NebulaTerm`），同时兼容自建 Gitea 仓库；自动检测最新 Release 版本、下载对应平台安装包，并支持在 Windows 下直接拉起安装向导。
 
 ---

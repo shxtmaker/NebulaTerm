@@ -12,7 +12,7 @@ use crate::{
 };
 use core_model::{
     AuditEvent, Host, HostProtocol, Preferences, ThemePreference, WorkspaceData,
-    i18n::{Lang, display_group_name, tr},
+    i18n::{Lang, audit_action_label, audit_outcome_label, display_group_name, tr},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -22,7 +22,11 @@ use ssh_transport::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 use workspace_store::Store;
+
+/// 主页面顶部提示消息自动消失时长（30 秒）。
+const NOTICE_AUTO_DISMISS_AFTER: Duration = Duration::from_secs(30);
 
 actions!(
     workspace,
@@ -63,6 +67,10 @@ pub enum Confirmation {
         source: String,
         import: std::sync::Arc<workspace_store::WorkspaceImport>,
     },
+    MigrateDataDir {
+        target_dir: PathBuf,
+        target_has_existing_db: bool,
+    },
     SendCommand {
         session_id: String,
         label: String,
@@ -101,6 +109,9 @@ pub struct Workspace {
     pub page: Page,
     pub search: Entity<InputState>,
     pub group_filter: Option<String>,
+    pub new_group_open: bool,
+    pub new_group_input: Entity<InputState>,
+    pub new_group_error: String,
     pub favorites_only: bool,
     pub list_view: bool,
     pub host_editor: Option<HostEditor>,
@@ -111,6 +122,7 @@ pub struct Workspace {
     pub confirmation: Option<Confirmation>,
     pub notice: String,
     pub notice_error: bool,
+    notice_expires_at: Option<Instant>,
     pub ai_visible: bool,
     pub assistant: AssistantState,
     pub files: FilesState,
@@ -138,6 +150,84 @@ pub struct Workspace {
     titlebar_drag_pending: bool,
     _subscriptions: Vec<Subscription>,
     _refresh: Task<()>,
+}
+
+/// 判断主页面顶部消息是否已达到自动消失时间（存在未解决并发保存冲突时不自动隐藏）。
+fn should_auto_dismiss_notice(
+    has_notice: bool,
+    expires_at: Option<Instant>,
+    conflict_pending: bool,
+    now: Instant,
+) -> bool {
+    if !has_notice || conflict_pending {
+        return false;
+    }
+    expires_at.is_some_and(|deadline| now >= deadline)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GroupInputResolution {
+    Existing(String),
+    Create(String),
+}
+
+/// 校验并解析分组输入：拒绝空值与控制字符，若与已有分组（含本地化展示名）匹配则返回 `Existing`，否则返回 `Create`。
+pub(crate) fn resolve_group_input(
+    raw: &str,
+    existing_groups: &[String],
+    lang: Lang,
+) -> Result<GroupInputResolution, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(tr(lang, "group.empty_err").to_owned());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(tr(lang, "group.ctrl_chars_err").to_owned());
+    }
+    if let Some(found) = existing_groups
+        .iter()
+        .find(|group| group.as_str() == trimmed || display_group_name(lang, group).as_ref() == trimmed)
+    {
+        return Ok(GroupInputResolution::Existing(found.clone()));
+    }
+    Ok(GroupInputResolution::Create(trimmed.to_owned()))
+}
+
+/// 侧边栏新建分组专用校验：不允许创建重复分组。
+fn validate_new_group_only(
+    raw: &str,
+    existing_groups: &[String],
+    lang: Lang,
+) -> Result<String, String> {
+    match resolve_group_input(raw, existing_groups, lang)? {
+        GroupInputResolution::Existing(_) => Err(tr(lang, "group.exists_err").to_owned()),
+        GroupInputResolution::Create(name) => Ok(name),
+    }
+}
+
+/// 生成数据存储目录迁移/切换确认弹窗说明文本。
+fn migrate_dir_confirmation_description(
+    current_dir: &Path,
+    target_dir: &Path,
+    target_has_existing_db: bool,
+    lang: Lang,
+) -> String {
+    let current = current_dir.display();
+    let target = target_dir.display();
+    match (lang, target_has_existing_db) {
+        (Lang::Zh, false) => format!(
+            "当前目录：{current}\n目标目录：{target}\n\n确认后将自动执行无损迁移：\n• 使用一致快照复制 workspace.db（含主机配置、加密凭据、快捷命令、端口转发与审计日志）\n• 复制 known_hosts 及日志、AI、壁纸等子目录\n• 立即切换至新目录并记住设置，原目录文件保留作为安全备份"
+        ),
+        (Lang::Zh, true) => format!(
+            "当前目录：{current}\n目标目录：{target}\n\n检测到目标目录已包含 workspace.db，为避免覆盖已有数据，确认后将直接切换并加载目标目录中的现有工作区（两处目录数据均不会被覆盖或删除）。\n\n如需将当前数据全新迁移过去，请取消并选择一个空目录。"
+        ),
+        (Lang::En, false) => format!(
+            "Current directory: {current}\nTarget directory: {target}\n\nConfirming will automatically migrate your workspace non-destructively:\n• Export a consistent workspace.db snapshot (hosts, encrypted credentials, snippets, tunnels, and audit logs)\n• Copy known_hosts and subdirectories (ai, logs, tools, twemoji, wallpapers)\n• Switch immediately and remember this location for future launches while keeping the original folder as backup"
+        ),
+        (Lang::En, true) => format!(
+            "Current directory: {current}\nTarget directory: {target}\n\nThe target directory already contains a workspace.db. To protect existing data, confirming will switch directly to that workspace without overwriting either folder.\n\nTo migrate your current workspace cleanly instead, cancel and choose an empty folder."
+        ),
+    }
 }
 
 /// 构造 `command.send` 审计详情，仅记录目标标签与来源，避免将命令正文或凭据参数写入数据库。
@@ -443,7 +533,7 @@ fn validate_settings_preferences_for_lang(
 ) -> anyhow::Result<Preferences> {
     let cli = cli.trim();
     let cli_path = if cli.is_empty() {
-        previous.ai_cli_executable.clone()
+        PathBuf::new()
     } else {
         anyhow::ensure!(
             !cli.chars().any(char::is_control),
@@ -536,8 +626,17 @@ fn validate_settings_preferences_for_lang(
         updater::parse_repo_url(update_trimmed)?;
     }
 
+    let ai_cli_id = if cli_path.as_os_str().is_empty()
+        && previous.ai_cli_id.eq_ignore_ascii_case("custom")
+    {
+        "auto".to_owned()
+    } else {
+        previous.ai_cli_id.clone()
+    };
+
     Ok(Preferences {
         qoder_executable: cli_path.clone(),
+        ai_cli_id,
         ai_cli_executable: cli_path,
         terminal_font_size: font,
         terminal_scrollback: scrollback,
@@ -590,12 +689,18 @@ impl Workspace {
         let lang = Lang::from_code(&data.preferences.language);
         let search = input("", tr(lang, "host.search_placeholder"), window, cx);
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        let new_group_input = input("", tr(lang, "group.new_placeholder"), window, cx);
+        let new_group_sub = cx.subscribe_in(&new_group_input, window, |this, _, event, window, cx| {
+            if let InputEvent::PressEnter { secondary: false } = event {
+                this.submit_sidebar_new_group(window, cx);
+            }
+        });
         let setting_cli = input(
             &data
                 .preferences
                 .effective_ai_cli_executable()
                 .to_string_lossy(),
-            tr(lang, "ai.cli_executable"),
+            tr(lang, "ai.cli_executable_placeholder"),
             window,
             cx,
         );
@@ -651,6 +756,7 @@ impl Workspace {
                         this.poll_updater(cx);
                         this.poll_drop_uploads(cx);
                         this.poll_rdp_handles();
+                        this.poll_notice_expiry(cx);
                         if !this.tunnels.is_empty() && this.page == Page::Forwards {
                             cx.notify();
                         }
@@ -673,6 +779,9 @@ impl Workspace {
             page: Page::Hosts,
             search,
             group_filter: None,
+            new_group_open: false,
+            new_group_input,
+            new_group_error: String::new(),
             favorites_only: false,
             list_view: false,
             host_editor: None,
@@ -683,6 +792,7 @@ impl Workspace {
             confirmation: None,
             notice: String::new(),
             notice_error: false,
+            notice_expires_at: None,
             ai_visible: false,
             assistant,
             files,
@@ -708,7 +818,7 @@ impl Workspace {
             rdp_handles: Vec::new(),
             window_hidden: false,
             titlebar_drag_pending: false,
-            _subscriptions: vec![cmd_sub],
+            _subscriptions: vec![cmd_sub, new_group_sub],
             _refresh: refresh,
         };
         workspace.scan_ai_clis(cx);
@@ -768,9 +878,13 @@ impl Workspace {
             self.terminal_cmd_input.update(cx, |state, cx| {
                 state.set_placeholder(cmd_placeholder, window, cx);
             });
-            let cli_placeholder = tr(lang, "ai.cli_executable").to_owned();
+            let cli_placeholder = tr(lang, "ai.cli_executable_placeholder").to_owned();
             self.setting_cli.update(cx, |state, cx| {
                 state.set_placeholder(cli_placeholder, window, cx);
+            });
+            let group_placeholder = tr(lang, "group.new_placeholder").to_owned();
+            self.new_group_input.update(cx, |state, cx| {
+                state.set_placeholder(group_placeholder, window, cx);
             });
             self.assistant.set_language(lang, window, cx);
             self.files.set_language(lang, window, cx);
@@ -897,7 +1011,7 @@ impl Workspace {
         });
     }
 
-    fn sync_terminal_visibility(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_terminal_visibility(&mut self, cx: &mut Context<Self>) {
         let page = self.page;
         let active = self.active_session;
         let split = self.split_session;
@@ -909,7 +1023,7 @@ impl Workspace {
         }
     }
 
-    fn sync_monitor_visibility(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_monitor_visibility(&mut self, cx: &mut Context<Self>) {
         let compact = self.page == Page::Terminal;
         let visible = !self.window_hidden
             && (self.page == Page::Monitor
@@ -1046,7 +1160,288 @@ impl Workspace {
     pub fn message(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
         self.notice = text.into();
         self.notice_error = error;
+        self.notice_expires_at = (!self.notice.is_empty() && self.conflict_pending.is_none())
+            .then(|| Instant::now() + NOTICE_AUTO_DISMISS_AFTER);
         cx.notify();
+    }
+
+    fn poll_notice_expiry(&mut self, cx: &mut Context<Self>) {
+        if should_auto_dismiss_notice(
+            !self.notice.is_empty(),
+            self.notice_expires_at,
+            self.conflict_pending.is_some(),
+            Instant::now(),
+        ) {
+            self.notice.clear();
+            self.notice_error = false;
+            self.notice_expires_at = None;
+            cx.notify();
+        }
+    }
+
+    /// 返回全部可用分组列表（按工作区定义顺序，并补充主机已引用的分组，保证非空）。
+    pub(crate) fn available_groups(&self) -> Vec<String> {
+        let mut groups = Vec::new();
+        for g in &self.data.groups {
+            if !g.trim().is_empty() && !groups.contains(g) {
+                groups.push(g.clone());
+            }
+        }
+        for host in &self.data.hosts {
+            if !host.group.trim().is_empty() && !groups.contains(&host.group) {
+                groups.push(host.group.clone());
+            }
+        }
+        if groups.is_empty() {
+            groups.push("Personal".into());
+        }
+        groups
+    }
+
+    /// 将新分组写入工作区并持久化，成功时记录审计并提示。
+    pub(crate) fn create_group_record(&mut self, name: String, cx: &mut Context<Self>) -> bool {
+        let lang = self.lang();
+        if self.data.groups.contains(&name) {
+            return true;
+        }
+        let previous = self.data.clone();
+        self.data.groups.push(name.clone());
+        if self.persist(cx) {
+            self.record(None, "group.create", &name, "saved");
+            let display = display_group_name(lang, &name);
+            self.message(
+                format!("{}：{display}", tr(lang, "group.created_notice")),
+                false,
+                cx,
+            );
+            true
+        } else {
+            self.data = previous;
+            false
+        }
+    }
+
+    fn submit_sidebar_new_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        let raw = self.new_group_input.read(cx).value().to_string();
+        match validate_new_group_only(&raw, &self.available_groups(), lang) {
+            Ok(name) => {
+                if self.create_group_record(name.clone(), cx) {
+                    self.new_group_open = false;
+                    self.new_group_error.clear();
+                    self.new_group_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    self.group_filter = Some(name);
+                    self.page = Page::Hosts;
+                    self.sync_terminal_visibility(cx);
+                    self.sync_monitor_visibility(cx);
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                self.new_group_error = err;
+                cx.notify();
+            }
+        }
+    }
+
+    fn request_data_dir_migration(&mut self, target_dir: PathBuf, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        match crate::validate_data_dir_target(&self.data_dir, &target_dir) {
+            Ok(normalized) => {
+                let target_has_existing_db = normalized.join("workspace.db").exists();
+                self.confirmation = Some(Confirmation::MigrateDataDir {
+                    target_dir: normalized,
+                    target_has_existing_db,
+                });
+                cx.notify();
+            }
+            Err(crate::DataDirTargetError::SameAsCurrent) => {
+                self.message(tr(lang, "settings.data_dir_same"), false, cx);
+            }
+            Err(crate::DataDirTargetError::InsideCurrent) => {
+                self.message(tr(lang, "settings.data_dir_nested_err"), true, cx);
+            }
+            Err(crate::DataDirTargetError::AncestorOfCurrent) => {
+                self.message(tr(lang, "settings.data_dir_parent_err"), true, cx);
+            }
+        }
+    }
+
+    fn choose_data_dir_for_migration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = tr(self.lang(), "settings.choose_data_dir_prompt").to_owned();
+        let selected = pick_path(cx, &prompt, true);
+        cx.spawn_in(window, async move |this, cx| match selected.await {
+            Ok(Some(path)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.request_data_dir_migration(path, cx);
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = this.update(cx, |this, cx| {
+                    let lang = this.lang();
+                    this.message(
+                        match lang {
+                            Lang::Zh => format!("选择数据存储目录失败：{error:#}"),
+                            Lang::En => format!("Could not choose data directory: {error:#}"),
+                        },
+                        true,
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn execute_data_dir_migration(
+        &mut self,
+        target_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        let old_dir = self.data_dir.clone();
+        let migrated = match crate::migrate_workspace_data_dir(&self.store, &old_dir, &target_dir) {
+            Ok(migrated) => migrated,
+            Err(error) => {
+                self.message(
+                    match lang {
+                        Lang::Zh => format!("迁移数据存储目录失败：{error:#}"),
+                        Lang::En => format!("Data directory migration failed: {error:#}"),
+                    },
+                    true,
+                    cx,
+                );
+                return;
+            }
+        };
+
+        let new_store = match Store::open(target_dir.join("workspace.db")) {
+            Ok(store) => store,
+            Err(error) => {
+                self.message(
+                    match lang {
+                        Lang::Zh => format!("打开新目录工作区数据库失败：{error:#}"),
+                        Lang::En => format!("Could not open migrated workspace database: {error:#}"),
+                    },
+                    true,
+                    cx,
+                );
+                return;
+            }
+        };
+        let mut new_data = match new_store.load() {
+            Ok(data) => data,
+            Err(error) => {
+                self.message(
+                    match lang {
+                        Lang::Zh => format!("加载新目录工作区数据失败：{error:#}"),
+                        Lang::En => format!("Could not load migrated workspace data: {error:#}"),
+                    },
+                    true,
+                    cx,
+                );
+                return;
+            }
+        };
+        if new_data.groups.is_empty() {
+            new_data.groups.push("Personal".into());
+        }
+        let new_audit = new_store.audit_events(200).unwrap_or_default();
+
+        if let Err(error) = crate::save_configured_data_dir(&target_dir) {
+            self.message(
+                match lang {
+                    Lang::Zh => format!("保存新数据目录配置失败：{error:#}"),
+                    Lang::En => format!("Could not persist data directory setting: {error:#}"),
+                },
+                true,
+                cx,
+            );
+            return;
+        }
+
+        self.store = new_store;
+        self.data_dir = target_dir.clone();
+        self.data = new_data.clone();
+        self.base_data = new_data;
+        self.conflict_pending = None;
+        self.stale_after_failed_merge = false;
+        self.audit = new_audit;
+        self.host_editor = None;
+        self.library_editor = None;
+        self.sync_settings_inputs(window, cx);
+        let log_placeholder = self.data_dir.join("logs").to_string_lossy().into_owned();
+        self.setting_log_dir.update(cx, |state, cx| {
+            state.set_placeholder(log_placeholder, window, cx);
+        });
+        self.sync_sftp_host_config();
+        self.apply_wallpaper_theme_state();
+        theme::apply_theme(self.data.preferences.theme_mode, Some(window), cx);
+        self.scan_ai_clis(cx);
+
+        let detail = format!("{} -> {}", old_dir.display(), target_dir.display());
+        self.record(
+            None,
+            "workspace.migrate_dir",
+            &detail,
+            if migrated { "migrated" } else { "switched" },
+        );
+
+        let source_handle = window.window_handle();
+        let sync_dir = target_dir.clone();
+        cx.defer(move |cx| {
+            if let Some(ctrl) = cx.try_global::<AppShellController>().cloned() {
+                ctrl.update_data_dir(sync_dir, source_handle, cx);
+            }
+        });
+
+        let mut notice = match (lang, migrated) {
+            (Lang::Zh, true) => format!(
+                "已自动迁移数据并切换至新目录：{}（原目录数据已安全保留作为备份）。",
+                target_dir.display()
+            ),
+            (Lang::Zh, false) => format!(
+                "已切换至目标目录中的现有工作区：{}。",
+                target_dir.display()
+            ),
+            (Lang::En, true) => format!(
+                "Workspace data migrated and switched to {} (original folder preserved as backup).",
+                target_dir.display()
+            ),
+            (Lang::En, false) => format!(
+                "Switched to existing workspace in {}.",
+                target_dir.display()
+            ),
+        };
+        if crate::data_dir_env_override_active() {
+            notice.push(' ');
+            notice.push_str(tr(lang, "settings.data_dir_env_notice"));
+        }
+        self.message(notice, false, cx);
+    }
+
+    /// 供其他已打开窗口响应数据目录切换事件，刷新存储连接与内存快照。
+    pub fn adopt_migrated_data_dir(&mut self, new_dir: PathBuf, cx: &mut Context<Self>) {
+        if let Ok(new_store) = Store::open(new_dir.join("workspace.db"))
+            && let Ok(mut loaded) = new_store.load()
+        {
+            if loaded.groups.is_empty() {
+                loaded.groups.push("Personal".into());
+            }
+            let new_audit = new_store.audit_events(200).unwrap_or_default();
+            self.store = new_store;
+            self.data_dir = new_dir;
+            self.data = loaded.clone();
+            self.base_data = loaded;
+            self.conflict_pending = None;
+            self.stale_after_failed_merge = false;
+            self.audit = new_audit;
+            self.sync_sftp_host_config();
+            cx.notify();
+        }
     }
 
     pub fn record(&mut self, host: Option<String>, action: &str, detail: &str, outcome: &str) {
@@ -1058,6 +1453,9 @@ impl Workspace {
                 Lang::En => format!("Audit could not be saved: {error}"),
             };
             self.notice_error = true;
+            if self.conflict_pending.is_none() {
+                self.notice_expires_at = Some(Instant::now() + NOTICE_AUTO_DISMISS_AFTER);
+            }
         } else {
             self.audit.insert(0, event);
             self.audit.truncate(200);
@@ -1754,6 +2152,9 @@ impl Workspace {
                     self.data = previous;
                 }
             }
+            Confirmation::MigrateDataDir { target_dir, .. } => {
+                self.execute_data_dir_migration(target_dir, window, cx);
+            }
             Confirmation::DeleteHost(id) => {
                 let forwards: Vec<String> = self
                     .data
@@ -2022,6 +2423,24 @@ impl Workspace {
             .to_string_lossy()
             .into_owned();
         let copy_data_dir = data_dir_str.clone();
+        let is_custom_data_dir = !crate::is_same_data_dir(&self.data_dir, &crate::default_data_dir());
+        let env_data_dir_override = crate::data_dir_env_override_active();
+        let latest_audit = self.audit.first().cloned();
+        let audit_count = self.audit.len();
+        let latest_audit_host = latest_audit.as_ref().map(|event| {
+            event
+                .host_id
+                .as_ref()
+                .map(|id| {
+                    self.data
+                        .hosts
+                        .iter()
+                        .find(|host| &host.id == id)
+                        .map(|host| host.label.clone())
+                        .unwrap_or_else(|| format!("{} · {id}", tr(lang, "audit.removed_host")))
+                })
+                .unwrap_or_else(|| tr(lang, "audit.local_workspace").into())
+        });
         let _ = window;
 
         let card = || {
@@ -2699,7 +3118,7 @@ impl Workspace {
                         )
                     }),
             )
-            // 6. 本地工作区与操作栏
+            // 6. 本地工作区
             .child(
                 card()
                     .child(card_header(
@@ -2719,21 +3138,198 @@ impl Workspace {
                             .text_xs()
                             .child(data_dir_str),
                     )
-                    .child(hint(tr(lang, "settings.data_dir_hint").to_owned()))
                     .child(
-                        div().flex().child(
-                            icon_button(
-                                "copy-data-dir",
-                                AppIcon::Copy,
-                                tr(lang, "settings.copy_dir_path").to_owned(),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                primary_icon_button(
+                                    "choose-data-dir",
+                                    AppIcon::FolderOpen,
+                                    tr(lang, "settings.change_data_dir").to_owned(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.choose_data_dir_for_migration(window, cx);
+                                })),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let msg = tr(this.lang(), "settings.data_dir_copied").to_owned();
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_data_dir.clone()));
-                                this.message(msg, false, cx);
-                            })),
-                        ),
-                    ),
+                            .child(
+                                icon_button(
+                                    "copy-data-dir",
+                                    AppIcon::Copy,
+                                    tr(lang, "settings.copy_dir_path").to_owned(),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let msg =
+                                        tr(this.lang(), "settings.data_dir_copied").to_owned();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_data_dir.clone(),
+                                    ));
+                                    this.message(msg, false, cx);
+                                })),
+                            )
+                            .when(is_custom_data_dir, |row| {
+                                row.child(
+                                    icon_button(
+                                        "reset-data-dir",
+                                        AppIcon::RefreshCw,
+                                        tr(lang, "settings.reset_data_dir").to_owned(),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let default_dir = crate::default_data_dir();
+                                        this.request_data_dir_migration(default_dir, cx);
+                                    })),
+                                )
+                            }),
+                    )
+                    .child(hint(tr(lang, "settings.data_dir_migrate_hint").to_owned()))
+                    .child(hint(tr(lang, "settings.data_dir_hint").to_owned()))
+                    .when(env_data_dir_override, |box_div| {
+                        box_div.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(theme::amber_soft())
+                                .border_1()
+                                .border_color(theme::amber().opacity(0.35))
+                                .text_xs()
+                                .text_color(theme::amber())
+                                .child(icon(AppIcon::TriangleAlert, 13.))
+                                .child(tr(lang, "settings.data_dir_env_notice").to_owned()),
+                        )
+                    }),
+            )
+            // 7. 审计日志（默认仅展示最新一条，点击“显示详情”进入二级页面）
+            .child(
+                card()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(card_header(
+                                AppIcon::ShieldCheck,
+                                tr(lang, "nav.audit").to_owned(),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(badge(
+                                        format!(
+                                            "{} {audit_count} {}",
+                                            tr(lang, "audit.total_records_prefix"),
+                                            tr(lang, "audit.records_unit")
+                                        ),
+                                        theme::muted(),
+                                    ))
+                                    .child(
+                                        compact_icon_button(
+                                            "refresh-settings-audit",
+                                            AppIcon::RefreshCw,
+                                            tr(lang, "common.refresh").to_owned(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let lang = this.lang();
+                                            match this.store.audit_events(200) {
+                                                Ok(events) => {
+                                                    this.audit = events;
+                                                    cx.notify();
+                                                }
+                                                Err(error) => this.message(
+                                                    format!(
+                                                        "{}: {error:#}",
+                                                        tr(lang, "audit.load_failed")
+                                                    ),
+                                                    true,
+                                                    cx,
+                                                ),
+                                            }
+                                        })),
+                                    )
+                                    .child(
+                                        compact_primary_button(
+                                            "open-audit-details",
+                                            AppIcon::ArrowRight,
+                                            tr(lang, "audit.show_details").to_owned(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Ok(events) = this.store.audit_events(200) {
+                                                this.audit = events;
+                                            }
+                                            this.page = Page::Activity;
+                                            this.host_editor = None;
+                                            this.library_editor = None;
+                                            this.sync_terminal_visibility(cx);
+                                            this.sync_monitor_visibility(cx);
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(hint(tr(lang, "audit.latest_label").to_owned()))
+                    .when_some(latest_audit.zip(latest_audit_host), |box_div, (event, host)| {
+                        let action_text = audit_action_label(lang, &event.action).into_owned();
+                        let outcome_text = audit_outcome_label(lang, &event.outcome).into_owned();
+                        box_div.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .p_3p5()
+                                .rounded_lg()
+                                .bg(theme::background())
+                                .border_1()
+                                .border_color(theme::subtle_border())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(icon_badge(
+                                            AppIcon::ShieldCheck,
+                                            action_text,
+                                            theme::accent(),
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(host),
+                                        )
+                                        .child(hint(event.timestamp)),
+                                )
+                                .child(div().text_sm().child(event.detail))
+                                .child(hint(format!(
+                                    "{}: {outcome_text}",
+                                    tr(lang, "audit.outcome_prefix")
+                                ))),
+                        )
+                    })
+                    .when(self.audit.is_empty(), |box_div| {
+                        box_div.child(
+                            div()
+                                .p_3()
+                                .rounded_lg()
+                                .bg(theme::background())
+                                .border_1()
+                                .border_color(theme::subtle_border())
+                                .text_xs()
+                                .text_color(theme::muted())
+                                .child(tr(lang, "audit.empty").to_owned()),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -2806,6 +3402,8 @@ impl Workspace {
     ) -> Stateful<Div> {
         let selected = if page == Page::Hosts {
             self.page == Page::Hosts && self.group_filter.is_none()
+        } else if page == Page::Settings {
+            matches!(self.page, Page::Settings | Page::Activity)
         } else {
             self.page == page
         };
@@ -2879,6 +3477,11 @@ impl Workspace {
                 if page == Page::Hosts {
                     this.group_filter = None;
                 }
+                if page == Page::Settings
+                    && let Ok(events) = this.store.audit_events(200)
+                {
+                    this.audit = events;
+                }
                 this.host_editor = None;
                 this.library_editor = None;
                 this.sync_terminal_visibility(cx);
@@ -2889,6 +3492,7 @@ impl Workspace {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let lang = self.lang();
+        let groups = self.available_groups();
         div()
             .flex()
             .flex_col()
@@ -2914,17 +3518,115 @@ impl Workspace {
             .child(self.nav("nav-keys", tr(lang, "nav.keys").to_owned(), AppIcon::KeyRound, Page::Keys, cx))
             .child(self.nav("nav-snippets", tr(lang, "nav.snippets").to_owned(), AppIcon::Zap, Page::Snippets, cx))
             .child(self.nav("nav-forwards", tr(lang, "nav.tunnels").to_owned(), AppIcon::Network, Page::Forwards, cx))
-            .child(self.nav("nav-audit", tr(lang, "nav.audit").to_owned(), AppIcon::ShieldCheck, Page::Activity, cx))
             .child(div().h(px(1.)).mx_2().my_2().bg(theme::subtle_border()))
             .child(
                 div()
-                    .px_2p5()
+                    .px_2()
                     .pb_1()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::muted())
-                    .child(tr(lang, "nav.groups").to_owned()),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::muted())
+                            .child(tr(lang, "nav.groups").to_owned()),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-new-group-btn")
+                            .h(px(22.))
+                            .px_1p5()
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(if self.new_group_open {
+                                theme::accent()
+                            } else {
+                                theme::muted()
+                            })
+                            .bg(if self.new_group_open {
+                                theme::accent_soft()
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                            .child(icon(AppIcon::Plus, 12.))
+                            .child(tr(lang, "group.new").to_owned())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_group_open = !this.new_group_open;
+                                this.new_group_error.clear();
+                                if this.new_group_open {
+                                    this.new_group_input.update(cx, |s, cx| {
+                                        s.set_value("", window, cx);
+                                        s.focus(window, cx);
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    ),
             )
+            .when(self.new_group_open, |sidebar| {
+                sidebar.child(
+                    div()
+                        .w_full()
+                        .mb_1p5()
+                        .p_2()
+                        .rounded_lg()
+                        .bg(theme::panel())
+                        .border_1()
+                        .border_color(theme::border())
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(Input::new(&self.new_group_input).w_full())
+                        .when(!self.new_group_error.is_empty(), |box_div| {
+                            box_div.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::red())
+                                    .child(self.new_group_error.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_1p5()
+                                .child(
+                                    compact_button(
+                                        "sidebar-new-group-cancel",
+                                        tr(lang, "common.cancel").to_owned(),
+                                    )
+                                    .h(px(24.))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.new_group_open = false;
+                                        this.new_group_error.clear();
+                                        this.new_group_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    compact_primary_button(
+                                        "sidebar-new-group-confirm",
+                                        AppIcon::Check,
+                                        tr(lang, "group.create").to_owned(),
+                                    )
+                                    .h(px(24.))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_sidebar_new_group(window, cx);
+                                    })),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("sidebar-groups-scroll")
@@ -2934,7 +3636,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .children(self.data.groups.iter().enumerate().map(|(index, group)| {
+                    .children(groups.iter().enumerate().map(|(index, group)| {
                         let group_value = group.clone();
                         let display = display_group_name(lang, group).into_owned();
                         let count = self.data.hosts.iter().filter(|h| h.group == *group).count();
@@ -3829,6 +4531,24 @@ impl Workspace {
                 AppIcon::Download,
                 false,
             ),
+            Confirmation::MigrateDataDir {
+                target_dir,
+                target_has_existing_db,
+            } => (
+                if *target_has_existing_db {
+                    tr(lang, "confirm.switch_dir_title")
+                } else {
+                    tr(lang, "confirm.migrate_dir_title")
+                },
+                migrate_dir_confirmation_description(
+                    &self.data_dir,
+                    target_dir,
+                    *target_has_existing_db,
+                    lang,
+                ),
+                AppIcon::HardDrive,
+                false,
+            ),
             Confirmation::SendCommand { label, command, .. } => (
                 tr(lang, "confirm.send_title"),
                 format!(
@@ -4039,6 +4759,8 @@ impl Render for Workspace {
                             square_icon_button("dismiss-notice", AppIcon::Close, 26.)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.notice.clear();
+                                    this.notice_error = false;
+                                    this.notice_expires_at = None;
                                     cx.notify();
                                 })),
                         ),
@@ -4195,13 +4917,18 @@ fn active_after_close(active: Option<usize>, closed: usize, remaining: usize) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        Confirmation, MergeOutcome, Page, PersistOutcome, active_after_close, command_audit_detail,
-        import_confirmation_description, import_confirmation_description_for_lang,
-        is_terminal_visible, make_session_log_filename, merge_and_save_workspace,
-        persist_workspace, validate_settings_preferences,
+        Confirmation, GroupInputResolution, MergeOutcome, NOTICE_AUTO_DISMISS_AFTER, Page,
+        PersistOutcome, active_after_close, command_audit_detail, import_confirmation_description,
+        import_confirmation_description_for_lang, is_terminal_visible, make_session_log_filename,
+        merge_and_save_workspace, persist_workspace, resolve_group_input,
+        should_auto_dismiss_notice, validate_new_group_only, validate_settings_preferences,
     };
     use core_model::{AuditEvent, Host, Preferences, WorkspaceData, i18n::Lang};
-    use std::{path::PathBuf, prelude::v1::test};
+    use std::{
+        path::PathBuf,
+        prelude::v1::test,
+        time::{Duration, Instant},
+    };
     use workspace_store::{Store, WorkspaceImport};
 
     struct TempDb(PathBuf);
@@ -4471,5 +5198,95 @@ mod tests {
         let name = make_session_log_filename("Prod / Web:22");
         assert!(name.starts_with("Prod___Web_22-"));
         assert!(name.ends_with(".log"));
+    }
+
+    #[test]
+    fn settings_validation_allows_clearing_cli_executable_to_empty() {
+        let prev = Preferences {
+            ai_cli_id: "custom".into(),
+            ai_cli_executable: "C:/tools/claude.exe".into(),
+            qoder_executable: "C:/tools/claude.exe".into(),
+            ..Preferences::default()
+        };
+
+        let cleared = validate_settings_preferences(
+            &prev,
+            "   ",
+            "14",
+            "10000",
+            "",
+            core_model::DEFAULT_UPDATE_REPO_URL,
+        )
+        .unwrap();
+        assert!(cleared.ai_cli_executable.as_os_str().is_empty());
+        assert!(cleared.qoder_executable.as_os_str().is_empty());
+        assert!(cleared.effective_ai_cli_executable().as_os_str().is_empty());
+        assert_eq!(cleared.ai_cli_id, "auto");
+    }
+
+    #[test]
+    fn notice_auto_dismisses_at_30_seconds_unless_conflict_is_pending() {
+        assert_eq!(NOTICE_AUTO_DISMISS_AFTER, Duration::from_secs(30));
+        let start = Instant::now();
+        let deadline = start + NOTICE_AUTO_DISMISS_AFTER;
+
+        assert!(!should_auto_dismiss_notice(
+            true,
+            Some(deadline),
+            false,
+            start + Duration::from_secs(29)
+        ));
+        assert!(should_auto_dismiss_notice(
+            true,
+            Some(deadline),
+            false,
+            deadline
+        ));
+        assert!(should_auto_dismiss_notice(
+            true,
+            Some(deadline),
+            false,
+            deadline + Duration::from_secs(1)
+        ));
+        assert!(!should_auto_dismiss_notice(
+            true,
+            Some(deadline),
+            true,
+            deadline + Duration::from_secs(10)
+        ));
+        assert!(!should_auto_dismiss_notice(
+            false,
+            Some(deadline),
+            false,
+            deadline + Duration::from_secs(10)
+        ));
+    }
+
+    #[test]
+    fn group_input_validation_handles_existing_localized_and_new_groups() {
+        let existing = vec!["Personal".to_owned(), "Production".to_owned()];
+
+        assert!(resolve_group_input("   ", &existing, Lang::Zh).is_err());
+        assert!(resolve_group_input("bad\nname", &existing, Lang::Zh).is_err());
+
+        // 中文下输入“默认分组”应匹配内置 Personal，避免产生视觉重复项。
+        assert_eq!(
+            resolve_group_input("默认分组", &existing, Lang::Zh),
+            Ok(GroupInputResolution::Existing("Personal".into()))
+        );
+        assert_eq!(
+            resolve_group_input("Production", &existing, Lang::En),
+            Ok(GroupInputResolution::Existing("Production".into()))
+        );
+        assert_eq!(
+            resolve_group_input("  数据库集群  ", &existing, Lang::Zh),
+            Ok(GroupInputResolution::Create("数据库集群".into()))
+        );
+
+        assert!(validate_new_group_only("默认分组", &existing, Lang::Zh).is_err());
+        assert_eq!(
+            validate_new_group_only("测试环境", &existing, Lang::Zh),
+            Ok("测试环境".into())
+        );
     }
 }
