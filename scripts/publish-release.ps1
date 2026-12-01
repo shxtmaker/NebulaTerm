@@ -57,6 +57,8 @@ param(
 
     [string]$TargetCommitish = '',
 
+    [string]$SigningKeyPath = '',
+
     [switch]$Draft,
 
     [switch]$Prerelease
@@ -413,6 +415,7 @@ foreach ($assetFile in $installerFiles) {
 }
 
 $shaSumsPath = Join-Path $resolvedDistDir 'SHA256SUMS.txt'
+$shaSumsSigPath = Join-Path $resolvedDistDir 'SHA256SUMS.txt.sig'
 $shaSumsContent = ($shaLines -join "`n") + "`n"
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 if ($PSCmdlet.ShouldProcess($shaSumsPath, 'Generate SHA256SUMS.txt')) {
@@ -420,9 +423,48 @@ if ($PSCmdlet.ShouldProcess($shaSumsPath, 'Generate SHA256SUMS.txt')) {
     Write-Output "已生成校验清单: $shaSumsPath ($($installerFiles.Count) 个安装包)"
 }
 
+# 1b. R06: 使用离线 Ed25519 私钥签发 SHA256SUMS.txt.sig（无有效签名禁止发布正式 Release）。
+$resolvedSigningKey = if (-not [string]::IsNullOrWhiteSpace($SigningKeyPath)) {
+    Resolve-FullPath -PathValue $SigningKeyPath
+} elseif (-not [string]::IsNullOrWhiteSpace($env:NEBULATERM_RELEASE_SIGNING_KEY)) {
+    Resolve-FullPath -PathValue $env:NEBULATERM_RELEASE_SIGNING_KEY
+} else {
+    Join-Path $env:USERPROFILE '.nebulaterm-release-keys\release-signing.key'
+}
+
+if (-not (Test-Path -LiteralPath $resolvedSigningKey -PathType Leaf)) {
+    throw "未找到离线 Ed25519 发布签名私钥: $resolvedSigningKey（请通过 -SigningKeyPath 或环境变量 NEBULATERM_RELEASE_SIGNING_KEY 指定，绝不可提交进 Git）。无有效签名禁止发布正式 Release。"
+}
+
+if ($PSCmdlet.ShouldProcess($shaSumsSigPath, 'Sign SHA256SUMS.txt with offline Ed25519 key')) {
+    $releaseSignBin = Join-Path $repoRoot 'target\release\nebulaterm-sign.exe'
+    $debugSignBin = Join-Path $repoRoot 'target\debug\nebulaterm-sign.exe'
+    if (Test-Path -LiteralPath $releaseSignBin -PathType Leaf) {
+        & $releaseSignBin sign --key $resolvedSigningKey --input $shaSumsPath --output $shaSumsSigPath
+    } elseif (Test-Path -LiteralPath $debugSignBin -PathType Leaf) {
+        & $debugSignBin sign --key $resolvedSigningKey --input $shaSumsPath --output $shaSumsSigPath
+    } else {
+        $cargoScript = Join-Path $repoRoot 'scripts\cargo.ps1'
+        & $cargoScript run --quiet -p nebulaterm --bin nebulaterm-sign --locked '--' sign --key $resolvedSigningKey --input $shaSumsPath --output $shaSumsSigPath
+    }
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $shaSumsSigPath -PathType Leaf)) {
+        throw "使用离线 Ed25519 密钥签发 SHA256SUMS.txt.sig 失败（退出码 $LASTEXITCODE），已中止发布。"
+    }
+    $sigText = ([System.IO.File]::ReadAllText($shaSumsSigPath, $utf8NoBom)).Trim()
+    try {
+        $sigRawBytes = [Convert]::FromBase64String($sigText)
+    } catch {
+        throw "生成的 SHA256SUMS.txt.sig 不是有效的 Base64 Ed25519 签名。"
+    }
+    if ($sigRawBytes.Length -ne 64) {
+        throw "生成的 SHA256SUMS.txt.sig 长度无效（期望 64 字节，实际 $($sigRawBytes.Length) 字节）。"
+    }
+    Write-Output "已签发 Ed25519 签名文件: $shaSumsSigPath"
+}
+
 if (-not $hasExplicitNotes) {
     $assetBullets = ($installerFiles | ForEach-Object { "- $($_.Name)" }) -join "`n"
-    $resolvedNotes = "NebulaTerm $cleanTag release packages:`n`n$assetBullets`n- SHA256SUMS.txt"
+    $resolvedNotes = "NebulaTerm $cleanTag release packages:`n`n$assetBullets`n- SHA256SUMS.txt`n- SHA256SUMS.txt.sig"
 }
 
 $filesToUpload = New-Object System.Collections.Generic.List[System.IO.FileInfo]
@@ -431,6 +473,11 @@ foreach ($f in $installerFiles) {
 }
 if (Test-Path -LiteralPath $shaSumsPath -PathType Leaf) {
     $filesToUpload.Add((Get-Item -LiteralPath $shaSumsPath))
+}
+if (Test-Path -LiteralPath $shaSumsSigPath -PathType Leaf) {
+    $filesToUpload.Add((Get-Item -LiteralPath $shaSumsSigPath))
+} elseif (-not $WhatIfPreference) {
+    throw "缺少有效的 SHA256SUMS.txt.sig 签名文件，禁止发布正式 Release。"
 }
 
 $apiRepoBase = if ($repoInfo.IsGitHub) {
@@ -444,7 +491,7 @@ Write-Output "=== NebulaTerm $($repoInfo.Provider) Release 发布 ==="
 Write-Output "目标仓库 : $($repoInfo.BaseUrl)/$($repoInfo.Owner)/$($repoInfo.Repo)"
 Write-Output "目标标签 : $cleanTag"
 Write-Output "发行目录 : $resolvedDistDir"
-Write-Output "待传文件 : $($installerFiles.Count + 1) 个（含 SHA256SUMS.txt）"
+Write-Output "待传文件 : $($installerFiles.Count + 2) 个（含 SHA256SUMS.txt 与 SHA256SUMS.txt.sig）"
 
 $authHeaderValue = Get-AuthHeader -RepoInfo $repoInfo
 $httpClient = [System.Net.Http.HttpClient]::new()

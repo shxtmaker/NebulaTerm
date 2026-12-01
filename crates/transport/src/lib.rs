@@ -4,6 +4,7 @@
 
 mod args;
 pub mod askpass;
+pub mod jump_proxy;
 pub mod monitor;
 mod process;
 pub mod protocols;

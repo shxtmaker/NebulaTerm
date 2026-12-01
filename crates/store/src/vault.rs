@@ -1,20 +1,97 @@
 use crate::Store;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
+use std::fmt;
+use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const VAULT_DOMAIN_TAG: &[u8] = b"qshell-host-vault-v1:";
+pub const MASTER_KEY_LEN: usize = 32;
 
 #[cfg(windows)]
 const DPAPI_PREFIX: &[u8] = b"DPAPI1\0";
 
-#[cfg(any(not(windows), test))]
-const FALLBACK_PREFIX: &[u8] = b"QSHELLV1\0";
+pub(crate) const KEYRING_AEAD_PREFIX: &[u8] = b"KEYRING_AEAD_V1\0";
+pub(crate) const LEGACY_FALLBACK_PREFIX: &[u8] = b"QSHELLV1\0";
+
+/// 凭据库加解密错误类型（用于精确区分旧格式作废、系统密钥环不可用与主密钥缺失）。
+#[derive(Debug, Error)]
+pub enum VaultError {
+    #[error(
+        "Legacy insecure credential format (QSHELLV1) is no longer supported; please re-enter and save the password"
+    )]
+    LegacyFormatUnsupported,
+    #[error("System keyring is unavailable: {0}")]
+    KeyringUnavailable(String),
+    #[error("Vault master key is missing from system keyring")]
+    MasterKeyMissing,
+    #[error("System keyring failed master-key verification: {0}")]
+    KeyringVerificationFailed(String),
+}
+
+pub fn is_legacy_credential_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| matches!(cause.downcast_ref::<VaultError>(), Some(VaultError::LegacyFormatUnsupported)))
+}
+
+pub fn is_keyring_unavailable_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<VaultError>(),
+            Some(VaultError::KeyringUnavailable(_) | VaultError::KeyringVerificationFailed(_))
+        )
+    })
+}
+
+pub fn is_master_key_missing_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| matches!(cause.downcast_ref::<VaultError>(), Some(VaultError::MasterKeyMissing)))
+}
+
+/// 32 字节 AEAD 主密钥封装，Drop 时自动清零内存，且 Debug 永不泄露密钥字节。
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct MasterKey([u8; MASTER_KEY_LEN]);
+
+impl MasterKey {
+    pub fn new(bytes: [u8; MASTER_KEY_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; MASTER_KEY_LEN] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MasterKey([REDACTED])")
+    }
+}
+
+/// 系统密钥环查询结果。
+#[derive(Debug)]
+pub enum KeyLookup {
+    Found(MasterKey),
+    NotFound,
+}
+
+/// 系统主密钥存储抽象（非 Windows 默认使用系统密钥环，单测可注入 mock 实现）。
+pub trait MasterKeyProvider: Send + Sync {
+    fn load_key(&self) -> Result<KeyLookup>;
+    fn store_key(&self, key: &MasterKey) -> Result<()>;
+}
 
 impl Store {
-    /// 安全保存指定主机的登录密码（Windows 下使用 DPAPI 加密后写入 SQLite `host_credentials`）。
+    /// 安全保存指定主机的登录密码（Windows 走 DPAPI，非 Windows 走系统密钥环主密钥 + AEAD，无密钥环则 fail-closed）。
     pub fn save_host_password(&self, host_id: &str, password: &str) -> Result<()> {
         validate_host_id(host_id)?;
-        let encrypted = protect_secret(host_id, password.as_bytes())?;
+        let encrypted = if let Some(provider) = &self.key_provider {
+            aead_vault::protect_with_provider(provider.as_ref(), host_id, password.as_bytes())?
+        } else {
+            protect_secret(host_id, password.as_bytes())?
+        };
         self.connection
             .execute(
                 "INSERT INTO host_credentials (host_id, secret, updated_at)
@@ -43,14 +120,14 @@ impl Store {
         let Some(blob) = secret else {
             return Ok(None);
         };
-        let mut plaintext = unprotect_secret(host_id, &blob)?;
-        match String::from_utf8(std::mem::take(&mut plaintext)) {
-            Ok(password) => Ok(Some(password)),
-            Err(err) => {
-                let mut bytes = err.into_bytes();
-                zeroize_bytes(&mut bytes);
-                anyhow::bail!("Stored host password is not valid UTF-8")
-            }
+        let plaintext = if let Some(provider) = &self.key_provider {
+            aead_vault::unprotect_with_provider(provider.as_ref(), host_id, &blob)?
+        } else {
+            unprotect_secret(host_id, &blob)?
+        };
+        match std::str::from_utf8(plaintext.as_slice()) {
+            Ok(password) => Ok(Some(password.to_owned())),
+            Err(_) => anyhow::bail!("Stored host password is not valid UTF-8"),
         }
     }
 
@@ -103,13 +180,6 @@ fn validate_host_id(host_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn zeroize_bytes(bytes: &mut [u8]) {
-    for byte in bytes {
-        // 使用 volatile 写入避免编译器优化掉清理步骤。
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
-}
-
 fn entropy_for_host(host_id: &str) -> Vec<u8> {
     let mut entropy = Vec::with_capacity(VAULT_DOMAIN_TAG.len() + host_id.len());
     entropy.extend_from_slice(VAULT_DOMAIN_TAG);
@@ -123,25 +193,26 @@ fn protect_secret(host_id: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn unprotect_secret(host_id: &str, blob: &[u8]) -> Result<Vec<u8>> {
+fn unprotect_secret(host_id: &str, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     dpapi::unprotect(host_id, blob)
 }
 
 #[cfg(not(windows))]
 fn protect_secret(host_id: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
-    fallback::protect(host_id, plaintext)
+    aead_vault::protect_with_provider(&os_keyring::OsKeyringProvider, host_id, plaintext)
 }
 
 #[cfg(not(windows))]
-fn unprotect_secret(host_id: &str, blob: &[u8]) -> Result<Vec<u8>> {
-    fallback::unprotect(host_id, blob)
+fn unprotect_secret(host_id: &str, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    aead_vault::unprotect_with_provider(&os_keyring::OsKeyringProvider, host_id, blob)
 }
 
 #[cfg(windows)]
 mod dpapi {
-    use super::{DPAPI_PREFIX, entropy_for_host, zeroize_bytes};
+    use super::{DPAPI_PREFIX, LEGACY_FALLBACK_PREFIX, VaultError, entropy_for_host};
     use anyhow::{Context, Result, ensure};
     use std::ffi::c_void;
+    use zeroize::{Zeroize, Zeroizing};
 
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
 
@@ -194,7 +265,7 @@ mod dpapi {
                             self.blob.cb_data as usize,
                         )
                     };
-                    zeroize_bytes(slice);
+                    slice.zeroize();
                 }
                 unsafe {
                     LocalFree(self.blob.pb_data.cast());
@@ -251,7 +322,10 @@ mod dpapi {
         Ok(out)
     }
 
-    pub(super) fn unprotect(host_id: &str, blob: &[u8]) -> Result<Vec<u8>> {
+    pub(super) fn unprotect(host_id: &str, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        if blob.starts_with(LEGACY_FALLBACK_PREFIX) {
+            return Err(VaultError::LegacyFormatUnsupported.into());
+        }
         let cipher = blob
             .strip_prefix(DPAPI_PREFIX)
             .context("Unsupported credential blob format")?;
@@ -291,110 +365,219 @@ mod dpapi {
         } else {
             unsafe { std::slice::from_raw_parts(guard.blob.pb_data, guard.blob.cb_data as usize) }
         };
-        Ok(plain_slice.to_vec())
+        Ok(Zeroizing::new(plain_slice.to_vec()))
     }
 }
 
-#[cfg(any(not(windows), test))]
-pub(crate) mod fallback {
-    use super::{FALLBACK_PREFIX, entropy_for_host};
-    use anyhow::{Context, Result, ensure};
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
+pub(crate) mod aead_vault {
+    use super::{
+        KEYRING_AEAD_PREFIX, KeyLookup, LEGACY_FALLBACK_PREFIX, MASTER_KEY_LEN, MasterKey,
+        MasterKeyProvider, VaultError, entropy_for_host,
+    };
+    use anyhow::{Context, Result, anyhow, ensure};
+    use chacha20poly1305::{
+        ChaCha20Poly1305, Nonce,
+        aead::{Aead, KeyInit, Payload},
+    };
+    use zeroize::Zeroizing;
 
-    const NONCE_LEN: usize = 16;
-    const TAG_LEN: usize = 8;
+    const NONCE_LEN: usize = 12;
+    const TAG_LEN: usize = 16;
 
-    fn generate_nonce() -> [u8; NONCE_LEN] {
-        let mut nonce = [0u8; NONCE_LEN];
-        for chunk in nonce.as_chunks_mut::<8>().0 {
-            let state = RandomState::new();
-            let mut hasher = state.build_hasher();
-            hasher.write_usize(chunk.as_ptr() as usize);
-            *chunk = hasher.finish().to_le_bytes();
+    fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
         }
-        nonce
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
     }
 
-    fn mix64(mut x: u64) -> u64 {
-        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        x ^ (x >> 31)
+    fn map_provider_error(err: anyhow::Error) -> anyhow::Error {
+        if err
+            .chain()
+            .any(|cause| cause.downcast_ref::<VaultError>().is_some())
+        {
+            err
+        } else {
+            VaultError::KeyringUnavailable(format!("{err:#}")).into()
+        }
     }
 
-    fn keystream_block(entropy: &[u8], nonce: &[u8; NONCE_LEN], counter: u64) -> [u8; 8] {
-        let mut acc: u64 = 0xcbf2_9ce4_8422_2325 ^ counter;
-        for &b in entropy {
-            acc = mix64(acc ^ u64::from(b));
-        }
-        for &b in nonce {
-            acc = mix64(acc ^ u64::from(b));
-        }
-        mix64(acc ^ counter).to_le_bytes()
-    }
-
-    fn compute_tag(entropy: &[u8], nonce: &[u8; NONCE_LEN], ciphertext: &[u8]) -> [u8; TAG_LEN] {
-        let mut acc: u64 = 0x517c_c1b7_2722_0a95;
-        for &b in entropy {
-            acc = mix64(acc ^ u64::from(b));
-        }
-        for &b in nonce {
-            acc = mix64(acc ^ u64::from(b));
-        }
-        acc = mix64(acc ^ ciphertext.len() as u64);
-        for &b in ciphertext {
-            acc = mix64(acc ^ u64::from(b));
-        }
-        acc.to_le_bytes()
-    }
-
-    pub(crate) fn protect(host_id: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let entropy = entropy_for_host(host_id);
-        let nonce = generate_nonce();
-        let mut ciphertext = Vec::with_capacity(plaintext.len());
-        for (idx, chunk) in plaintext.chunks(8).enumerate() {
-            let block = keystream_block(&entropy, &nonce, idx as u64);
-            for (i, &byte) in chunk.iter().enumerate() {
-                ciphertext.push(byte ^ block[i]);
+    fn get_or_create_master_key(provider: &dyn MasterKeyProvider) -> Result<MasterKey> {
+        match provider.load_key().map_err(map_provider_error)? {
+            KeyLookup::Found(key) => Ok(key),
+            KeyLookup::NotFound => {
+                let mut raw = Zeroizing::new([0u8; MASTER_KEY_LEN]);
+                getrandom::getrandom(raw.as_mut())
+                    .map_err(|err| anyhow!("Generate random vault master key: {err}"))?;
+                let key = MasterKey::new(*raw);
+                provider.store_key(&key).map_err(map_provider_error)?;
+                // 写入后立即回读验证，防止静默丢弃或非持久化的伪密钥环导致后续无法解密。
+                match provider.load_key().map_err(map_provider_error)? {
+                    KeyLookup::Found(read_back)
+                        if constant_time_eq(read_back.as_bytes(), key.as_bytes()) =>
+                    {
+                        Ok(key)
+                    }
+                    KeyLookup::Found(_) => Err(VaultError::KeyringVerificationFailed(
+                        "read-back master key did not match written key".into(),
+                    )
+                    .into()),
+                    KeyLookup::NotFound => Err(VaultError::KeyringVerificationFailed(
+                        "master key missing immediately after write".into(),
+                    )
+                    .into()),
+                }
             }
         }
-        let tag = compute_tag(&entropy, &nonce, &ciphertext);
-        let mut out =
-            Vec::with_capacity(FALLBACK_PREFIX.len() + NONCE_LEN + TAG_LEN + ciphertext.len());
-        out.extend_from_slice(FALLBACK_PREFIX);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&tag);
+    }
+
+    fn load_existing_master_key(provider: &dyn MasterKeyProvider) -> Result<MasterKey> {
+        match provider.load_key().map_err(map_provider_error)? {
+            KeyLookup::Found(key) => Ok(key),
+            KeyLookup::NotFound => Err(VaultError::MasterKeyMissing.into()),
+        }
+    }
+
+    pub(crate) fn protect_with_provider(
+        provider: &dyn MasterKeyProvider,
+        host_id: &str,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>> {
+        let master_key = get_or_create_master_key(provider)?;
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        getrandom::getrandom(&mut nonce_bytes)
+            .map_err(|err| anyhow!("Generate random AEAD nonce: {err}"))?;
+        let aad = entropy_for_host(host_id);
+        let cipher = ChaCha20Poly1305::new(master_key.as_bytes().into());
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| anyhow!("AEAD encryption failed"))?;
+
+        let mut out = Vec::with_capacity(KEYRING_AEAD_PREFIX.len() + NONCE_LEN + ciphertext.len());
+        out.extend_from_slice(KEYRING_AEAD_PREFIX);
+        out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&ciphertext);
         Ok(out)
     }
 
-    pub(crate) fn unprotect(host_id: &str, blob: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn unprotect_with_provider(
+        provider: &dyn MasterKeyProvider,
+        host_id: &str,
+        blob: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        if blob.starts_with(LEGACY_FALLBACK_PREFIX) {
+            return Err(VaultError::LegacyFormatUnsupported.into());
+        }
         let payload = blob
-            .strip_prefix(FALLBACK_PREFIX)
-            .context("Unsupported fallback credential blob format")?;
+            .strip_prefix(KEYRING_AEAD_PREFIX)
+            .context("Unsupported credential blob format")?;
         ensure!(
             payload.len() >= NONCE_LEN + TAG_LEN,
-            "Truncated fallback credential blob"
+            "Truncated AEAD credential blob"
         );
-        let (nonce_slice, rest) = payload.split_at(NONCE_LEN);
-        let (tag_slice, ciphertext) = rest.split_at(TAG_LEN);
-        let nonce: [u8; NONCE_LEN] = nonce_slice.try_into().unwrap();
-        let entropy = entropy_for_host(host_id);
-        let expected_tag = compute_tag(&entropy, &nonce, ciphertext);
-        let mut diff = 0u8;
-        for (&a, &b) in tag_slice.iter().zip(expected_tag.iter()) {
-            diff |= a ^ b;
-        }
-        ensure!(diff == 0, "Credential integrity check failed");
+        let (nonce_slice, ciphertext) = payload.split_at(NONCE_LEN);
+        let master_key = load_existing_master_key(provider)?;
+        let aad = entropy_for_host(host_id);
+        let cipher = ChaCha20Poly1305::new(master_key.as_bytes().into());
+        let plaintext = cipher
+            .decrypt(
+                Nonce::from_slice(nonce_slice),
+                Payload {
+                    msg: ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| anyhow!("AEAD credential integrity verification failed"))?;
+        Ok(Zeroizing::new(plaintext))
+    }
+}
 
-        let mut plaintext = Vec::with_capacity(ciphertext.len());
-        for (idx, chunk) in ciphertext.chunks(8).enumerate() {
-            let block = keystream_block(&entropy, &nonce, idx as u64);
-            for (i, &byte) in chunk.iter().enumerate() {
-                plaintext.push(byte ^ block[i]);
+#[cfg(not(windows))]
+mod os_keyring {
+    use super::{KeyLookup, MASTER_KEY_LEN, MasterKey, MasterKeyProvider, VaultError};
+    use anyhow::Result;
+    use zeroize::Zeroizing;
+
+    const KEYRING_SERVICE: &str = "NebulaTerm";
+    const KEYRING_ACCOUNT: &str = "workspace-vault-master-key-v1";
+
+    pub(super) struct OsKeyringProvider;
+
+    fn encode_hex_key(bytes: &[u8; MASTER_KEY_LEN]) -> Zeroizing<String> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(MASTER_KEY_LEN * 2);
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        Zeroizing::new(out)
+    }
+
+    fn decode_hex_key(hex: &str) -> Result<MasterKey> {
+        let trimmed = hex.trim();
+        if trimmed.len() != MASTER_KEY_LEN * 2 {
+            return Err(VaultError::KeyringVerificationFailed(format!(
+                "invalid master key length in keyring (expected {} hex chars, got {})",
+                MASTER_KEY_LEN * 2,
+                trimmed.len()
+            ))
+            .into());
+        }
+        let mut raw = Zeroizing::new([0u8; MASTER_KEY_LEN]);
+        let bytes = trimmed.as_bytes();
+        for i in 0..MASTER_KEY_LEN {
+            let hi = hex_nibble(bytes[i * 2]).ok_or_else(|| {
+                VaultError::KeyringVerificationFailed("non-hex character in keyring master key".into())
+            })?;
+            let lo = hex_nibble(bytes[i * 2 + 1]).ok_or_else(|| {
+                VaultError::KeyringVerificationFailed("non-hex character in keyring master key".into())
+            })?;
+            raw[i] = (hi << 4) | lo;
+        }
+        Ok(MasterKey::new(*raw))
+    }
+
+    fn hex_nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    impl MasterKeyProvider for OsKeyringProvider {
+        fn load_key(&self) -> Result<KeyLookup> {
+            let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+                .map_err(|err| VaultError::KeyringUnavailable(err.to_string()))?;
+            match entry.get_password() {
+                Ok(secret) => {
+                    let secret = Zeroizing::new(secret);
+                    Ok(KeyLookup::Found(decode_hex_key(&secret)?))
+                }
+                Err(keyring::Error::NoEntry) => Ok(KeyLookup::NotFound),
+                Err(err) => Err(VaultError::KeyringUnavailable(err.to_string()).into()),
             }
         }
-        Ok(plaintext)
+
+        fn store_key(&self, key: &MasterKey) -> Result<()> {
+            let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+                .map_err(|err| VaultError::KeyringUnavailable(err.to_string()))?;
+            let encoded = encode_hex_key(key.as_bytes());
+            entry
+                .set_password(&encoded)
+                .map_err(|err| VaultError::KeyringUnavailable(err.to_string()))?;
+            Ok(())
+        }
     }
 }

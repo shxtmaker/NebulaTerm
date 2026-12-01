@@ -140,9 +140,9 @@ pub struct Workspace {
     pub updater_checking: bool,
     pub updater_downloading: bool,
     pub updater_outcome: Option<Result<UpdateCheckOutcome, String>>,
-    pub updater_download_path: Option<PathBuf>,
+    pub updater_download_path: Option<updater::VerifiedDownload>,
     updater_rx: Option<Receiver<anyhow::Result<UpdateCheckOutcome>>>,
-    updater_dl_rx: Option<Receiver<anyhow::Result<PathBuf>>>,
+    updater_dl_rx: Option<Receiver<anyhow::Result<updater::VerifiedDownload>>>,
     pending_connects: Vec<Receiver<PendingConnectResult>>,
     drop_upload_rx: Vec<Receiver<DropUploadResult>>,
     rdp_handles: Vec<(String, RdpSessionHandle)>,
@@ -1489,9 +1489,6 @@ impl Workspace {
         let highlight = self.data.preferences.terminal_syntax_highlight;
         let auto_record = self.data.preferences.auto_record_logs;
         let log_dir = self.default_log_dir();
-        let zmodem_dir = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(|p| PathBuf::from(p).join("Downloads"));
 
         let drop_host = host.clone();
         let weak_ws = cx.entity().downgrade();
@@ -1501,7 +1498,8 @@ impl Workspace {
             view.set_twemoji_enabled(twemoji, cx);
             view.set_syntax_highlight_enabled(highlight, cx);
             view.set_default_log_dir(Some(log_dir.clone()));
-            view.set_zmodem_download_dir(zmodem_dir);
+            // R01: 禁用默认自动接收，远端发起 sz 时统一走终端横幅确认/选目录。
+            view.set_zmodem_download_dir(None);
             if auto_record {
                 let _ = std::fs::create_dir_all(&log_dir);
                 let log_path = log_dir.join(make_session_log_filename(&label));
@@ -1560,10 +1558,11 @@ impl Workspace {
         let askpass = match self.host_askpass(host) {
             Ok(secret) => secret,
             Err(error) => {
+                let detail = crate::hosts::format_vault_error(lang, &error);
                 self.message(
                     match lang {
-                        Lang::Zh => format!("读取已保存密码用于 SFTP 上传失败：{error:#}"),
-                        Lang::En => format!("Could not load saved password for SFTP upload: {error:#}"),
+                        Lang::Zh => format!("读取已保存密码用于 SFTP 上传失败：{detail}"),
+                        Lang::En => format!("Could not load saved password for SFTP upload: {detail}"),
                     },
                     true,
                     cx,
@@ -1792,10 +1791,11 @@ impl Workspace {
                 let askpass = match self.host_askpass(&host) {
                     Ok(secret) => secret,
                     Err(error) => {
+                        let detail = crate::hosts::format_vault_error(lang, &error);
                         self.message(
                             match lang {
-                                Lang::Zh => format!("读取已保存 SSH 密码失败：{error:#}"),
-                                Lang::En => format!("Could not load saved SSH password: {error:#}"),
+                                Lang::Zh => format!("读取已保存 SSH 密码失败：{detail}"),
+                                Lang::En => format!("Could not load saved SSH password: {detail}"),
                             },
                             true,
                             cx,
@@ -1911,10 +1911,11 @@ impl Workspace {
                     },
                     Ok(None) => None,
                     Err(error) => {
+                        let detail = crate::hosts::format_vault_error(lang, &error);
                         self.message(
                             match lang {
-                                Lang::Zh => format!("读取已保存 RDP 密码失败：{error:#}"),
-                                Lang::En => format!("Could not load saved RDP password: {error:#}"),
+                                Lang::Zh => format!("读取已保存 RDP 密码失败：{detail}"),
+                                Lang::En => format!("Could not load saved RDP password: {detail}"),
                             },
                             true,
                             cx,
@@ -2294,7 +2295,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn download_update_asset(&mut self, url: String, filename: String, cx: &mut Context<Self>) {
+    fn download_update_asset(
+        &mut self,
+        release: updater::ReleaseInfo,
+        filename: String,
+        cx: &mut Context<Self>,
+    ) {
         if self.updater_downloading {
             return;
         }
@@ -2306,13 +2312,16 @@ impl Workspace {
         let (tx, rx) = mpsc::channel();
         self.updater_dl_rx = Some(rx);
         self.updater_downloading = true;
+        self.updater_download_path = None;
         self.message(
             format!("{} {filename}...", tr(lang, "updater.downloading_prefix")),
             false,
             cx,
         );
         std::thread::spawn(move || {
-            let _ = tx.send(updater::download_asset(&url, &dest_dir, &filename));
+            let _ = tx.send(updater::download_and_verify_release_asset(
+                &release, &filename, &dest_dir,
+            ));
         });
         cx.notify();
     }
@@ -2329,10 +2338,11 @@ impl Workspace {
             self.updater_dl_rx = None;
             self.updater_downloading = false;
             match res {
-                Ok(path) => {
-                    self.updater_download_path = Some(path.clone());
+                Ok(verified) => {
+                    let display_path = verified.path.display().to_string();
+                    self.updater_download_path = Some(verified);
                     self.message(
-                        format!("{}: {}", tr(lang, "updater.downloaded_prefix"), path.display()),
+                        format!("{}: {display_path}", tr(lang, "updater.verified_prefix")),
                         false,
                         cx,
                     );
@@ -2901,6 +2911,45 @@ impl Workspace {
                                     this.choose_custom_ai_cli(window, cx)
                                 })),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .p_2p5()
+                            .rounded_md()
+                            .bg(theme::background())
+                            .border_1()
+                            .border_color(if prefs.allow_unisolated_ai_cli {
+                                theme::amber()
+                            } else {
+                                theme::border()
+                            })
+                            .child(
+                                checkbox_button(
+                                    "toggle-allow-unisolated-ai-cli",
+                                    tr(lang, "ai.allow_unisolated_label").to_owned(),
+                                    prefs.allow_unisolated_ai_cli,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_bool_pref(
+                                        |p| p.allow_unisolated_ai_cli = !p.allow_unisolated_ai_cli,
+                                        |_, _| {},
+                                        cx,
+                                    );
+                                })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .text_color(theme::amber())
+                                    .child(icon(AppIcon::TriangleAlert, 13.))
+                                    .child(tr(lang, "ai.allow_unisolated_desc").to_owned()),
+                            ),
                     ),
             )
             // 5. 软件更新
@@ -3040,30 +3089,60 @@ impl Workspace {
                                         )
                                     })
                                     .when(!latest.assets.is_empty(), |inner| {
-                                        inner.child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .gap_2()
-                                                .children(latest.assets.iter().enumerate().map(
-                                                    |(idx, asset)| {
-                                                        let url = asset.download_url.clone();
-                                                        let name = asset.name.clone();
-                                                        compact_primary_button(
-                                                            ("dl-asset", idx),
-                                                            AppIcon::Download,
-                                                            format!("{} · {name}", tr(lang, "updater.download")),
-                                                        )
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.download_update_asset(
-                                                                url.clone(),
-                                                                name.clone(),
-                                                                cx,
-                                                            );
-                                                        }))
-                                                    },
-                                                )),
-                                        )
+                                        let has_valid_sig_assets =
+                                            updater::find_verification_assets(latest).is_ok();
+                                        let package_assets: Vec<_> = latest
+                                            .assets
+                                            .iter()
+                                            .filter(|asset| {
+                                                !updater::is_verification_metadata_asset(&asset.name)
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        let release_for_dl = latest.clone();
+                                        if !has_valid_sig_assets {
+                                            inner.child(
+                                                div()
+                                                    .flex()
+                                                    .items_start()
+                                                    .gap_1p5()
+                                                    .text_xs()
+                                                    .text_color(theme::amber())
+                                                    .child(icon(AppIcon::TriangleAlert, 13.))
+                                                    .child(
+                                                        tr(lang, "updater.unsigned_release_blocked")
+                                                            .to_owned(),
+                                                    ),
+                                            )
+                                        } else {
+                                            inner.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap_2()
+                                                    .children(package_assets.into_iter().enumerate().map(
+                                                        |(idx, asset)| {
+                                                            let rel = release_for_dl.clone();
+                                                            let name = asset.name;
+                                                            compact_primary_button(
+                                                                ("dl-asset", idx),
+                                                                AppIcon::Download,
+                                                                format!(
+                                                                    "{} · {name}",
+                                                                    tr(lang, "updater.download")
+                                                                ),
+                                                            )
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.download_update_asset(
+                                                                    rel.clone(),
+                                                                    name.clone(),
+                                                                    cx,
+                                                                );
+                                                            }))
+                                                        },
+                                                    )),
+                                            )
+                                        }
                                     }),
                             )
                         }
@@ -3074,9 +3153,9 @@ impl Workspace {
                                 .child(format!("{}: {err}", tr(lang, "updater.error"))),
                         ),
                     })
-                    .when_some(self.updater_download_path.as_ref(), |box_div, path| {
-                        let installer_path = path.clone();
-                        let can_install = updater::is_direct_installer_file(path);
+                    .when_some(self.updater_download_path.as_ref(), |box_div, verified| {
+                        let verified_dl = verified.clone();
+                        let can_install = updater::is_direct_installer_file(&verified.path);
                         box_div.child(
                             div()
                                 .flex()
@@ -3085,8 +3164,8 @@ impl Workspace {
                                 .gap_2()
                                 .child(hint(format!(
                                     "{}: {}",
-                                    tr(lang, "updater.downloaded_prefix"),
-                                    path.display()
+                                    tr(lang, "updater.verified_prefix"),
+                                    verified.path.display()
                                 )))
                                 .when(can_install, |row| {
                                     row.child(
@@ -3096,7 +3175,7 @@ impl Workspace {
                                             tr(lang, "updater.install").to_owned(),
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            match updater::launch_installer(&installer_path) {
+                                            match updater::launch_verified_installer(&verified_dl) {
                                                 Ok(()) => {
                                                     let controller = cx
                                                         .global::<crate::AppShellController>()
@@ -5180,12 +5259,23 @@ mod tests {
             "14",
             "10000",
             "",
-            "http://192.168.3.100:3300/lqy/Qshell",
+            "https://gitea.company.local:3300/lqy/Qshell",
         )
         .unwrap();
         assert_eq!(
             ok_gitea.update_repo_url,
-            "http://192.168.3.100:3300/lqy/Qshell"
+            "https://gitea.company.local:3300/lqy/Qshell"
+        );
+        assert!(
+            validate_settings_preferences(
+                &prev,
+                "claude",
+                "14",
+                "10000",
+                "",
+                "http://192.168.3.100:3300/lqy/Qshell",
+            )
+            .is_err()
         );
         assert!(
             validate_settings_preferences(&prev, "claude", "14", "10000", "", "ftp://bad/url")

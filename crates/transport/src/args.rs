@@ -59,7 +59,7 @@ fn option(args: &mut Vec<OsString>, value: impl Into<OsString>) {
 
 // In addition to core validation, reject malformed bracket/port syntax and
 // percent expansion tokens. Percent signs are only accepted as IPv6 zone IDs.
-fn endpoint(value: &str) -> Result<String> {
+pub(crate) fn endpoint(value: &str) -> Result<String> {
     core_model::validate_endpoint(value)?;
     let value = if value.starts_with('[') {
         let inner = value
@@ -101,7 +101,14 @@ fn endpoint(value: &str) -> Result<String> {
     }
 }
 
-fn jump_host(value: &str) -> Result<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedJumpHost {
+    pub(crate) user: Option<String>,
+    pub(crate) host: String,
+    pub(crate) port: Option<u16>,
+}
+
+pub(crate) fn parse_jump_host(value: &str) -> Result<ParsedJumpHost> {
     let (user, address) = match value.split_once('@') {
         Some((user, address)) => {
             ensure!(
@@ -112,9 +119,9 @@ fn jump_host(value: &str) -> Result<String> {
                         .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)),
                 "Invalid jump username"
             );
-            (format!("{user}@"), address)
+            (Some(user.to_owned()), address)
         }
-        None => (String::new(), value),
+        None => (None, value),
     };
     let (address, port) = if address.starts_with('[') {
         let end = address.find(']').context("Unbalanced jump IPv6 brackets")?;
@@ -134,7 +141,7 @@ fn jump_host(value: &str) -> Result<String> {
             .split_once(':')
             .map_or((address, None), |(a, p)| (a, Some(p)))
     };
-    let address = endpoint(address)?;
+    let host = endpoint(address)?;
     let port = match port {
         Some(port) => {
             ensure!(
@@ -143,11 +150,29 @@ fn jump_host(value: &str) -> Result<String> {
             );
             let port: u16 = port.parse().context("Invalid jump port")?;
             ensure!(port != 0, "Invalid jump port");
-            format!(":{port}")
+            Some(port)
         }
-        None => String::new(),
+        None => None,
     };
-    Ok(format!("{user}{address}{port}"))
+    Ok(ParsedJumpHost { user, host, port })
+}
+
+pub(crate) fn jump_host(value: &str) -> Result<String> {
+    let parsed = parse_jump_host(value)?;
+    let user = parsed.user.map_or_else(String::new, |u| format!("{u}@"));
+    let port = parsed.port.map_or_else(String::new, |p| format!(":{p}"));
+    Ok(format!("{user}{}{port}", parsed.host))
+}
+
+pub(crate) fn resolve_identity_file(identity: &Path) -> Result<std::path::PathBuf> {
+    if let Ok(relative) = identity.strip_prefix("~") {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .context("Cannot resolve home directory for the identity file")?;
+        Ok(std::path::PathBuf::from(home).join(relative))
+    } else {
+        std::path::absolute(identity).context("Resolve identity file path")
+    }
 }
 
 #[cfg(test)]
@@ -164,6 +189,16 @@ pub(crate) fn connection_args_with_options(
     mode: Mode,
     policy: Option<&Path>,
     askpass_enabled: bool,
+) -> Result<Vec<OsString>> {
+    connection_args_with_proxy(host, mode, policy, askpass_enabled, None)
+}
+
+pub(crate) fn connection_args_with_proxy(
+    host: &Host,
+    mode: Mode,
+    policy: Option<&Path>,
+    askpass_enabled: bool,
+    proxy_command_option: Option<&str>,
 ) -> Result<Vec<OsString>> {
     host.validate()?;
     let address = endpoint(&host.address)?;
@@ -189,18 +224,14 @@ pub(crate) fn connection_args_with_options(
     }
     if let Some(identity) = &host.identity_file {
         // Resolve relative keys before portable-pty changes to the user's home.
-        let identity = if let Ok(relative) = identity.strip_prefix("~") {
-            let home = std::env::var_os("USERPROFILE")
-                .or_else(|| std::env::var_os("HOME"))
-                .context("Cannot resolve home directory for the identity file")?;
-            std::path::PathBuf::from(home).join(relative)
-        } else {
-            std::path::absolute(identity).context("Resolve identity file path")?
-        };
+        let identity = resolve_identity_file(identity)?;
         args.extend([OsString::from("-i"), identity.into_os_string()]);
         option(&mut args, "IdentitiesOnly=yes");
     }
-    if let Some(jump) = &host.jump_host {
+    if let Some(proxy_opt) = proxy_command_option {
+        // R03: 启用目的密码 Askpass 且存在跳板机时改用物理隔离的自举 ProxyCommand，不再传 -J。
+        option(&mut args, proxy_opt);
+    } else if let Some(jump) = &host.jump_host {
         args.extend([OsString::from("-J"), jump_host(jump)?.into()]);
     }
     match mode {
@@ -295,18 +326,35 @@ pub(crate) fn tunnel_args(
     tunnel_args_with_askpass(host, forward, policy, false)
 }
 
+#[cfg(test)]
 pub(crate) fn tunnel_args_with_askpass(
     host: &Host,
     forward: &PortForward,
     policy: Option<&Path>,
     askpass_enabled: bool,
 ) -> Result<Vec<OsString>> {
+    tunnel_args_with_proxy(host, forward, policy, askpass_enabled, None)
+}
+
+pub(crate) fn tunnel_args_with_proxy(
+    host: &Host,
+    forward: &PortForward,
+    policy: Option<&Path>,
+    askpass_enabled: bool,
+    proxy_command_option: Option<&str>,
+) -> Result<Vec<OsString>> {
     forward.validate()?;
     ensure!(
         forward.host_id == host.id,
         "Port forward belongs to a different host"
     );
-    let mut args = connection_args_with_options(host, Mode::Tunnel, policy, askpass_enabled)?;
+    let mut args = connection_args_with_proxy(
+        host,
+        Mode::Tunnel,
+        policy,
+        askpass_enabled,
+        proxy_command_option,
+    )?;
     let (flag, spec) = match forward.kind {
         ForwardKind::Dynamic => ("-D", format!("127.0.0.1:{}", forward.bind_port)),
         ForwardKind::Local | ForwardKind::Remote => {

@@ -1,7 +1,8 @@
 //! Real-time local (Windows Win32/PDH) and remote (SSH `/proc` + BSD/macOS fallback) resource monitoring.
 
-use crate::args::{Mode, connection_args_with_options, jump_policy_with_askpass};
+use crate::args::{Mode, connection_args_with_proxy, jump_policy_with_askpass};
 use crate::askpass::AskpassSecret;
+use crate::jump_proxy::JumpProxySetup;
 use crate::process::{Capture, OwnedChild, batch_command_with_askpass};
 use anyhow::{Context, Result, bail, ensure};
 use core_model::Host;
@@ -149,12 +150,24 @@ fn run_remote_exec(
 ) -> Result<String> {
     let askpass_enabled = askpass.is_some();
     let _policy = jump_policy_with_askpass(host, Mode::Exec, options, askpass_enabled)?;
-    let mut args =
-        connection_args_with_options(host, Mode::Exec, _policy.as_deref(), askpass_enabled)?;
+    let _jump_proxy = JumpProxySetup::prepare(host, Mode::Exec, options, askpass_enabled)?;
+    let mut args = connection_args_with_proxy(
+        host,
+        Mode::Exec,
+        _policy.as_deref(),
+        askpass_enabled,
+        _jump_proxy
+            .as_ref()
+            .map(JumpProxySetup::proxy_command_option),
+    )?;
     options.apply(&mut args)?;
     args.push(remote_command.into());
 
-    let (mut command, _askpass_session) = batch_command_with_askpass("ssh", askpass)?;
+    let (mut command, _askpass_session) =
+        batch_command_with_askpass("ssh", askpass, Some(&host.address))?;
+    if let Some(proxy) = &_jump_proxy {
+        proxy.apply_to_command(&mut command);
+    }
     command
         .args(args)
         .stdin(Stdio::null())

@@ -13,6 +13,16 @@ use std::{
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_VERSION_LEN: usize = 120;
 
+/// Runtime security isolation tier of an AI CLI adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CliIsolationLevel {
+    /// Verified read-only / tool-disabled mode (`--help` checked + strict isolation flags + sanitized env).
+    VerifiedReadOnly,
+    /// Unisolated mode (`PlainText`, `aider`, custom CLIs, `gemini`, or CLI versions lacking required flags).
+    /// Blocked by default; only permitted when the caller explicitly opts in (`allow_unisolated = true`).
+    Unisolated,
+}
+
 /// Protocol / CLI adapter kind used by [`crate::AiClient`] to invoke an AI CLI
 /// and parse its stdout stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,6 +73,18 @@ impl CliAdapterKind {
         }
     }
 
+    /// Returns the baseline isolation tier supported by this adapter.
+    /// Runtime `--help` verification may still downgrade `VerifiedReadOnly` adapters
+    /// to `Unisolated` if the installed CLI version lacks required isolation flags.
+    pub fn baseline_isolation_level(self) -> CliIsolationLevel {
+        match self {
+            Self::QoderStreamJson | Self::ClaudeStreamJson | Self::CodexJson => {
+                CliIsolationLevel::VerifiedReadOnly
+            }
+            Self::GeminiStreamJson | Self::PlainText => CliIsolationLevel::Unisolated,
+        }
+    }
+
     /// Parses an adapter kind from its stable identifier or known CLI ID.
     pub fn from_id(id: &str) -> Option<Self> {
         match id.trim().to_ascii_lowercase().as_str() {
@@ -92,6 +114,12 @@ pub struct DetectedCli {
     pub executable: PathBuf,
     pub version: Option<String>,
     pub adapter: CliAdapterKind,
+}
+
+impl DetectedCli {
+    pub fn isolation_level(&self) -> CliIsolationLevel {
+        self.adapter.baseline_isolation_level()
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -440,20 +440,39 @@ fn host_footer_summary(host: &Host) -> String {
     host_footer_summary_for_lang(host, Lang::En)
 }
 
+pub(crate) fn format_vault_error(lang: Lang, error: &anyhow::Error) -> String {
+    if workspace_store::is_legacy_credential_error(error) {
+        tr(lang, "vault.legacy_format_invalidated").to_owned()
+    } else if workspace_store::is_master_key_missing_error(error) {
+        tr(lang, "vault.master_key_missing").to_owned()
+    } else if workspace_store::is_keyring_unavailable_error(error) {
+        format!("{} ({error:#})", tr(lang, "vault.keyring_unavailable"))
+    } else {
+        format!("{error:#}")
+    }
+}
+
 impl Workspace {
     pub fn open_host_editor(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.lang();
         // 仅提取已保存密码的字符位数用于展示 `*` 占位，明文读取后立即释放不滞留在编辑状态中。
+        let mut vault_warning = None;
         let saved_password_len = if host.has_saved_password {
-            self.store
-                .load_host_password(&host.id)
-                .ok()
-                .flatten()
-                .map(|pw| pw.chars().count())
+            match self.store.load_host_password(&host.id) {
+                Ok(pw) => pw.map(|s| s.chars().count()),
+                Err(error) => {
+                    vault_warning = Some(format_vault_error(lang, &error));
+                    None
+                }
+            }
         } else {
             None
         };
-        self.host_editor = Some(HostEditor::new(host, saved_password_len, lang, window, cx));
+        let mut editor = HostEditor::new(host, saved_password_len, lang, window, cx);
+        if let Some(warning) = vault_warning {
+            editor.error = warning;
+        }
+        self.host_editor = Some(editor);
         cx.notify();
     }
 
@@ -521,8 +540,9 @@ impl Workspace {
                         if let Err(error) = self.store.save_host_password(&host.id, password) {
                             if let Some(editor) = &mut self.host_editor {
                                 editor.error = format!(
-                                    "{}: {error:#}",
-                                    tr(lang, "host.password_save_failed")
+                                    "{}: {}",
+                                    tr(lang, "host.password_save_failed"),
+                                    format_vault_error(lang, &error)
                                 );
                             }
                             cx.notify();

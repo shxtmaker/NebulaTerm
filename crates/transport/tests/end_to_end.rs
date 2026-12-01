@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use core_model::{ForwardKind, Host, PortForward};
-use ssh_transport::{SftpClient, SshOptions, TerminalSession, Tunnel};
+use ssh_transport::{AskpassSecret, SftpClient, SshOptions, TerminalSession, Tunnel};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -45,6 +45,10 @@ struct Fixture {
 
 impl Fixture {
     fn start() -> Result<Self> {
+        Self::start_with_args(&[])
+    }
+
+    fn start_with_args(extra_args: &[String]) -> Result<Self> {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
@@ -65,26 +69,24 @@ impl Fixture {
             child: None,
         };
         let log = File::create(fixture.root.path().join("fixture.log"))?;
-        fixture.child = Some(
-            Command::new(&python)
-                .arg("-I") // ignore user Python site packages and PYTHON* settings
-                .arg("-B")
-                .arg(workspace.join("scripts/ssh_fixture.py"))
-                .arg("--root")
-                .arg(fixture.root.path())
-                .arg("--ready-file")
-                .arg(fixture.root.path().join("ready.json"))
-                .stdin(Stdio::null())
-                .stdout(log.try_clone()?)
-                .stderr(log)
-                .spawn()
-                .with_context(|| {
-                    format!(
-                        "Start fixture Python {} (set SSH_FIXTURE_PYTHON to a venv with scripts/requirements-test.txt installed)",
-                        python.display()
-                    )
-                })?,
-        );
+        let mut cmd = Command::new(&python);
+        cmd.arg("-I") // ignore user Python site packages and PYTHON* settings
+            .arg("-B")
+            .arg(workspace.join("scripts/ssh_fixture.py"))
+            .arg("--root")
+            .arg(fixture.root.path())
+            .arg("--ready-file")
+            .arg(fixture.root.path().join("ready.json"))
+            .args(extra_args)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        fixture.child = Some(cmd.spawn().with_context(|| {
+            format!(
+                "Start fixture Python {} (set SSH_FIXTURE_PYTHON to a venv with scripts/requirements-test.txt installed)",
+                python.display()
+            )
+        })?);
         let deadline = Instant::now() + Duration::from_secs(30);
         while !fixture.root.path().join("ready.json").is_file() {
             let status = fixture.child.as_mut().unwrap().try_wait()?;
@@ -760,6 +762,274 @@ fn real_sftp_progress_stall_and_metadata_timeouts() -> Result<()> {
     })
 }
 
+fn temp_transfer_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    if !dir.is_dir() {
+        return Ok(found);
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        for entry in fs::read_dir(&cur)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".part") || name.contains(".nebulaterm-bak-") {
+                found.push(path);
+            } else if entry.file_type()?.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(found)
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_sftp_cancelled_overwrite_upload_preserves_target_and_cleans_temp() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+        let remote_dir = context.root.join("sftp/slow-upload");
+        fs::create_dir_all(&remote_dir)?;
+        let size = 1024 * 1024;
+        let old_bytes: Vec<u8> = (0..size).map(|i| ((i * 5 + 3) % 251) as u8).collect();
+        let new_bytes: Vec<u8> = (0..size).map(|i| ((i * 11 + 17) % 251) as u8).collect();
+        let remote_file = remote_dir.join("existing.bin");
+        fs::write(&remote_file, &old_bytes)?;
+        let local_src = context.root.join("new-upload.bin");
+        fs::write(&local_src, &new_bytes)?;
+
+        context.phase("cancel mid-transfer overwrite upload after bytes are actually written");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let client = context.client().cancellable(Arc::clone(&cancel));
+        let src_clone = local_src.clone();
+        let worker = thread::spawn(move || client.upload(&src_clone, "/slow-upload/existing.bin"));
+
+        wait_for("remote upload write to start", || {
+            for part in temp_transfer_files(&remote_dir)? {
+                if fs::metadata(&part).is_ok_and(|meta| meta.len() > 0) {
+                    return Ok(true);
+                }
+            }
+            // Before R07 fix, direct put overwrites existing.bin in place; detect that too so
+            // the reproduction test cancels promptly and fails on the old-bytes assertion.
+            Ok(fs::read(&remote_file).is_ok_and(|cur| cur != old_bytes))
+        })?;
+        ensure!(
+            fs::read(&remote_file)? == old_bytes,
+            "existing remote target was modified during in-progress upload"
+        );
+        cancel.store(true, Ordering::Release);
+
+        let error = worker
+            .join()
+            .map_err(|_| anyhow!("upload worker panicked"))?
+            .expect_err("cancelled overwrite upload must fail");
+        ensure!(format!("{error:#}").contains("cancelled"), "{error:#}");
+        ensure!(
+            fs::read(&remote_file)? == old_bytes,
+            "existing remote target was corrupted on cancelled upload"
+        );
+        ensure!(
+            temp_transfer_files(&remote_dir)?.is_empty(),
+            "leftover remote temp files after cancelled upload: {:?}",
+            temp_transfer_files(&remote_dir)?
+        );
+
+        context.phase("subsequent full overwrite upload succeeds on SFTP v3 and leaves no temp");
+        let v3_dir = context.root.join("sftp/v3-only");
+        fs::create_dir_all(&v3_dir)?;
+        let v3_target = v3_dir.join("target {a,b}.bin");
+        fs::write(&v3_target, &old_bytes)?;
+        context
+            .client()
+            .upload(&local_src, "/v3-only/target {a,b}.bin")?;
+        ensure!(fs::read(&v3_target)? == new_bytes);
+        ensure!(temp_transfer_files(&v3_dir)?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_sftp_write_text_file_failure_and_rollback_preserve_remote_target() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+        let stall_dir = context.root.join("sftp/stall-upload");
+        fs::create_dir_all(&stall_dir)?;
+        let remote_cfg = stall_dir.join("app.conf");
+        let original = "port=8080\nmode=production\n";
+        fs::write(&remote_cfg, original)?;
+        let large_update = "new_line=1\n".repeat(16_384);
+
+        context.phase("stalled write_text_file preserves original remote file and cleans temp");
+        let client = context.client().with_timeouts(
+            Duration::from_secs(5),
+            Duration::from_millis(1200),
+            Duration::from_secs(15),
+        );
+        let err = client
+            .write_text_file("/stall-upload/app.conf", &large_update)
+            .expect_err("stalled remote editor save must fail");
+        ensure!(
+            format!("{err:#}").contains("stalled"),
+            "expected stall error, got: {err:#}"
+        );
+        ensure!(fs::read_to_string(&remote_cfg)? == original);
+        ensure!(temp_transfer_files(&stall_dir)?.is_empty());
+
+        context.phase("backup-swap commit failure rolls back original remote file cleanly");
+        let fail_dir = context.root.join("sftp/fail-commit");
+        fs::create_dir_all(&fail_dir)?;
+        let fail_cfg = fail_dir.join("config.toml");
+        fs::write(&fail_cfg, original)?;
+        let err = context
+            .client()
+            .write_text_file("/fail-commit/config.toml", "updated=true\n")
+            .expect_err("simulated commit failure must fail");
+        ensure!(!format!("{err:#}").is_empty());
+        ensure!(
+            fs::read_to_string(&fail_cfg)? == original,
+            "original remote file was not restored after commit failure"
+        );
+        ensure!(
+            temp_transfer_files(&fail_dir)?.is_empty(),
+            "leftover temp/bak files after rollback: {:?}",
+            temp_transfer_files(&fail_dir)?
+        );
+
+        context.phase("normal write_text_file updates existing remote file cleanly");
+        let normal_cfg = context.root.join("sftp/editor-save.txt");
+        fs::write(&normal_cfg, original)?;
+        context
+            .client()
+            .write_text_file("/editor-save.txt", "saved=ok\n")?;
+        ensure!(fs::read_to_string(&normal_cfg)? == "saved=ok\n");
+        ensure!(temp_transfer_files(&context.root.join("sftp"))?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_sftp_recursive_overwrite_upload_and_download_cancel_preserve_targets() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+        let size = 1024 * 1024;
+        let old_a: Vec<u8> = (0..size).map(|i| ((i * 3 + 1) % 251) as u8).collect();
+        let new_a: Vec<u8> = (0..size).map(|i| ((i * 7 + 9) % 251) as u8).collect();
+        let old_b = b"OLD-NESTED-FILE-CONTENT".to_vec();
+        let new_b = b"NEW-NESTED-FILE-CONTENT".to_vec();
+
+        context.phase("cancel mid-transfer recursive overwrite upload preserves remote files");
+        let remote_parent = context.root.join("sftp/slow-upload");
+        let remote_pkg = remote_parent.join("pkg");
+        fs::create_dir_all(remote_pkg.join("sub"))?;
+        fs::write(remote_pkg.join("big.bin"), &old_a)?;
+        fs::write(remote_pkg.join("sub/leaf.txt"), &old_b)?;
+
+        let local_pkg = context.root.join("pkg");
+        fs::create_dir_all(local_pkg.join("sub"))?;
+        fs::write(local_pkg.join("big.bin"), &new_a)?;
+        fs::write(local_pkg.join("sub/leaf.txt"), &new_b)?;
+
+        let cancel_up = Arc::new(AtomicBool::new(false));
+        let client_up = context.client().cancellable(Arc::clone(&cancel_up));
+        let local_pkg_clone = local_pkg.clone();
+        let up_worker =
+            thread::spawn(move || client_up.upload_dir_into(&local_pkg_clone, "/slow-upload"));
+
+        wait_for("recursive upload write to start", || {
+            for part in temp_transfer_files(&remote_pkg)? {
+                if fs::metadata(&part).is_ok_and(|meta| meta.len() > 0) {
+                    return Ok(true);
+                }
+            }
+            Ok(
+                fs::read(remote_pkg.join("big.bin")).is_ok_and(|cur| cur != old_a)
+                    || fs::read(remote_pkg.join("sub/leaf.txt")).is_ok_and(|cur| cur != old_b),
+            )
+        })?;
+        ensure!(fs::read(remote_pkg.join("big.bin"))? == old_a);
+        ensure!(fs::read(remote_pkg.join("sub/leaf.txt"))? == old_b);
+        cancel_up.store(true, Ordering::Release);
+
+        let err = up_worker
+            .join()
+            .map_err(|_| anyhow!("recursive upload worker panicked"))?
+            .expect_err("cancelled recursive upload must fail");
+        ensure!(format!("{err:#}").contains("cancelled"), "{err:#}");
+        ensure!(fs::read(remote_pkg.join("big.bin"))? == old_a);
+        ensure!(fs::read(remote_pkg.join("sub/leaf.txt"))? == old_b);
+        ensure!(
+            temp_transfer_files(&remote_pkg)?.is_empty(),
+            "leftover temp files after recursive upload cancel: {:?}",
+            temp_transfer_files(&remote_pkg)?
+        );
+
+        context.phase("subsequent full recursive upload overwrites cleanly without leftovers");
+        context.client().upload_dir_into(&local_pkg, "/slow-upload")?;
+        ensure!(fs::read(remote_pkg.join("big.bin"))? == new_a);
+        ensure!(fs::read(remote_pkg.join("sub/leaf.txt"))? == new_b);
+        ensure!(temp_transfer_files(&remote_pkg)?.is_empty());
+
+        context.phase("cancel mid-transfer recursive overwrite download preserves local files");
+        let remote_dl_tree = context.root.join("sftp/dl-pkg");
+        fs::create_dir_all(remote_dl_tree.join("sub"))?;
+        fs::write(remote_dl_tree.join("slow-big.bin"), &new_a)?;
+        fs::write(remote_dl_tree.join("sub/leaf.txt"), &new_b)?;
+
+        let local_dest_parent = context.root.join("dl-dest");
+        let local_dl_pkg = local_dest_parent.join("dl-pkg");
+        fs::create_dir_all(local_dl_pkg.join("sub"))?;
+        fs::write(local_dl_pkg.join("slow-big.bin"), &old_a)?;
+        fs::write(local_dl_pkg.join("sub/leaf.txt"), &old_b)?;
+
+        let cancel_dl = Arc::new(AtomicBool::new(false));
+        let client_dl = context.client().cancellable(Arc::clone(&cancel_dl));
+        let local_dest_clone = local_dest_parent.clone();
+        let dl_worker =
+            thread::spawn(move || client_dl.download_tree("/dl-pkg", &local_dest_clone));
+
+        wait_for("recursive download write to start", || {
+            for part in temp_transfer_files(&local_dl_pkg)? {
+                if fs::metadata(&part).is_ok_and(|meta| meta.len() > 0) {
+                    return Ok(true);
+                }
+            }
+            Ok(
+                fs::read(local_dl_pkg.join("slow-big.bin")).is_ok_and(|cur| cur != old_a)
+                    || fs::read(local_dl_pkg.join("sub/leaf.txt")).is_ok_and(|cur| cur != old_b),
+            )
+        })?;
+        ensure!(fs::read(local_dl_pkg.join("slow-big.bin"))? == old_a);
+        ensure!(fs::read(local_dl_pkg.join("sub/leaf.txt"))? == old_b);
+        cancel_dl.store(true, Ordering::Release);
+
+        let err = dl_worker
+            .join()
+            .map_err(|_| anyhow!("recursive download worker panicked"))?
+            .expect_err("cancelled recursive download must fail");
+        ensure!(format!("{err:#}").contains("cancelled"), "{err:#}");
+        ensure!(fs::read(local_dl_pkg.join("slow-big.bin"))? == old_a);
+        ensure!(fs::read(local_dl_pkg.join("sub/leaf.txt"))? == old_b);
+        ensure!(
+            temp_transfer_files(&local_dl_pkg)?.is_empty(),
+            "leftover temp files after recursive download cancel: {:?}",
+            temp_transfer_files(&local_dl_pkg)?
+        );
+
+        context.phase("subsequent full recursive download updates cleanly without leftovers");
+        context
+            .client()
+            .download_tree("/dl-pkg", &local_dest_parent)?;
+        ensure!(fs::read(local_dl_pkg.join("slow-big.bin"))? == new_a);
+        ensure!(fs::read(local_dl_pkg.join("sub/leaf.txt"))? == new_b);
+        ensure!(temp_transfer_files(&local_dl_pkg)?.is_empty());
+        Ok(())
+    })
+}
+
 fn address(port: u16) -> SocketAddr {
     (Ipv4Addr::LOCALHOST, port).into()
 }
@@ -898,4 +1168,189 @@ fn real_local_dynamic_and_remote_forwarding_data_and_stop() -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_proxy_jump_never_leaks_destination_password_to_jump_host() -> Result<()> {
+    // Ensure Cargo builds the askpass/jump helper binary alongside the integration test.
+    let helper_bin = PathBuf::from(env!("CARGO_BIN_EXE_nebulaterm-askpass"));
+    ensure!(
+        helper_bin.is_file(),
+        "Expected helper binary at {}",
+        helper_bin.display()
+    );
+    ssh_transport::askpass::set_helper_override(helper_bin);
+
+    const DEST_SECRET: &str = "DEST_ONLY_MARKER_9f3c2a";
+
+    // Start destination SSH endpoint: password-only (rejects pubkey), accepts DEST_ONLY_MARKER.
+    let dest_pw_log_dir = tempfile::tempdir()?;
+    let dest_pw_log = dest_pw_log_dir.path().join("dest_passwords.jsonl");
+    let mut dest_fixture = Fixture::start_with_args(&[
+        "--no-pubkey".into(),
+        "--allow-password".into(),
+        DEST_SECRET.into(),
+        "--password-log".into(),
+        dest_pw_log.to_string_lossy().into_owned(),
+    ])?;
+    let dest_root = dest_fixture.root.path().to_owned();
+    let dest_port = ready_number(&dest_root, "port")?;
+    let dest_echo_port = ready_number(&dest_root, "echo_port")?;
+    let dest_server_pub = fs::read_to_string(dest_root.join("server_key.pub"))?;
+
+    // Case A: jump_sshd ONLY allows password auth (no pubkey) and logs every password attempt.
+    // Connection MUST fail, and jump_sshd MUST NEVER receive DEST_ONLY_MARKER.
+    {
+        let jump_a_pw_log = dest_pw_log_dir.path().join("jump_a_passwords.jsonl");
+        let mut jump_a = Fixture::start_with_args(&[
+            "--no-pubkey".into(),
+            "--allow-password".into(),
+            "JUMP_SECRET_DIFFERENT".into(),
+            "--password-log".into(),
+            jump_a_pw_log.to_string_lossy().into_owned(),
+            "--allow-tcp-forward-port".into(),
+            dest_port.to_string(),
+        ])?;
+        let jump_a_root = jump_a.root.path().to_owned();
+        let jump_a_port = ready_number(&jump_a_root, "port")?;
+        let jump_a_pub = fs::read_to_string(jump_a_root.join("server_key.pub"))?;
+
+        let known_hosts = dest_pw_log_dir.path().join("known_hosts_a");
+        fs::write(
+            &known_hosts,
+            format!(
+                "[127.0.0.1]:{jump_a_port} {}\n[127.0.0.1]:{dest_port} {}\n",
+                jump_a_pub.trim(),
+                dest_server_pub.trim()
+            ),
+        )?;
+        let options = SshOptions {
+            known_hosts_file: Some(known_hosts),
+        };
+        let host = Host {
+            id: "r03-case-a".into(),
+            label: "R03 Case A".into(),
+            address: "127.0.0.1".into(),
+            port: dest_port,
+            username: "ssh-fixture".into(),
+            jump_host: Some(format!("ssh-fixture@127.0.0.1:{jump_a_port}")),
+            ..Host::default()
+        };
+        let secret = AskpassSecret::new(DEST_SECRET)?;
+        let sftp_res = SftpClient::new(host, options)
+            .with_askpass(secret)
+            .list("/");
+        ensure!(
+            sftp_res.is_err(),
+            "Password-only jump host must reject connection without receiving destination password"
+        );
+        let jump_a_log = fs::read_to_string(&jump_a_pw_log).unwrap_or_default();
+        ensure!(
+            !jump_a_log.contains(DEST_SECRET) && jump_a_log.trim().is_empty(),
+            "SECURITY LEAK: jump_sshd received password attempt(s): {jump_a_log}"
+        );
+        jump_a.stop()?;
+    }
+
+    // Case B: jump_sshd accepts pubkey (and ALSO offers password auth to detect any leak),
+    // dest_sshd accepts ONLY DEST_ONLY_MARKER password.
+    // Terminal, SFTP, and Tunnel MUST ALL succeed, while jump_sshd receives ZERO passwords.
+    {
+        let jump_b_pw_log = dest_pw_log_dir.path().join("jump_b_passwords.jsonl");
+        let mut jump_b = Fixture::start_with_args(&[
+            "--allow-password".into(),
+            "JUMP_TRAP_PASSWORD".into(),
+            "--password-log".into(),
+            jump_b_pw_log.to_string_lossy().into_owned(),
+            "--allow-tcp-forward-port".into(),
+            dest_port.to_string(),
+        ])?;
+        let jump_b_root = jump_b.root.path().to_owned();
+        let jump_b_port = ready_number(&jump_b_root, "port")?;
+        let jump_b_pub = fs::read_to_string(jump_b_root.join("server_key.pub"))?;
+
+        let known_hosts = dest_pw_log_dir.path().join("known_hosts_b");
+        fs::write(
+            &known_hosts,
+            format!(
+                "[127.0.0.1]:{jump_b_port} {}\n[127.0.0.1]:{dest_port} {}\n",
+                jump_b_pub.trim(),
+                dest_server_pub.trim()
+            ),
+        )?;
+        let options = SshOptions {
+            known_hosts_file: Some(known_hosts),
+        };
+        let host = Host {
+            id: "r03-case-b".into(),
+            label: "R03 Case B".into(),
+            address: "127.0.0.1".into(),
+            port: dest_port,
+            username: "ssh-fixture".into(),
+            identity_file: Some(jump_b_root.join("client_key")),
+            jump_host: Some(format!("ssh-fixture@127.0.0.1:{jump_b_port}")),
+            ..Host::default()
+        };
+        let secret = AskpassSecret::new(DEST_SECRET)?;
+
+        // 1. SFTP through key-authed jump host to password-authed dest host
+        let entries = SftpClient::new(host.clone(), options.clone())
+            .with_askpass(secret.clone())
+            .list("/")?;
+        ensure!(!entries.is_empty(), "SFTP listing through jump host was empty");
+
+        // 2. Interactive Terminal through key-authed jump host to password-authed dest host
+        let mut term =
+            TerminalSession::ssh_with_askpass(&host, &options, Some(&secret), 30, 120, 100)?;
+        wait_screen(&mut term, "FIXTURE-SHELL-READY")?;
+        term.write(b"ping\r")?;
+        wait_screen(&mut term, "SSH-FIXTURE-PONG-7f3a")?;
+        term.close()?;
+
+        // 3. Port-forwarding Tunnel through key-authed jump host to password-authed dest host
+        let local_port = unused_port()?;
+        let forward = PortForward {
+            id: "r03-tunnel".into(),
+            name: "R03 Jump Tunnel".into(),
+            host_id: host.id.clone(),
+            kind: ForwardKind::Local,
+            bind_port: local_port,
+            target_address: "127.0.0.1".into(),
+            target_port: dest_echo_port,
+            auto_start: false,
+        };
+        let mut tunnel = Tunnel::start_with_askpass(&host, &forward, &options, Some(&secret))?;
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match echo_through(local_port, None) {
+                Ok(()) => break,
+                Err(error) => {
+                    ensure!(
+                        tunnel.is_running()? && Instant::now() < deadline,
+                        "Jump tunnel probe failed: {error:#}; output: {}",
+                        tunnel.output()
+                    );
+                    thread::sleep(POLL);
+                }
+            }
+        }
+        tunnel.stop()?;
+        wait_closed(local_port)?;
+
+        let jump_b_log = fs::read_to_string(&jump_b_pw_log).unwrap_or_default();
+        ensure!(
+            jump_b_log.trim().is_empty(),
+            "SECURITY LEAK: jump_sshd received unexpected password attempt(s): {jump_b_log}"
+        );
+        let dest_log = fs::read_to_string(&dest_pw_log).unwrap_or_default();
+        ensure!(
+            dest_log.contains(DEST_SECRET),
+            "Expected destination host to receive DEST_ONLY_MARKER"
+        );
+        jump_b.stop()?;
+    }
+
+    dest_fixture.stop()?;
+    Ok(())
 }

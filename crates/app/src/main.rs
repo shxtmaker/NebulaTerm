@@ -306,6 +306,9 @@ fn restore_or_open_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) {
 }
 
 fn main() {
+    if let Some(code) = ssh_transport::jump_proxy::maybe_run_from_env() {
+        std::process::exit(code);
+    }
     if ssh_transport::askpass::maybe_run_from_env() {
         return;
     }
@@ -822,7 +825,32 @@ mod tests {
         );
 
         // 3. 完整自动迁移：数据库、凭据、审计记录、known_hosts 与子目录无损复制，不复制 data-dir.json。
-        let mut store = Store::open(default_dir.join("workspace.db")).unwrap();
+        #[cfg(not(windows))]
+        let test_keyring = {
+            use std::sync::{Arc, Mutex};
+            use workspace_store::{KeyLookup, MasterKey, MasterKeyProvider};
+            #[derive(Default)]
+            struct TestKeyring(Mutex<Option<MasterKey>>);
+            impl MasterKeyProvider for TestKeyring {
+                fn load_key(&self) -> anyhow::Result<KeyLookup> {
+                    Ok(self
+                        .0
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .map_or(KeyLookup::NotFound, KeyLookup::Found))
+                }
+                fn store_key(&self, key: &MasterKey) -> anyhow::Result<()> {
+                    *self.0.lock().unwrap() = Some(key.clone());
+                    Ok(())
+                }
+            }
+            Arc::new(TestKeyring::default()) as Arc<dyn MasterKeyProvider>
+        };
+        let store = Store::open(default_dir.join("workspace.db")).unwrap();
+        #[cfg(not(windows))]
+        let store = store.with_key_provider(std::sync::Arc::clone(&test_keyring));
+        let mut store = store;
         let mut ws = WorkspaceData::default();
         ws.hosts.push(Host {
             id: "h-mig".into(),
@@ -859,6 +887,8 @@ mod tests {
         );
 
         let migrated_store = Store::open(target_dir.join("workspace.db")).unwrap();
+        #[cfg(not(windows))]
+        let migrated_store = migrated_store.with_key_provider(test_keyring);
         assert_eq!(migrated_store.load().unwrap().hosts.len(), 1);
         assert_eq!(
             migrated_store.load_host_password("h-mig").unwrap(),

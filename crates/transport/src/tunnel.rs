@@ -1,5 +1,6 @@
-use crate::args::{Mode, jump_policy_with_askpass, tunnel_args_with_askpass};
+use crate::args::{Mode, jump_policy_with_askpass, tunnel_args_with_proxy};
 use crate::askpass::{AskpassSecret, AskpassSession};
+use crate::jump_proxy::JumpProxySetup;
 use crate::process::{Capture, OwnedChild, batch_command_with_askpass};
 use anyhow::{Context, Result, bail};
 use core_model::{Host, PortForward};
@@ -15,6 +16,7 @@ pub struct Tunnel {
     child: OwnedChild,
     stderr: Capture,
     _policy: Option<TempPath>,
+    _jump_proxy: Option<JumpProxySetup>,
     _askpass: Option<AskpassSession>,
     stopped: bool,
 }
@@ -31,12 +33,22 @@ impl Tunnel {
         askpass: Option<&AskpassSecret>,
     ) -> Result<Self> {
         let askpass_enabled = askpass.is_some();
-        tunnel_args_with_askpass(host, forward, None, askpass_enabled)?;
+        tunnel_args_with_proxy(host, forward, None, askpass_enabled, None)?;
         let policy = jump_policy_with_askpass(host, Mode::Tunnel, options, askpass_enabled)?;
-        let mut args =
-            tunnel_args_with_askpass(host, forward, policy.as_deref(), askpass_enabled)?;
+        let jump_proxy = JumpProxySetup::prepare(host, Mode::Tunnel, options, askpass_enabled)?;
+        let mut args = tunnel_args_with_proxy(
+            host,
+            forward,
+            policy.as_deref(),
+            askpass_enabled,
+            jump_proxy.as_ref().map(JumpProxySetup::proxy_command_option),
+        )?;
         options.apply(&mut args)?;
-        let (mut command, askpass_session) = batch_command_with_askpass("ssh", askpass)?;
+        let (mut command, askpass_session) =
+            batch_command_with_askpass("ssh", askpass, Some(&host.address))?;
+        if let Some(proxy) = &jump_proxy {
+            proxy.apply_to_command(&mut command);
+        }
         command
             .args(args)
             .stdin(Stdio::null())
@@ -56,6 +68,7 @@ impl Tunnel {
             child,
             stderr,
             _policy: policy,
+            _jump_proxy: jump_proxy,
             _askpass: askpass_session,
             stopped: false,
         })

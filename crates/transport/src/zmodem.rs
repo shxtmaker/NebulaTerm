@@ -1,9 +1,9 @@
 //! Pure-Rust ZMODEM frame scanner, codec, and `sz`/`rz` transfer state machine.
 
-use anyhow::{Context, Result, ensure};
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use anyhow::{Context, Result, bail, ensure};
+use std::fs::File;
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
 
 pub const ZPAD: u8 = b'*';
 pub const ZDLE: u8 = 0x18;
@@ -25,6 +25,7 @@ const CANFC32: u8 = 0x20;
 
 const SEND_CHUNK_SIZE: usize = 1024;
 const MAX_SUBPACKET_SIZE: usize = 16 * 1024;
+const MAX_RENAME_ATTEMPTS: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZmodemEncoding {
@@ -373,6 +374,7 @@ enum EngineState {
         current_file: Option<ReceivingFile>,
         kind: ReceiveSubpacketKind,
         subpacket: SubpacketScanState,
+        can_count: usize,
     },
     Sending {
         files: Vec<PathBuf>,
@@ -391,7 +393,7 @@ enum ReceiveSubpacketKind {
 #[derive(Debug)]
 struct ReceivingFile {
     filename: String,
-    file: File,
+    temp_file: tempfile::NamedTempFile,
     total_bytes: Option<u64>,
     received_bytes: u64,
 }
@@ -441,11 +443,7 @@ impl ZmodemEngine {
     }
 
     pub fn accept_receive(&mut self, download_dir: PathBuf) -> Result<Vec<u8>> {
-        ensure!(
-            download_dir.is_dir(),
-            "ZMODEM download directory does not exist: {}",
-            download_dir.display()
-        );
+        validate_safe_download_dir(&download_dir)?;
         self.header_scan = HeaderScanState::Idle;
         self.state = EngineState::ReceivingWaitHeader {
             download_dir,
@@ -583,15 +581,23 @@ impl ZmodemEngine {
             } => match frame.frame_type {
                 ZmodemFrameType::Zrqinit => {
                     step.events.push(ZmodemEvent::OfferReceive);
-                    if let Some(dir) = self.auto_download_dir.clone()
-                        && dir.is_dir()
-                    {
-                        self.state = EngineState::ReceivingWaitHeader {
-                            download_dir: dir,
-                            current_file: None,
-                            can_count: 0,
-                        };
-                        step.reply_bytes.extend_from_slice(&zrinit_header());
+                    if let Some(dir) = self.auto_download_dir.clone() {
+                        match validate_safe_download_dir(&dir) {
+                            Ok(()) => {
+                                self.state = EngineState::ReceivingWaitHeader {
+                                    download_dir: dir,
+                                    current_file: None,
+                                    can_count: 0,
+                                };
+                                step.reply_bytes.extend_from_slice(&zrinit_header());
+                            }
+                            Err(err) => {
+                                step.events.push(ZmodemEvent::Failed {
+                                    direction: ZmodemDirection::Receive,
+                                    error: err.to_string(),
+                                });
+                            }
+                        }
                     }
                 }
                 ZmodemFrameType::Zrinit => {
@@ -628,23 +634,28 @@ impl ZmodemEngine {
                 }
                 ZmodemFrameType::Zfile => {
                     let dir = download_dir.clone();
-                    let cur = current_file.take();
+                    // 丢弃任何未完成的旧临时文件，确保其 `.part` 被立即清理。
+                    let _ = current_file.take();
                     self.state = EngineState::ReceivingSubpacket {
                         download_dir: dir,
-                        current_file: cur,
+                        current_file: None,
                         kind: ReceiveSubpacketKind::ZfileInfo,
                         subpacket: SubpacketScanState::Data {
                             buf: Vec::new(),
                             escaped: false,
                             use_crc32: frame.encoding == ZmodemEncoding::Bin32,
                         },
+                        can_count: 0,
                     };
                 }
                 ZmodemFrameType::Zdata => {
+                    let Some(active_file) = current_file.as_ref() else {
+                        step.reply_bytes
+                            .extend_from_slice(&encode_hex_header(ZmodemFrameType::Zskip, [0; 4]));
+                        return;
+                    };
                     let pos = frame.position();
-                    let expected = current_file
-                        .as_ref()
-                        .map_or(0, |f| f.received_bytes as u32);
+                    let expected = active_file.received_bytes as u32;
                     if pos != expected {
                         step.reply_bytes.extend_from_slice(&encode_hex_header(
                             ZmodemFrameType::Zrpos,
@@ -665,16 +676,49 @@ impl ZmodemEngine {
                             escaped: false,
                             use_crc32: frame.encoding == ZmodemEncoding::Bin32,
                         },
+                        can_count: 0,
                     };
                 }
                 ZmodemFrameType::Zeof => {
-                    if let Some(mut recv) = current_file.take() {
-                        let _ = recv.file.flush();
-                        step.events.push(ZmodemEvent::Completed {
-                            direction: ZmodemDirection::Receive,
-                            filename: recv.filename,
-                            transferred_bytes: recv.received_bytes,
-                        });
+                    let dir = download_dir.clone();
+                    if let Some(recv) = current_file.take() {
+                        let eof_pos = frame.position();
+                        let expected_pos = recv.received_bytes as u32;
+                        if eof_pos != expected_pos {
+                            // 偏移量不匹配时丢弃临时文件，绝不将残缺数据落盘。
+                            step.events.push(ZmodemEvent::Failed {
+                                direction: ZmodemDirection::Receive,
+                                error: format!(
+                                    "ZMODEM EOF offset mismatch for {}: expected {}, got {}",
+                                    recv.filename, expected_pos, eof_pos
+                                ),
+                            });
+                            step.reply_bytes.extend_from_slice(&encode_hex_header(
+                                ZmodemFrameType::Znak,
+                                [0; 4],
+                            ));
+                            return;
+                        }
+                        match commit_receive_target(&dir, recv) {
+                            Ok((saved_filename, transferred_bytes)) => {
+                                step.events.push(ZmodemEvent::Completed {
+                                    direction: ZmodemDirection::Receive,
+                                    filename: saved_filename,
+                                    transferred_bytes,
+                                });
+                            }
+                            Err(err) => {
+                                step.events.push(ZmodemEvent::Failed {
+                                    direction: ZmodemDirection::Receive,
+                                    error: err.to_string(),
+                                });
+                                step.reply_bytes.extend_from_slice(&encode_hex_header(
+                                    ZmodemFrameType::Zskip,
+                                    [0; 4],
+                                ));
+                                return;
+                            }
+                        }
                     }
                     step.reply_bytes.extend_from_slice(&zrinit_header());
                 }
@@ -815,10 +859,22 @@ impl ZmodemEngine {
             current_file,
             kind,
             subpacket,
+            can_count,
         } = &mut self.state
         else {
             return;
         };
+
+        if byte == ZDLE {
+            *can_count += 1;
+            if *can_count >= 5 {
+                self.reset_idle(0);
+                step.events.push(ZmodemEvent::Cancelled);
+                return;
+            }
+        } else {
+            *can_count = 0;
+        }
 
         let result = match subpacket {
             SubpacketScanState::Data {
@@ -827,6 +883,9 @@ impl ZmodemEngine {
                 use_crc32,
             } => {
                 if *escaped {
+                    if byte == ZDLE {
+                        return;
+                    }
                     *escaped = false;
                     match byte {
                         ZCRCE | ZCRCG | ZCRCQ | ZCRCW => {
@@ -864,6 +923,9 @@ impl ZmodemEngine {
                 escaped,
             } => {
                 if *escaped {
+                    if byte == ZDLE {
+                        return;
+                    }
                     *escaped = false;
                     let decoded = match byte {
                         ZRUB0 => 0x7F,
@@ -910,10 +972,11 @@ impl ZmodemEngine {
                     error,
                 });
                 let dir = download_dir.clone();
-                let cur = current_file.take();
+                // CRC 失败或子包超限时立即丢弃当前临时文件，自动清理 `.part` 且阻止后续 ZEOF 落盘。
+                let _ = current_file.take();
                 self.state = EngineState::ReceivingWaitHeader {
                     download_dir: dir,
-                    current_file: cur,
+                    current_file: None,
                     can_count: 0,
                 };
                 step.reply_bytes
@@ -960,7 +1023,7 @@ impl ZmodemEngine {
                     let use_crc32 = *use_crc32;
                     let dir = download_dir.clone();
                     if let Some(recv) = current_file.as_mut() {
-                        if let Err(err) = recv.file.write_all(&payload) {
+                        if let Err(err) = recv.temp_file.as_file_mut().write_all(&payload) {
                             step.events.push(ZmodemEvent::Failed {
                                 direction: ZmodemDirection::Receive,
                                 error: err.to_string(),
@@ -1158,6 +1221,69 @@ fn zrinit_header() -> Vec<u8> {
     encode_hex_header(ZmodemFrameType::Zrinit, [0, 0, 0, CANFDX | CANOVIO | CANFC32])
 }
 
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn validate_safe_download_dir(download_dir: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(download_dir).with_context(|| {
+        format!(
+            "ZMODEM download directory does not exist: {}",
+            download_dir.display()
+        )
+    })?;
+    ensure!(
+        !is_symlink_or_reparse_point(&meta),
+        "ZMODEM download directory must not be a symlink or reparse point: {}",
+        download_dir.display()
+    );
+    ensure!(
+        meta.is_dir(),
+        "ZMODEM download path is not a directory: {}",
+        download_dir.display()
+    );
+    Ok(())
+}
+
+fn ensure_target_not_symlink(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                !is_symlink_or_reparse_point(&meta),
+                "Refusing ZMODEM receive: target path is a symlink or reparse point: {}",
+                path.display()
+            );
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err)
+            .with_context(|| format!("Inspect ZMODEM target metadata {}", path.display())),
+    }
+}
+
+fn numbered_candidate_name(filename: &str, index: usize) -> String {
+    if index == 0 {
+        return filename.to_owned();
+    }
+    let path = Path::new(filename);
+    match (
+        path.file_stem().and_then(|s| s.to_str()),
+        path.extension().and_then(|s| s.to_str()),
+    ) {
+        (Some(stem), Some(ext)) if !ext.is_empty() => format!("{stem} ({index}).{ext}"),
+        _ => format!("{filename} ({index})"),
+    }
+}
+
 fn sanitize_receive_filename(raw: &str) -> Result<String> {
     let normalized = raw.replace('\\', "/");
     let base = Path::new(&normalized)
@@ -1169,10 +1295,18 @@ fn sanitize_receive_filename(raw: &str) -> Result<String> {
         !base.is_empty() && base != "." && base != ".." && !base.chars().any(char::is_control),
         "Unsafe ZMODEM filename"
     );
+    #[cfg(windows)]
+    ensure!(!base.contains(':'), "Unsafe ZMODEM filename");
+    let mut components = Path::new(base).components();
+    ensure!(
+        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(),
+        "Unsafe ZMODEM filename"
+    );
     Ok(base.to_owned())
 }
 
 fn open_receive_target(download_dir: &Path, zfile_payload: &[u8]) -> Result<ReceivingFile> {
+    validate_safe_download_dir(download_dir)?;
     let nul_pos = zfile_payload
         .iter()
         .position(|&b| b == 0)
@@ -1189,20 +1323,83 @@ fn open_receive_target(download_dir: &Path, zfile_payload: &[u8]) -> Result<Rece
         .and_then(|meta| meta.split_whitespace().next())
         .and_then(|size_str| size_str.parse::<u64>().ok());
 
-    let target = download_dir.join(&filename);
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&target)
-        .with_context(|| format!("Open ZMODEM receive file {}", target.display()))?;
+    ensure_target_not_symlink(&download_dir.join(&filename))?;
+
+    let temp_file = tempfile::Builder::new()
+        .prefix(".nebulaterm-zmodem-")
+        .suffix(".part")
+        .rand_bytes(12)
+        .tempfile_in(download_dir)
+        .with_context(|| {
+            format!(
+                "Create ZMODEM temporary receive file in {}",
+                download_dir.display()
+            )
+        })?;
 
     Ok(ReceivingFile {
         filename,
-        file,
+        temp_file,
         total_bytes,
         received_bytes: 0,
     })
+}
+
+fn commit_receive_target(download_dir: &Path, mut recv: ReceivingFile) -> Result<(String, u64)> {
+    validate_safe_download_dir(download_dir)?;
+    recv.temp_file
+        .as_file_mut()
+        .flush()
+        .context("Flush ZMODEM temporary receive file")?;
+    recv.temp_file
+        .as_file()
+        .sync_data()
+        .context("Sync ZMODEM temporary receive file")?;
+    ensure_target_not_symlink(&download_dir.join(&recv.filename))?;
+
+    let mut temp_file = recv.temp_file;
+    for index in 0..=MAX_RENAME_ATTEMPTS {
+        let candidate_name = numbered_candidate_name(&recv.filename, index);
+        let candidate_path = download_dir.join(&candidate_name);
+        match std::fs::symlink_metadata(&candidate_path) {
+            Ok(meta) => {
+                if index == 0 && is_symlink_or_reparse_point(&meta) {
+                    bail!(
+                        "Refusing ZMODEM commit: target path is a symlink or reparse point: {}",
+                        candidate_path.display()
+                    );
+                }
+                continue;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "Inspect ZMODEM commit candidate {}",
+                        candidate_path.display()
+                    )
+                });
+            }
+        }
+        match temp_file.persist_noclobber(&candidate_path) {
+            Ok(_persisted) => return Ok((candidate_name, recv.received_bytes)),
+            Err(persist_err) if persist_err.error.kind() == ErrorKind::AlreadyExists => {
+                temp_file = persist_err.file;
+                continue;
+            }
+            Err(persist_err) => {
+                return Err(persist_err.error).with_context(|| {
+                    format!("Commit ZMODEM received file {}", candidate_path.display())
+                });
+            }
+        }
+    }
+
+    bail!(
+        "Unable to allocate unique ZMODEM filename for {} after {} attempts",
+        recv.filename,
+        MAX_RENAME_ATTEMPTS
+    )
 }
 
 fn build_file_data_frames(
@@ -1364,5 +1561,253 @@ mod tests {
                 ..
             } if filename == "payload.bin"
         )));
+    }
+
+    fn build_zfile_packet(filename: &str, size: u64, use_crc32: bool) -> Vec<u8> {
+        let mut info = Vec::new();
+        info.extend_from_slice(filename.as_bytes());
+        info.push(0);
+        info.extend_from_slice(format!("{size} 0 0 0 1 {size}").as_bytes());
+        info.push(0);
+        if use_crc32 {
+            let mut pkt = encode_bin32_header(ZmodemFrameType::Zfile, [0; 4]);
+            pkt.extend_from_slice(&encode_subpacket32(&info, ZCRCW));
+            pkt
+        } else {
+            let mut pkt = encode_bin16_header(ZmodemFrameType::Zfile, [0; 4]);
+            pkt.extend_from_slice(&encode_subpacket16(&info, ZCRCW));
+            pkt
+        }
+    }
+
+    fn list_part_files(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("part"))
+            .collect()
+    }
+
+    fn run_loopback_transfer(src_file: PathBuf, dst_dir: &Path) -> Vec<ZmodemEvent> {
+        let mut sender = ZmodemEngine::new();
+        let mut receiver = ZmodemEngine::new();
+
+        let zrqinit = sender.queue_send(vec![src_file]).unwrap();
+        let offer_step = receiver.feed_input(&zrqinit);
+        assert!(offer_step.events.contains(&ZmodemEvent::OfferReceive));
+        assert!(offer_step.reply_bytes.is_empty());
+
+        let zrinit = receiver.accept_receive(dst_dir.to_path_buf()).unwrap();
+        let mut to_receiver = sender.feed_input(&zrinit).reply_bytes;
+        let mut all_receiver_events = Vec::new();
+
+        for _ in 0..16 {
+            if to_receiver.is_empty() {
+                break;
+            }
+            let mut to_sender = Vec::new();
+            for chunk in to_receiver.chunks(23) {
+                let step = receiver.feed_input(chunk);
+                to_sender.extend_from_slice(&step.reply_bytes);
+                all_receiver_events.extend(step.events);
+            }
+            to_receiver.clear();
+            for chunk in to_sender.chunks(19) {
+                let step = sender.feed_input(chunk);
+                to_receiver.extend_from_slice(&step.reply_bytes);
+            }
+        }
+        all_receiver_events
+    }
+
+    #[test]
+    fn zrqinit_without_confirmation_offers_receive_and_does_not_reply_zrinit() {
+        let mut receiver = ZmodemEngine::new();
+        let zrqinit = encode_hex_header(ZmodemFrameType::Zrqinit, [0; 4]);
+        let step = receiver.feed_input(&zrqinit);
+        assert_eq!(step.events, vec![ZmodemEvent::OfferReceive]);
+        assert!(step.reply_bytes.is_empty());
+        assert!(!receiver.is_active());
+    }
+
+    #[test]
+    fn cancel_after_zfile_metadata_preserves_existing_file_and_cleans_part() {
+        let dst_dir = tempfile::tempdir().unwrap();
+        let existing = dst_dir.path().join("foo.txt");
+        let original = b"ORIGINAL-CONTENT-MUST-NOT-BE-TRUNCATED";
+        std::fs::write(&existing, original).unwrap();
+
+        let mut receiver = ZmodemEngine::new();
+        let _ = receiver.accept_receive(dst_dir.path().to_path_buf()).unwrap();
+        let zfile = build_zfile_packet("foo.txt", 128, true);
+        let step = receiver.feed_input(&zfile);
+        assert!(step.events.iter().any(|e| matches!(e, ZmodemEvent::Started { .. })));
+
+        // Cancel right after ZFILE metadata before any body bytes arrive.
+        let _ = receiver.cancel();
+
+        assert_eq!(std::fs::read(&existing).unwrap(), original);
+        assert!(list_part_files(dst_dir.path()).is_empty());
+    }
+
+    #[test]
+    fn cancel_mid_data_transfer_and_drop_preserve_existing_file_and_clean_part() {
+        let dst_dir = tempfile::tempdir().unwrap();
+        let existing = dst_dir.path().join("foo.txt");
+        let original = b"EXISTING-PROTECTED-PAYLOAD";
+        std::fs::write(&existing, original).unwrap();
+
+        // Case 1: Remote sends 5x CAN mid-subpacket body.
+        {
+            let mut receiver = ZmodemEngine::new();
+            let _ = receiver.accept_receive(dst_dir.path().to_path_buf()).unwrap();
+            let mut wire = build_zfile_packet("foo.txt", 64, true);
+            wire.extend_from_slice(&encode_bin32_header(ZmodemFrameType::Zdata, 0u32.to_le_bytes()));
+            wire.extend_from_slice(&encode_subpacket32(b"partial-chunk-1", ZCRCG));
+            wire.extend_from_slice(b"incomplete-body");
+            wire.extend_from_slice(&[ZDLE; 5]);
+
+            let step = receiver.feed_input(&wire);
+            assert!(step.events.contains(&ZmodemEvent::Cancelled));
+            assert!(!receiver.is_active());
+            assert_eq!(std::fs::read(&existing).unwrap(), original);
+            assert!(list_part_files(dst_dir.path()).is_empty());
+        }
+
+        // Case 2: Receiver dropped abruptly mid-transfer.
+        {
+            let mut receiver = ZmodemEngine::new();
+            let _ = receiver.accept_receive(dst_dir.path().to_path_buf()).unwrap();
+            let mut wire = build_zfile_packet("foo.txt", 64, true);
+            wire.extend_from_slice(&encode_bin32_header(ZmodemFrameType::Zdata, 0u32.to_le_bytes()));
+            wire.extend_from_slice(&encode_subpacket32(b"partial-chunk-drop", ZCRCG));
+            let _ = receiver.feed_input(&wire);
+            assert!(!list_part_files(dst_dir.path()).is_empty());
+        }
+        assert_eq!(std::fs::read(&existing).unwrap(), original);
+        assert!(list_part_files(dst_dir.path()).is_empty());
+    }
+
+    #[test]
+    fn crc_error_in_subpacket_rejects_commit_cleans_part_and_preserves_existing() {
+        let dst_dir = tempfile::tempdir().unwrap();
+        let existing = dst_dir.path().join("foo.txt");
+        let original = b"SAFE-BEFORE-CRC-ERROR";
+        std::fs::write(&existing, original).unwrap();
+
+        let mut receiver = ZmodemEngine::new();
+        let _ = receiver.accept_receive(dst_dir.path().to_path_buf()).unwrap();
+
+        let mut wire = build_zfile_packet("foo.txt", 32, true);
+        wire.extend_from_slice(&encode_bin32_header(ZmodemFrameType::Zdata, 0u32.to_le_bytes()));
+        wire.extend_from_slice(&encode_subpacket32(b"good-first-part!", ZCRCG));
+        let mut bad_sub = encode_subpacket32(b"bad-second-part!", ZCRCE);
+        // Flip last CRC byte.
+        let last = bad_sub.len() - 1;
+        bad_sub[last] ^= 0xFF;
+        wire.extend_from_slice(&bad_sub);
+        // Even if peer tries to send ZEOF afterwards, nothing must be committed.
+        wire.extend_from_slice(&encode_hex_header(ZmodemFrameType::Zeof, 32u32.to_le_bytes()));
+
+        let step = receiver.feed_input(&wire);
+        assert!(step.events.iter().any(|e| matches!(e, ZmodemEvent::Failed { .. })));
+        assert!(!step.events.iter().any(|e| matches!(e, ZmodemEvent::Completed { .. })));
+        assert_eq!(std::fs::read(&existing).unwrap(), original);
+        assert!(!dst_dir.path().join("foo (1).txt").exists());
+        assert!(list_part_files(dst_dir.path()).is_empty());
+    }
+
+    #[test]
+    fn duplicate_filename_auto_renames_without_overwriting_existing() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let existing = dst_dir.path().join("foo.txt");
+        std::fs::write(&existing, b"original-v0").unwrap();
+
+        let src_v1 = src_dir.path().join("foo.txt");
+        std::fs::write(&src_v1, b"incoming-v1").unwrap();
+        let events1 = run_loopback_transfer(src_v1.clone(), dst_dir.path());
+        assert!(events1.iter().any(|e| matches!(
+            e,
+            ZmodemEvent::Completed {
+                direction: ZmodemDirection::Receive,
+                filename,
+                ..
+            } if filename == "foo (1).txt"
+        )));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original-v0");
+        assert_eq!(std::fs::read(dst_dir.path().join("foo (1).txt")).unwrap(), b"incoming-v1");
+
+        std::fs::write(&src_v1, b"incoming-v2").unwrap();
+        let events2 = run_loopback_transfer(src_v1, dst_dir.path());
+        assert!(events2.iter().any(|e| matches!(
+            e,
+            ZmodemEvent::Completed {
+                direction: ZmodemDirection::Receive,
+                filename,
+                ..
+            } if filename == "foo (2).txt"
+        )));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original-v0");
+        assert_eq!(std::fs::read(dst_dir.path().join("foo (1).txt")).unwrap(), b"incoming-v1");
+        assert_eq!(std::fs::read(dst_dir.path().join("foo (2).txt")).unwrap(), b"incoming-v2");
+        assert!(list_part_files(dst_dir.path()).is_empty());
+    }
+
+    #[test]
+    fn rejects_symlink_or_reparse_download_dir_and_target_path() {
+        let root = tempfile::tempdir().unwrap();
+        let real_dir = root.path().join("real_dir");
+        let outside_dir = root.path().join("outside_dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let link_dir = root.path().join("link_dir");
+        let target_link = real_dir.join("evil.txt");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, &link_dir).unwrap();
+            let victim = outside_dir.join("victim.txt");
+            std::fs::write(&victim, b"DO-NOT-TOUCH").unwrap();
+            std::os::unix::fs::symlink(&victim, &target_link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let status1 = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(&outside_dir)
+                .status()
+                .unwrap();
+            assert!(status1.success(), "mklink /J for download_dir failed");
+            let status2 = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&target_link)
+                .arg(&outside_dir)
+                .status()
+                .unwrap();
+            assert!(status2.success(), "mklink /J for target_link failed");
+        }
+
+        // 1. accept_receive rejects symlink/reparse download_dir
+        let mut receiver = ZmodemEngine::new();
+        assert!(receiver.accept_receive(link_dir.clone()).is_err());
+        assert!(!receiver.is_active());
+
+        // 2. auto_download_dir pointing to symlink/reparse dir does NOT reply ZRINIT
+        receiver.set_download_dir(Some(link_dir));
+        let zrqinit = encode_hex_header(ZmodemFrameType::Zrqinit, [0; 4]);
+        let step = receiver.feed_input(&zrqinit);
+        assert!(step.reply_bytes.is_empty());
+        assert!(!receiver.is_active());
+
+        // 3. Target path being a symlink/reparse point is rejected on ZFILE
+        let mut receiver2 = ZmodemEngine::new();
+        let _ = receiver2.accept_receive(real_dir.clone()).unwrap();
+        let zfile = build_zfile_packet("evil.txt", 16, true);
+        let step = receiver2.feed_input(&zfile);
+        assert!(step.events.iter().any(|e| matches!(e, ZmodemEvent::Failed { .. })));
+        assert!(!step.events.iter().any(|e| matches!(e, ZmodemEvent::Started { .. })));
+        assert!(list_part_files(&real_dir).is_empty());
     }
 }

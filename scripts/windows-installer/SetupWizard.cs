@@ -857,14 +857,7 @@ namespace NebulaTerm.Installer
             {
                 return;
             }
-            string normalized = InstallerCore.NormalizeFullPath(picked);
-            string leaf = Path.GetFileName(normalized);
-            bool alreadyAppFolder =
-                string.Equals(leaf, InstallerMetadata.AppName, StringComparison.OrdinalIgnoreCase) ||
-                File.Exists(Path.Combine(normalized, InstallerMetadata.ExeName));
-            _txtInstallDir.Text = alreadyAppFolder
-                ? normalized
-                : Path.Combine(normalized, InstallerMetadata.AppName);
+            _txtInstallDir.Text = InstallerCore.NormalizePickedInstallDir(picked);
         }
 
         private void RefreshValidation()

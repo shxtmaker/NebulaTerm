@@ -388,7 +388,8 @@ Run Directly Without Installing:
 Runtime Requirements (Debian/Ubuntu):
   libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1,
   libvulkan1 (or Mesa Vulkan driver), libwayland-client0 (for Wayland),
-  openssh-client, curl
+  openssh-client, curl, and a Secret Service keyring (e.g. gnome-keyring / KWallet)
+  for saving host passwords (fail-closed when no keyring is available)
 
 Configuration & Data Directory:
   Default: \$HOME/NebulaTerm (auto-migrates legacy \$HOME/AI-SSH on first launch;

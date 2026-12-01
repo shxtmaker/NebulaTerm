@@ -54,9 +54,12 @@ class FixtureSFTP(asyncssh.SFTPServer):
     def __init__(self, chan, chroot=None):
         super().__init__(chan, chroot=chroot)
         self._file_modes = {}
+        self._write_modes = {}
 
     def _register_file(self, path, file_obj):
-        name = posixpath.basename(path.replace(b"\\", b"/"))
+        norm = path.replace(b"\\", b"/")
+        parts = [p for p in norm.split(b"/") if p]
+        name = posixpath.basename(norm)
         if name.startswith(b"slow-"):
             size = os.fstat(file_obj.fileno()).st_size
             # 按文件大小拆分为约 32 个分片，每片短暂异步让出，确保总耗时 >2 秒且持续产生进度。
@@ -66,6 +69,10 @@ class FixtureSFTP(asyncssh.SFTPServer):
             size = os.fstat(file_obj.fileno()).st_size
             chunk = min(4096, max(1, size // 2)) if size > 0 else 0
             self._file_modes[id(file_obj)] = ("stall", chunk, size)
+        if b"slow-upload" in parts:
+            self._write_modes[id(file_obj)] = ["slow", 0]
+        elif b"stall-upload" in parts:
+            self._write_modes[id(file_obj)] = ["stall", 0]
 
     def open(self, path, pflags, attrs):
         file_obj = super().open(path, pflags, attrs)
@@ -79,7 +86,45 @@ class FixtureSFTP(asyncssh.SFTPServer):
 
     def close(self, file_obj):
         self._file_modes.pop(id(file_obj), None)
+        self._write_modes.pop(id(file_obj), None)
         return super().close(file_obj)
+
+    async def write(self, file_obj, offset, data):
+        mode = self._write_modes.get(id(file_obj))
+        if mode is not None:
+            kind, count = mode
+            mode[1] = count + 1
+            if kind == "slow":
+                written = super().write(file_obj, offset, data)
+                file_obj.flush()
+                await asyncio.sleep(0.06)
+                return written
+            if kind == "stall":
+                if count == 0:
+                    written = super().write(file_obj, offset, data)
+                    file_obj.flush()
+                    return written
+                try:
+                    await asyncio.wait_for(self.channel.wait_closed(), timeout=60.0)
+                except asyncio.TimeoutError:
+                    pass
+                raise asyncssh.SFTPFailure("Fixture stalled write timed out")
+        return super().write(file_obj, offset, data)
+
+    def rename(self, oldpath, newpath):
+        old_parts = [p for p in oldpath.replace(b"\\", b"/").split(b"/") if p]
+        if b"fail-commit" in old_parts and old_parts[-1].endswith(b".part"):
+            raise asyncssh.SFTPFailure("Fixture simulated commit rename failure")
+        return super().rename(oldpath, newpath)
+
+    def posix_rename(self, oldpath, newpath):
+        old_parts = [p for p in oldpath.replace(b"\\", b"/").split(b"/") if p]
+        new_parts = [p for p in newpath.replace(b"\\", b"/").split(b"/") if p]
+        if b"fail-commit" in old_parts and old_parts[-1].endswith(b".part"):
+            raise asyncssh.SFTPFailure("Fixture simulated commit rename failure")
+        if b"v3-only" in new_parts:
+            return self.rename(oldpath, newpath)
+        return super().posix_rename(oldpath, newpath)
 
     async def read(self, file_obj, offset, size):
         mode = self._file_modes.get(id(file_obj))
@@ -112,24 +157,50 @@ class FixtureSFTP(asyncssh.SFTPServer):
 
 
 class FixtureServer(asyncssh.SSHServer):
-    def __init__(self, client_key, echo_port, remote_socket, remote_port):
+    def __init__(
+        self,
+        client_key,
+        echo_port,
+        remote_socket,
+        remote_port,
+        *,
+        allow_pubkey=True,
+        allowed_password=None,
+        password_log=None,
+        extra_forward_ports=(),
+    ):
         self.client_key = client_key
         self.echo_port = echo_port
         self.remote_socket = remote_socket
         self.remote_port = remote_port
+        self.allow_pubkey = allow_pubkey
+        self.allowed_password = allowed_password
+        self.password_log = password_log
+        self.extra_forward_ports = set(extra_forward_ports)
 
     def begin_auth(self, username):
         return True
 
     def public_key_auth_supported(self):
-        return True
+        return self.allow_pubkey
 
     def validate_public_key(self, username, key):
-        return username == USER and key == self.client_key
+        return self.allow_pubkey and username == USER and key == self.client_key
+
+    def password_auth_supported(self):
+        return self.allowed_password is not None
+
+    def validate_password(self, username, password):
+        if self.password_log is not None:
+            with self.password_log.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({"username": username, "password": password}) + "\n")
+        return self.allowed_password is not None and username == USER and password == self.allowed_password
 
     def connection_requested(self, dest_host, dest_port, orig_host, orig_port):
         # No DNS resolution and no connections to unrelated loopback services.
-        return dest_host == "127.0.0.1" and dest_port == self.echo_port
+        return dest_host == "127.0.0.1" and (
+            dest_port == self.echo_port or dest_port in self.extra_forward_ports
+        )
 
     def server_requested(self, listen_host, listen_port):
         if listen_host != "127.0.0.1" or listen_port != self.remote_port:
@@ -182,7 +253,16 @@ def publish(ready_file, metadata):
     os.replace(temporary, ready_file)
 
 
-async def serve(root, ready_file, port=0):
+async def serve(
+    root,
+    ready_file,
+    port=0,
+    *,
+    allow_pubkey=True,
+    allowed_password=None,
+    password_log=None,
+    extra_forward_ports=(),
+):
     if not root.is_dir() or ready_file.parent != root or ready_file.exists():
         raise ValueError("Use a fresh temporary root and a new ready-file within it")
     # A newly created tree contains no pre-existing links escaping the chroot.
@@ -206,12 +286,21 @@ async def serve(root, ready_file, port=0):
         # Explicit config=None avoids reading system or user server config.
         # Other SSHServer forwarding/auth callbacks reject requests by default.
         return await asyncssh.create_server(
-            lambda: FixtureServer(client_key, echo_port, remote_socket, remote_port),
+            lambda: FixtureServer(
+                client_key,
+                echo_port,
+                remote_socket,
+                remote_port,
+                allow_pubkey=allow_pubkey,
+                allowed_password=allowed_password,
+                password_log=password_log,
+                extra_forward_ports=extra_forward_ports,
+            ),
             "127.0.0.1", port,
             config=None,
             server_host_keys=[key],
-            public_key_auth=True,
-            password_auth=False,
+            public_key_auth=allow_pubkey,
+            password_auth=allowed_password is not None,
             kbdint_auth=False,
             host_based_auth=False,
             gss_auth=False,
@@ -265,8 +354,22 @@ def main():
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--ready-file", required=True, type=Path)
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--no-pubkey", action="store_true")
+    parser.add_argument("--allow-password", type=str, default=None)
+    parser.add_argument("--password-log", type=Path, default=None)
+    parser.add_argument("--allow-tcp-forward-port", type=int, action="append", default=[])
     args = parser.parse_args()
-    asyncio.run(serve(args.root.resolve(), args.ready_file.resolve(), args.port))
+    asyncio.run(
+        serve(
+            args.root.resolve(),
+            args.ready_file.resolve(),
+            args.port,
+            allow_pubkey=not args.no_pubkey,
+            allowed_password=args.allow_password,
+            password_log=args.password_log.resolve() if args.password_log else None,
+            extra_forward_ports=args.allow_tcp_forward_port,
+        )
+    )
 
 
 if __name__ == "__main__":

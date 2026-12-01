@@ -400,16 +400,47 @@ if (Test-Path -LiteralPath $resolvedInstallDir) {
         throw "拒绝删除符号链接/重解析点目录: $resolvedInstallDir"
     }
     if ($DryRun) {
-        Write-Output "[DryRun] 将删除安装目录: $resolvedInstallDir"
+        Write-Output "[DryRun] 将按清单清理应用产物: $resolvedInstallDir"
     } else {
-        Get-ChildItem -LiteralPath $resolvedInstallDir -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            Remove-Item -LiteralPath $_.FullName -Recurse -Force
+        $manifestName = '.nebulaterm-install-manifest.json'
+        $manifestPath = Join-Path $resolvedInstallDir $manifestName
+        $filesToRemove = @('nebulaterm.exe', 'uninstall.ps1', 'uninstall.exe', $manifestName)
+        if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+            try {
+                $parsed = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($parsed -and $parsed.files) {
+                    $filesToRemove = @($parsed.files) + @($manifestName)
+                }
+            } catch {
+                # 清单损坏时回退至内置产物白名单，绝不枚举删除未知用户文件。
+            }
         }
-        try {
-            Remove-Item -LiteralPath $resolvedInstallDir -Recurse -Force
-            Write-Output "已移除安装目录: $resolvedInstallDir"
-        } catch [System.IO.IOException] {
-            Write-Warning "所有程序文件已删除，但空目录仍被外部终端或资源管理器占用，关闭占用窗口后可手动删除: $resolvedInstallDir"
+        $prefix = $resolvedInstallDir.TrimEnd('\', '/') + '\'
+        foreach ($rel in ($filesToRemove | Select-Object -Unique)) {
+            if ([string]::IsNullOrWhiteSpace($rel) -or [System.IO.Path]::IsPathRooted($rel) -or $rel.Contains('..') -or $rel.Contains(':')) {
+                continue
+            }
+            $candidate = [System.IO.Path]::GetFullPath((Join-Path $resolvedInstallDir $rel))
+            if (-not $candidate.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                continue
+            }
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                $item = Get-Item -LiteralPath $candidate -Force
+                if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                    Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        $remaining = @(Get-ChildItem -LiteralPath $resolvedInstallDir -Force -ErrorAction SilentlyContinue)
+        if ($remaining.Count -eq 0) {
+            try {
+                Remove-Item -LiteralPath $resolvedInstallDir -Force
+                Write-Output "已移除空安装目录: $resolvedInstallDir"
+            } catch [System.IO.IOException] {
+                Write-Warning "所有程序文件已删除，但空目录仍被外部终端或资源管理器占用，关闭占用窗口后可手动删除: $resolvedInstallDir"
+            }
+        } else {
+            Write-Output "安装目录中存在其他用户文件，已按清单仅清理应用产物并保留目录: $resolvedInstallDir"
         }
     }
 }
@@ -579,6 +610,19 @@ try {
         }
     }
 
+    if (Test-Path -LiteralPath $resolvedInstallDir -PathType Container) {
+        Assert-NotReparsePoint -PathToCheck $resolvedInstallDir
+        $existingEntries = @(Get-ChildItem -LiteralPath $resolvedInstallDir -Force -ErrorAction SilentlyContinue)
+        $hasManifest = Test-Path -LiteralPath (Join-Path $resolvedInstallDir '.nebulaterm-install-manifest.json') -PathType Leaf
+        $isLegacyInstall = (Test-Path -LiteralPath $targetExe -PathType Leaf) -and (
+            (Test-Path -LiteralPath $targetUninstall -PathType Leaf) -or
+            (Test-Path -LiteralPath (Join-Path $resolvedInstallDir 'uninstall.exe') -PathType Leaf)
+        )
+        if ($existingEntries.Count -gt 0 -and -not $hasManifest -and -not $isLegacyInstall) {
+            throw "目标目录非空，请选择空目录或在末尾追加 \NebulaTerm: $resolvedInstallDir"
+        }
+    }
+
     if ($DryRun) {
         Write-Output "[DryRun] 将创建安装目录: $resolvedInstallDir"
         Write-Output "[DryRun] 将复制 $sourceExe -> $targetExe"
@@ -592,6 +636,14 @@ try {
         } else {
             [System.IO.File]::WriteAllBytes($targetUninstall, [Convert]::FromBase64String($embeddedUninstallBase64))
         }
+        $manifestObj = @{
+            schema_version = 1
+            app_version = $appVersion
+            installed_at_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            files = @('nebulaterm.exe', 'uninstall.ps1', '.nebulaterm-install-manifest.json')
+        }
+        $manifestJson = $manifestObj | ConvertTo-Json -Depth 4
+        [System.IO.File]::WriteAllText((Join-Path $resolvedInstallDir '.nebulaterm-install-manifest.json'), $manifestJson, [System.Text.UTF8Encoding]::new($false))
     }
 
     if (-not $NoStartMenuShortcut -and -not [string]::IsNullOrWhiteSpace($StartMenuDir)) {

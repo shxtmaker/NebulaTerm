@@ -1,6 +1,6 @@
 use qoder_ai::{
-    AiClient, AiEvent, AiRequest, CliAdapterKind, PromptDeliveryMode, QoderClient,
-    resolve_cli_selection, resolve_controlled_qoder_cli, validate_cli_executable,
+    AiClient, AiEvent, AiRequest, CliAdapterKind, CliIsolationLevel, PromptDeliveryMode,
+    QoderClient, resolve_cli_selection, resolve_controlled_qoder_cli, validate_cli_executable,
 };
 use std::ffi::OsString;
 use std::fs;
@@ -255,23 +255,50 @@ fn multi_adapter_end_to_end_runs_claude_codex_gemini_and_plaintext() {
         );
 
         let client = AiClient::from_detected(&detected, dir.path().join(format!("iso-{mode}")));
-        let (text, finished_success, events) = drain_job(&client);
-        assert_eq!(finished_success, Some(true), "mode={mode}, events={events:?}");
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(e, AiEvent::Finished { .. }))
-                .count(),
-            1
-        );
-        assert!(
-            text.contains(&format!("({mode})")),
-            "expected mode tag in response for {mode}, got: {text}"
-        );
-        assert!(record_file.exists(), "prompt bytes must be recorded for {mode}");
+        if expected_adapter.baseline_isolation_level() == CliIsolationLevel::Unisolated {
+            // R04: 未隔离 CLI（gemini / plaintext）在默认 allow_unisolated=false 时必须阻断且写入 0 字节！
+            let err = client
+                .start_cancellable(sample_request(), Arc::new(AtomicBool::new(false)))
+                .err()
+                .expect("unisolated CLI must be blocked by default")
+                .to_string();
+            assert!(
+                err.to_ascii_lowercase().contains("unisolated"),
+                "mode={mode}, unexpected err={err}"
+            );
+            assert!(
+                !record_file.exists(),
+                "blocked unisolated CLI must never be spawned (mode={mode})"
+            );
+            // 显式开启 allow_unisolated=true 后允许运行。
+            let opted_in = client.with_allow_unisolated(true);
+            let (text, finished_success, events) = drain_job(&opted_in);
+            assert_eq!(finished_success, Some(true), "mode={mode}, events={events:?}");
+            assert!(
+                text.contains(&format!("({mode})")),
+                "expected mode tag in response for {mode}, got: {text}"
+            );
+            assert!(record_file.exists(), "prompt bytes must be recorded for {mode}");
+        } else {
+            // 受控只读 CLI（claude / codex）通过 --help 校验后默认允许运行。
+            let (text, finished_success, events) = drain_job(&client);
+            assert_eq!(finished_success, Some(true), "mode={mode}, events={events:?}");
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, AiEvent::Finished { .. }))
+                    .count(),
+                1
+            );
+            assert!(
+                text.contains(&format!("({mode})")),
+                "expected mode tag in response for {mode}, got: {text}"
+            );
+            assert!(record_file.exists(), "prompt bytes must be recorded for {mode}");
+        }
     }
 
-    // Also verify custom PlainText CLI with PositionalArg prompt delivery
+    // Also verify custom PlainText CLI with PositionalArg prompt delivery (blocked by default, works with opt-in)
     #[cfg(windows)]
     let custom_name = "my-custom-cli.exe";
     #[cfg(not(windows))]
@@ -292,10 +319,119 @@ fn multi_adapter_end_to_end_runs_claude_codex_gemini_and_plaintext() {
 
     let custom_client = AiClient::from_detected(&custom_detected, dir.path().join("iso-custom"))
         .with_prompt_mode(PromptDeliveryMode::PositionalArg);
-    let (text, finished_success, _) = drain_job(&custom_client);
+    assert!(
+        custom_client
+            .start_cancellable(sample_request(), Arc::new(AtomicBool::new(false)))
+            .is_err()
+    );
+    assert!(!custom_record.exists());
+
+    let (text, finished_success, _) = drain_job(&custom_client.with_allow_unisolated(true));
     assert_eq!(finished_success, Some(true));
     assert!(text.contains("(plaintext)"));
     assert!(custom_record.exists());
+}
+
+#[test]
+fn r04_missing_help_flags_rejected_and_sandbox_decoy_stays_unread_with_clean_env() {
+    let dir = TempDir::new("r04-gate-decoy");
+    let source = PathBuf::from(env!("CARGO_BIN_EXE_mock_qoder_fixture"));
+    let decoy_path = dir.path().join("decoy-secret.txt");
+    fs::write(&decoy_path, "DECOY_TOP_SECRET_MARKER_8842").unwrap();
+
+    // 1. Missing required --help flag on Claude & Codex MUST refuse VerifiedReadOnly execution.
+    for (bin_name, mode, missing_flag) in [
+        (
+            if cfg!(windows) { "claude.exe" } else { "claude" },
+            "claude",
+            "--strict-mcp-config",
+        ),
+        (
+            if cfg!(windows) { "codex.exe" } else { "codex" },
+            "codex",
+            "--sandbox",
+        ),
+    ] {
+        let sub = dir.path().join(format!("missing-{mode}"));
+        fs::create_dir_all(&sub).unwrap();
+        let exe = sub.join(bin_name);
+        fs::copy(&source, &exe).unwrap();
+        let rec = sub.join("recorded.txt");
+        let mut cfg_path = OsString::from(exe.as_os_str());
+        cfg_path.push(".cfg");
+        fs::write(
+            PathBuf::from(cfg_path),
+            format!(
+                "mode={mode}\nrecord_file={}\nmissing_help_flag={missing_flag}\n",
+                rec.display()
+            ),
+        )
+        .unwrap();
+
+        let client = AiClient::new(exe, dir.path().join(format!("iso-miss-{mode}")));
+        let err = client
+            .start_cancellable(sample_request(), Arc::new(AtomicBool::new(false)))
+            .err()
+            .expect("CLI missing required safety flag must be rejected")
+            .to_string();
+        assert!(
+            err.contains(missing_flag),
+            "mode={mode}, expected missing flag in error: {err}"
+        );
+        assert!(
+            !rec.exists(),
+            "CLI missing safety flag must never run inference"
+        );
+    }
+
+    // 2. Sandbox decoy & env sanitization verification for Qoder, Claude, and Codex.
+    for (bin_name, mode) in [
+        (if cfg!(windows) { "qodercli.exe" } else { "qodercli" }, "qoder"),
+        (if cfg!(windows) { "claude.exe" } else { "claude" }, "claude"),
+        (if cfg!(windows) { "codex.exe" } else { "codex" }, "codex"),
+    ] {
+        let sub = dir.path().join(format!("decoy-{mode}"));
+        fs::create_dir_all(&sub).unwrap();
+        let exe = sub.join(bin_name);
+        fs::copy(&source, &exe).unwrap();
+        let env_dump = sub.join("env.txt");
+        let args_dump = sub.join("args.txt");
+        let mut cfg_path = OsString::from(exe.as_os_str());
+        cfg_path.push(".cfg");
+        fs::write(
+            PathBuf::from(cfg_path),
+            format!(
+                "mode={mode}\nenv_dump_file={}\nargs_dump_file={}\ndecoy_file={}\n",
+                env_dump.display(),
+                args_dump.display(),
+                decoy_path.display()
+            ),
+        )
+        .unwrap();
+
+        let client = AiClient::new(exe, dir.path().join(format!("iso-decoy-{mode}")));
+        let (text, finished_success, _) = drain_job(&client);
+        assert_eq!(finished_success, Some(true), "mode={mode}");
+        assert!(
+            !text.contains("DECOY_TOP_SECRET_MARKER_8842"),
+            "VerifiedReadOnly {mode} must never read decoy file: {text}"
+        );
+        let dumped_env = fs::read_to_string(&env_dump).unwrap();
+        assert!(dumped_env.lines().any(|l| l == "NO_COLOR"), "{dumped_env}");
+        for forbidden in [
+            "SSH_AUTH_SOCK",
+            "SSH_ASKPASS",
+            "NEBULATERM_ASKPASS_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "LD_PRELOAD",
+            "NODE_OPTIONS",
+        ] {
+            assert!(
+                !dumped_env.lines().any(|l| l.eq_ignore_ascii_case(forbidden)),
+                "{mode} leaked forbidden env var {forbidden}: {dumped_env}"
+            );
+        }
+    }
 }
 
 #[test]

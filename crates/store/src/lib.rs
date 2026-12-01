@@ -6,6 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 
@@ -15,6 +16,10 @@ mod vault;
 
 pub use import::{ImportCounts, WorkspaceImport};
 pub use ssh_config::import_ssh_config;
+pub use vault::{
+    KeyLookup, MASTER_KEY_LEN, MasterKey, MasterKeyProvider, VaultError,
+    is_keyring_unavailable_error, is_legacy_credential_error, is_master_key_missing_error,
+};
 
 const SCHEMA_VERSION: i64 = 5;
 
@@ -47,6 +52,7 @@ pub fn is_save_conflict(error: &anyhow::Error) -> bool {
 pub struct Store {
     connection: Connection,
     revision: Cell<i64>,
+    key_provider: Option<Arc<dyn MasterKeyProvider>>,
 }
 
 impl Store {
@@ -60,6 +66,12 @@ impl Store {
 
     pub fn memory() -> Result<Self> {
         Self::initialize(Connection::open_in_memory().context("Open in-memory database")?)
+    }
+
+    /// 绑定自定义主密钥提供方（供跨平台单测注入模拟密钥环，默认 `None` 走系统原生安全实现）。
+    pub fn with_key_provider(mut self, provider: Arc<dyn MasterKeyProvider>) -> Self {
+        self.key_provider = Some(provider);
+        self
     }
 
     fn initialize(mut connection: Connection) -> Result<Self> {
@@ -191,6 +203,7 @@ impl Store {
         Ok(Self {
             connection,
             revision: Cell::new(revision),
+            key_provider: None,
         })
     }
 
@@ -558,6 +571,12 @@ fn merge_preferences(
             &base.ai_cli_executable,
             &local.ai_cli_executable,
             &remote.ai_cli_executable,
+        )?,
+        allow_unisolated_ai_cli: merge_preference(
+            "allow_unisolated_ai_cli",
+            &base.allow_unisolated_ai_cli,
+            &local.allow_unisolated_ai_cli,
+            &remote.allow_unisolated_ai_cli,
         )?,
         tray_keep_alive: merge_preference(
             "tray_keep_alive",

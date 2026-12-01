@@ -7,7 +7,7 @@ use crate::{
 use core_model::i18n::{Lang, tr};
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
-use qoder_ai::{AiClient, AiEvent, AiJob, AiRequest, DetectedCli};
+use qoder_ai::{AiClient, AiEvent, AiJob, AiRequest, CliAdapterKind, CliIsolationLevel, DetectedCli};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -118,6 +118,34 @@ fn resolve_launch_outcome<J>(
             }
         }
     }
+}
+
+/// 推断当前选中 AI CLI 的基准安全隔离等级（供侧边栏徽章与风险提示展示）。
+pub fn active_cli_isolation_level(
+    cli_id: &str,
+    custom_exec: &std::path::Path,
+    detected: &[DetectedCli],
+) -> Option<CliIsolationLevel> {
+    let trimmed = cli_id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        if let Some(first) = detected.first() {
+            return Some(first.isolation_level());
+        }
+        if !custom_exec.as_os_str().is_empty() {
+            return Some(CliAdapterKind::infer_from_executable(custom_exec).baseline_isolation_level());
+        }
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("custom") {
+        return Some(CliIsolationLevel::Unisolated);
+    }
+    if let Some(found) = detected
+        .iter()
+        .find(|cli| cli.id.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(found.isolation_level());
+    }
+    CliAdapterKind::from_id(trimmed).map(CliAdapterKind::baseline_isolation_level)
 }
 
 /// 返回当前选中 AI CLI 的展示名称。
@@ -338,13 +366,24 @@ impl Workspace {
         cli_id: &str,
         custom_exec: Option<&std::path::Path>,
         data_dir: &std::path::Path,
+        allow_unisolated: bool,
     ) -> anyhow::Result<(String, AiClient)> {
         let detected = qoder_ai::resolve_cli_selection(cli_id, custom_exec, Some(data_dir))?;
         let label = match &detected.version {
             Some(ver) => format!("{} ({ver})", detected.display_name),
             None => detected.display_name.clone(),
         };
-        let client = AiClient::from_detected(&detected, data_dir.join("ai"));
+        let mut client = AiClient::from_detected(&detected, data_dir.join("ai"))
+            .with_allow_unisolated(allow_unisolated);
+        // 自定义 CLI 路径固定归类为 PlainText/Unisolated，绝不凭文件名跳过风险门禁。
+        if cli_id.trim().eq_ignore_ascii_case("custom") {
+            client = AiClient::with_adapter(
+                detected.executable,
+                data_dir.join("ai"),
+                CliAdapterKind::PlainText,
+            )
+            .with_allow_unisolated(allow_unisolated);
+        }
         Ok((label, client))
     }
 
@@ -358,13 +397,32 @@ impl Workspace {
             let eff = self.data.preferences.effective_ai_cli_executable();
             (!eff.as_os_str().is_empty()).then(|| eff.to_path_buf())
         };
+        let allow_unisolated = self.data.preferences.allow_unisolated_ai_cli;
         let data_dir = self.data_dir.clone();
         let (tx, rx) = mpsc::channel();
         self.assistant.probe = Some(rx);
         self.assistant.status = tr(lang, "ai.checking_cli").into();
         std::thread::spawn(move || {
-            let outcome = Self::resolve_active_client(&cli_id, custom_exec.as_deref(), &data_dir)
-                .and_then(|(label, client)| client.probe().map(|ver| format!("{label} · {ver}")));
+            let outcome = Self::resolve_active_client(
+                &cli_id,
+                custom_exec.as_deref(),
+                &data_dir,
+                allow_unisolated,
+            )
+            .and_then(|(label, client)| {
+                let (ver, level) = client.probe_isolation()?;
+                let level_tag = match level {
+                    CliIsolationLevel::VerifiedReadOnly => tr(lang, "ai.isolation_verified"),
+                    CliIsolationLevel::Unisolated => tr(lang, "ai.isolation_unisolated"),
+                };
+                if level == CliIsolationLevel::Unisolated && !allow_unisolated {
+                    anyhow::bail!(
+                        "{label} · {ver} [{level_tag}] — {}",
+                        tr(lang, "ai.unisolated_blocked_hint")
+                    );
+                }
+                Ok(format!("{label} · {ver} [{level_tag}]"))
+            });
             let _ = tx.send(outcome);
         });
         cx.notify();
@@ -409,6 +467,7 @@ impl Workspace {
             let eff = self.data.preferences.effective_ai_cli_executable();
             (!eff.as_os_str().is_empty()).then(|| eff.to_path_buf())
         };
+        let allow_unisolated = self.data.preferences.allow_unisolated_ai_cli;
         let data_dir = self.data_dir.clone();
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -424,12 +483,17 @@ impl Workspace {
             "starting",
         );
         std::thread::spawn(move || {
-            let outcome = Self::resolve_active_client(&cli_id, custom_exec.as_deref(), &data_dir)
-                .and_then(|(label, client)| {
-                    client
-                        .start_cancellable(AiRequest { question, context }, cancel)
-                        .map(|job| (label, job))
-                });
+            let outcome = Self::resolve_active_client(
+                &cli_id,
+                custom_exec.as_deref(),
+                &data_dir,
+                allow_unisolated,
+            )
+            .and_then(|(label, client)| {
+                client
+                    .start_cancellable(AiRequest { question, context }, cancel)
+                    .map(|job| (label, job))
+            });
             let _ = tx.send(outcome);
         });
         cx.notify();
@@ -447,6 +511,12 @@ impl Workspace {
         );
         let is_auto = active_id.trim().is_empty() || active_id.eq_ignore_ascii_case("auto");
         let is_custom = active_id.eq_ignore_ascii_case("custom");
+        let active_isolation = active_cli_isolation_level(
+            &active_id,
+            self.data.preferences.effective_ai_cli_executable(),
+            &self.assistant.detected_clis,
+        );
+        let allow_unisolated = self.data.preferences.allow_unisolated_ai_cli;
 
         div()
             .w(px(395.))
@@ -529,11 +599,18 @@ impl Workspace {
                             .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(icon_badge(
-                                AppIcon::ShieldCheck,
-                                tr(lang, "ai.advisory_only").to_owned(),
-                                theme::green(),
-                            ))
+                            .child(match active_isolation {
+                                Some(CliIsolationLevel::Unisolated) => icon_badge(
+                                    AppIcon::TriangleAlert,
+                                    tr(lang, "ai.isolation_unisolated").to_owned(),
+                                    theme::amber(),
+                                ),
+                                _ => icon_badge(
+                                    AppIcon::ShieldCheck,
+                                    tr(lang, "ai.isolation_verified").to_owned(),
+                                    theme::green(),
+                                ),
+                            })
                             .child(div().flex_1())
                             .child(
                                 compact_icon_button(
@@ -638,6 +715,22 @@ impl Workspace {
                                             .text_color(theme::amber())
                                             .child(icon(AppIcon::TriangleAlert, 13.))
                                             .child(tr(lang, "ai.no_cli_found").to_owned()),
+                                    )
+                                },
+                            )
+                            .when(
+                                active_isolation == Some(CliIsolationLevel::Unisolated)
+                                    && !allow_unisolated,
+                                |box_div| {
+                                    box_div.child(
+                                        div()
+                                            .flex()
+                                            .items_start()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .text_color(theme::amber())
+                                            .child(icon(AppIcon::TriangleAlert, 13.))
+                                            .child(tr(lang, "ai.unisolated_blocked_hint").to_owned()),
                                     )
                                 },
                             ),

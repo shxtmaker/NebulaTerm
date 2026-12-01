@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -19,15 +19,22 @@ use std::time::Duration;
 pub const ENV_HELPER_FLAG: &str = "NEBULATERM_ASKPASS_HELPER";
 pub const ENV_ADDR: &str = "NEBULATERM_ASKPASS_ADDR";
 pub const ENV_TOKEN: &str = "NEBULATERM_ASKPASS_TOKEN";
+pub const ENV_EXPECTED_HOST: &str = "NEBULATERM_ASKPASS_EXPECTED_HOST";
 pub const ENV_BIN_OVERRIDE: &str = "NEBULATERM_ASKPASS_BIN";
 const LEGACY_ENV_BIN_OVERRIDE: &str = "QSHELL_ASKPASS_BIN";
 
 static SELF_HELPER_ENABLED: AtomicBool = AtomicBool::new(false);
+static HELPER_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Enables using `std::env::current_exe()` as the `SSH_ASKPASS` executable.
 /// The host application must call [`maybe_run_from_env`] at the very top of `main()`.
 pub fn enable_self_helper() {
     SELF_HELPER_ENABLED.store(true, Ordering::Release);
+}
+
+/// Overrides the helper executable path in-process (primarily for integration tests).
+pub fn set_helper_override(path: PathBuf) {
+    *HELPER_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
 }
 
 /// Checks if the current process was spawned as an `SSH_ASKPASS` helper.
@@ -45,8 +52,58 @@ pub fn maybe_run_from_env() -> bool {
 pub fn run_helper_from_env() -> Result<()> {
     let addr = std::env::var(ENV_ADDR).context("Missing askpass server address")?;
     let token = std::env::var(ENV_TOKEN).context("Missing askpass session token")?;
+    let expected_host = std::env::var(ENV_EXPECTED_HOST)
+        .ok()
+        .filter(|h| !h.trim().is_empty());
+    if let Some(prompt) = std::env::args().nth(1) {
+        validate_askpass_prompt(&prompt, expected_host.as_deref())?;
+    }
     let mut stdout = std::io::stdout().lock();
     fetch_secret_into(&addr, &token, &mut stdout)
+}
+
+fn validate_askpass_prompt(prompt: &str, expected_host: Option<&str>) -> Result<()> {
+    let lower = prompt.to_ascii_lowercase();
+    ensure!(
+        !lower.contains("passphrase"),
+        "Refusing to send host password to SSH key passphrase prompt"
+    );
+    ensure!(
+        !lower.contains("continue connecting"),
+        "Refusing to send host password to SSH host-key confirmation prompt"
+    );
+    let Some(expected) = expected_host else {
+        return Ok(());
+    };
+    if let Some(prompt_host) = extract_prompt_host(prompt) {
+        let norm_expected = normalize_host_for_compare(expected);
+        let norm_prompt = normalize_host_for_compare(prompt_host);
+        ensure!(
+            norm_prompt.eq_ignore_ascii_case(norm_expected),
+            "Refusing to send askpass secret: prompt target {prompt_host:?} does not match expected host {expected:?}"
+        );
+    }
+    Ok(())
+}
+
+fn normalize_host_for_compare(host: &str) -> &str {
+    host.trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or_else(|| host.trim())
+}
+
+fn extract_prompt_host(prompt: &str) -> Option<&str> {
+    let (_, after_at) = prompt.split_once('@')?;
+    let end = after_at
+        .find(['\'', ')', ' ', '\t', '\r', '\n'])
+        .unwrap_or(after_at.len());
+    let candidate = after_at[..end].trim_end_matches(':');
+    if candidate.is_empty() {
+        None
+    } else {
+        Some(candidate)
+    }
 }
 
 fn fetch_secret_into(addr: &str, token: &str, out: &mut impl Write) -> Result<()> {
@@ -114,6 +171,7 @@ pub struct AskpassSession {
     addr: SocketAddr,
     token: String,
     helper_path: PathBuf,
+    expected_host: Option<String>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -121,10 +179,24 @@ pub struct AskpassSession {
 impl AskpassSession {
     pub fn start(secret: &AskpassSecret) -> Result<Self> {
         let helper_path = resolve_helper_executable()?;
-        Self::start_with_helper(secret, helper_path)
+        Self::start_with_helper_and_host(secret, helper_path, None)
+    }
+
+    pub fn start_for_host(secret: &AskpassSecret, expected_host: &str) -> Result<Self> {
+        let helper_path = resolve_helper_executable()?;
+        let host = (!expected_host.trim().is_empty()).then(|| expected_host.trim().to_owned());
+        Self::start_with_helper_and_host(secret, helper_path, host)
     }
 
     pub fn start_with_helper(secret: &AskpassSecret, helper_path: PathBuf) -> Result<Self> {
+        Self::start_with_helper_and_host(secret, helper_path, None)
+    }
+
+    fn start_with_helper_and_host(
+        secret: &AskpassSecret,
+        helper_path: PathBuf,
+        expected_host: Option<String>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").context("Bind askpass loopback")?;
         listener
             .set_nonblocking(true)
@@ -150,6 +222,7 @@ impl AskpassSession {
             addr,
             token,
             helper_path,
+            expected_host,
             stop,
             thread: Some(thread),
         })
@@ -169,14 +242,18 @@ impl AskpassSession {
 
     /// Returns the environment variables required for OpenSSH to invoke this askpass session.
     pub fn env_vars(&self) -> Vec<(OsString, OsString)> {
-        vec![
+        let mut vars = vec![
             ("SSH_ASKPASS".into(), self.helper_path.as_os_str().to_owned()),
             ("SSH_ASKPASS_REQUIRE".into(), "force".into()),
             ("DISPLAY".into(), "nebulaterm:0".into()),
             (ENV_HELPER_FLAG.into(), "1".into()),
             (ENV_ADDR.into(), self.addr.to_string().into()),
             (ENV_TOKEN.into(), self.token.clone().into()),
-        ]
+        ];
+        if let Some(expected_host) = &self.expected_host {
+            vars.push((ENV_EXPECTED_HOST.into(), expected_host.clone().into()));
+        }
+        vars
     }
 
     pub fn apply_to_command(&self, command: &mut Command) {
@@ -252,6 +329,15 @@ fn handle_client(
 }
 
 pub fn resolve_helper_executable() -> Result<PathBuf> {
+    if let Some(path) = HELPER_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        && path.is_file()
+    {
+        return Ok(path);
+    }
+
     if let Some(override_bin) = std::env::var_os(ENV_BIN_OVERRIDE)
         .or_else(|| std::env::var_os(LEGACY_ENV_BIN_OVERRIDE))
     {
@@ -370,6 +456,23 @@ mod tests {
             !envs
                 .iter()
                 .any(|(_, v)| v.to_string_lossy().contains("s3cr3t-pa$$"))
+        );
+    }
+
+    #[test]
+    fn askpass_prompt_validation_rejects_mismatched_host_and_non_password_prompts() {
+        assert!(validate_askpass_prompt("ops@dest.internal's password: ", Some("dest.internal")).is_ok());
+        assert!(validate_askpass_prompt("(ops@[::1]) Password: ", Some("::1")).is_ok());
+        assert!(validate_askpass_prompt("Password: ", Some("dest.internal")).is_ok());
+
+        assert!(
+            validate_askpass_prompt("ops@jump.internal's password: ", Some("dest.internal")).is_err()
+        );
+        assert!(
+            validate_askpass_prompt("Enter passphrase for key '/home/ops/.ssh/id_ed25519': ", Some("dest.internal")).is_err()
+        );
+        assert!(
+            validate_askpass_prompt("Are you sure you want to continue connecting (yes/no)? ", Some("dest.internal")).is_err()
         );
     }
 }

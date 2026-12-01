@@ -1,5 +1,6 @@
-use crate::args::{Mode, connection_args_with_options, jump_policy_with_askpass};
+use crate::args::{Mode, connection_args_with_proxy, jump_policy_with_askpass};
 use crate::askpass::{AskpassSecret, AskpassSession};
+use crate::jump_proxy::JumpProxySetup;
 use crate::process::lock;
 use crate::zmodem::{ZmodemEngine, ZmodemEvent};
 use anyhow::{Context, Result, ensure};
@@ -226,7 +227,8 @@ pub struct TerminalSession {
     zmodem_events: Arc<Mutex<Vec<ZmodemEvent>>>,
     reader: Option<JoinHandle<()>>,
     policy: Option<TempPath>,
-    _askpass: Option<AskpassSession>,
+    _jump_proxy: Option<Box<JumpProxySetup>>,
+    _askpass: Option<Box<AskpassSession>>,
 }
 
 impl TerminalSession {
@@ -238,6 +240,7 @@ impl TerminalSession {
             rows,
             cols,
             scrollback,
+            None,
             None,
             None,
         )
@@ -266,18 +269,23 @@ impl TerminalSession {
     ) -> Result<Self> {
         let askpass_enabled = askpass.is_some();
         let policy = jump_policy_with_askpass(host, Mode::Terminal, options, askpass_enabled)?;
+        let jump_proxy = JumpProxySetup::prepare(host, Mode::Terminal, options, askpass_enabled)?;
         let mut command = CommandBuilder::new("ssh");
-        let mut args = connection_args_with_options(
+        let mut args = connection_args_with_proxy(
             host,
             Mode::Terminal,
             policy.as_deref(),
             askpass_enabled,
+            jump_proxy.as_ref().map(JumpProxySetup::proxy_command_option),
         )?;
         options.apply(&mut args)?;
         command.args(args);
+        if let Some(proxy) = &jump_proxy {
+            proxy.apply_to_pty(&mut command);
+        }
         let askpass_session = match askpass {
             Some(secret) => {
-                let session = AskpassSession::start(secret)?;
+                let session = AskpassSession::start_for_host(secret, &host.address)?;
                 session.apply_to_pty(&mut command);
                 Some(session)
             }
@@ -286,7 +294,15 @@ impl TerminalSession {
                 None
             }
         };
-        Self::spawn(command, rows, cols, scrollback, policy, askpass_session)
+        Self::spawn(
+            command,
+            rows,
+            cols,
+            scrollback,
+            policy,
+            jump_proxy,
+            askpass_session,
+        )
     }
 
     fn spawn(
@@ -295,6 +311,7 @@ impl TerminalSession {
         cols: u16,
         scrollback: usize,
         policy: Option<TempPath>,
+        jump_proxy: Option<JumpProxySetup>,
         askpass: Option<AskpassSession>,
     ) -> Result<Self> {
         let size = size(rows, cols)?;
@@ -322,7 +339,8 @@ impl TerminalSession {
             zmodem_events: Arc::new(Mutex::new(Vec::new())),
             reader: None,
             policy,
-            _askpass: askpass,
+            _jump_proxy: jump_proxy.map(Box::new),
+            _askpass: askpass.map(Box::new),
         };
         // Construct the owner before starting the thread so a spawn failure
         // still runs Drop and kills/reaps the already-started child.
@@ -726,6 +744,7 @@ mod tests {
             zmodem_events: Arc::new(Mutex::new(Vec::new())),
             reader: None,
             policy: None,
+            _jump_proxy: None,
             _askpass: None,
         }
     }

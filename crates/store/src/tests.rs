@@ -863,11 +863,67 @@ fn ssh_import_omitting_user_preserves_empty_username_and_counts_unspecified() ->
     Ok(())
 }
 
+#[derive(Default)]
+struct MockKeyringProvider {
+    key: std::sync::Mutex<Option<MasterKey>>,
+    fail_load: std::sync::atomic::AtomicBool,
+    fail_store: std::sync::atomic::AtomicBool,
+    drop_on_store: std::sync::atomic::AtomicBool,
+    corrupt_readback: std::sync::atomic::AtomicBool,
+}
+
+impl MockKeyringProvider {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+}
+
+impl MasterKeyProvider for MockKeyringProvider {
+    fn load_key(&self) -> Result<KeyLookup> {
+        if self.fail_load.load(std::sync::atomic::Ordering::Acquire) {
+            anyhow::bail!("simulated keyring daemon unavailable");
+        }
+        let guard = self.key.lock().unwrap();
+        match guard.as_ref() {
+            Some(key) => {
+                if self.corrupt_readback.load(std::sync::atomic::Ordering::Acquire) {
+                    let mut bad = *key.as_bytes();
+                    bad[0] ^= 0xff;
+                    Ok(KeyLookup::Found(MasterKey::new(bad)))
+                } else {
+                    Ok(KeyLookup::Found(key.clone()))
+                }
+            }
+            None => Ok(KeyLookup::NotFound),
+        }
+    }
+
+    fn store_key(&self, key: &MasterKey) -> Result<()> {
+        if self.fail_store.load(std::sync::atomic::Ordering::Acquire) {
+            anyhow::bail!("simulated keyring write denied");
+        }
+        if !self.drop_on_store.load(std::sync::atomic::Ordering::Acquire) {
+            *self.key.lock().unwrap() = Some(key.clone());
+        }
+        Ok(())
+    }
+}
+
+fn open_test_store(path: &Path, provider: &Arc<MockKeyringProvider>) -> Result<Store> {
+    let store = Store::open(path)?;
+    #[cfg(not(windows))]
+    let store = store.with_key_provider(Arc::clone(provider) as Arc<dyn MasterKeyProvider>);
+    #[cfg(windows)]
+    let _ = provider;
+    Ok(store)
+}
+
 #[test]
 fn vault_round_trips_encrypts_and_isolates_host_passwords() -> Result<()> {
     let file = TestDatabase::new();
+    let provider = MockKeyringProvider::new();
     {
-        let store = Store::open(&file.0)?;
+        let store = open_test_store(&file.0, &provider)?;
         assert!(!store.has_host_password("host-a")?);
         assert_eq!(store.load_host_password("host-a")?, None);
         assert!(store.saved_password_host_ids()?.is_empty());
@@ -921,7 +977,7 @@ fn vault_round_trips_encrypts_and_isolates_host_passwords() -> Result<()> {
     }
 
     // 重新打开数据库文件后，密码仍可解密，删除后消失。
-    let store = Store::open(&file.0)?;
+    let store = open_test_store(&file.0, &provider)?;
     assert_eq!(
         store.load_host_password("host-a")?,
         Some("updated-secret-value".into())
@@ -934,30 +990,185 @@ fn vault_round_trips_encrypts_and_isolates_host_passwords() -> Result<()> {
 }
 
 #[test]
-fn vault_fallback_codec_round_trips_and_rejects_tampering() -> Result<()> {
-    let encrypted1 = crate::vault::fallback::protect("h1", b"my-secret-pw")?;
-    let encrypted2 = crate::vault::fallback::protect("h1", b"my-secret-pw")?;
-    assert!(!encrypted1.windows(12).any(|w| w == b"my-secret-pw"));
+fn r02_aead_vault_round_trips_rejects_tamper_cross_host_and_missing_keyring_key() -> Result<()> {
+    let db_file = TestDatabase::new();
+    let keyring = MockKeyringProvider::new();
+    let store = Store::open(&db_file.0)?
+        .with_key_provider(Arc::clone(&keyring) as Arc<dyn MasterKeyProvider>);
+
+    store.save_host_password("host-1", "top-secret-密码-🔐")?;
+    store.save_host_password("host-empty", "")?;
+
+    let blob1: Vec<u8> = store.connection.query_row(
+        "SELECT secret FROM host_credentials WHERE host_id = 'host-1'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(blob1.starts_with(crate::vault::KEYRING_AEAD_PREFIX));
+    assert!(!blob1.windows(10).any(|w| w == b"top-secret"));
     assert_eq!(
-        crate::vault::fallback::unprotect("h1", &encrypted1)?,
-        b"my-secret-pw"
+        store.load_host_password("host-1")?,
+        Some("top-secret-密码-🔐".into())
     );
-    assert_eq!(
-        crate::vault::fallback::unprotect("h1", &encrypted2)?,
-        b"my-secret-pw"
-    );
-    assert!(crate::vault::fallback::unprotect("h2", &encrypted1).is_err());
-    let mut tampered = encrypted1;
-    let last = tampered.len() - 1;
-    tampered[last] ^= 0x5a;
-    assert!(crate::vault::fallback::unprotect("h1", &tampered).is_err());
-    assert_eq!(
-        crate::vault::fallback::unprotect(
-            "h-empty",
-            &crate::vault::fallback::protect("h-empty", b"")?
-        )?,
-        b""
-    );
+    assert_eq!(store.load_host_password("host-empty")?, Some(String::new()));
+
+    // 同一明文再次保存必须使用新随机 nonce 产出不同密文。
+    store.save_host_password("host-1", "top-secret-密码-🔐")?;
+    let blob2: Vec<u8> = store.connection.query_row(
+        "SELECT secret FROM host_credentials WHERE host_id = 'host-1'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_ne!(blob1, blob2);
+
+    // 仅持有 workspace.db 而缺少原密钥环主密钥时，绝无法恢复明文。
+    let empty_keyring = MockKeyringProvider::new();
+    let without_key = Store::open(&db_file.0)?
+        .with_key_provider(Arc::clone(&empty_keyring) as Arc<dyn MasterKeyProvider>);
+    let err = without_key
+        .load_host_password("host-1")
+        .expect_err("Missing master key must fail closed");
+    assert!(is_master_key_missing_error(&err), "{err:#}");
+
+    let wrong_keyring = MockKeyringProvider::new();
+    *wrong_keyring.key.lock().unwrap() = Some(MasterKey::new([0x42; MASTER_KEY_LEN]));
+    let with_wrong_key = Store::open(&db_file.0)?
+        .with_key_provider(Arc::clone(&wrong_keyring) as Arc<dyn MasterKeyProvider>);
+    assert!(with_wrong_key.load_host_password("host-1").is_err());
+
+    // 跨 host_id 重放密文必须失败（AAD 绑定 host_id）。
+    store.connection.execute(
+        "INSERT INTO host_credentials (host_id, secret) VALUES ('host-2', ?1)",
+        [&blob2],
+    )?;
+    assert!(store.load_host_password("host-2").is_err());
+
+    // 修改 nonce、密文体、16B AEAD tag 中任一字节均必须失败。
+    let prefix_len = crate::vault::KEYRING_AEAD_PREFIX.len();
+    for pos in [prefix_len, prefix_len + 12, blob2.len() - 1] {
+        let mut tampered = blob2.clone();
+        tampered[pos] ^= 0x01;
+        store.connection.execute(
+            "UPDATE host_credentials SET secret = ?1 WHERE host_id = 'host-2'",
+            [&tampered],
+        )?;
+        assert!(
+            store.load_host_password("host-2").is_err(),
+            "Bit flip at offset {pos} must fail AEAD authentication"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn r02_keyring_unavailable_or_failed_readback_fails_closed_without_writing_db() -> Result<()> {
+    // 1. 密钥环读取失败：拒绝保存，SQLite 不写入记录。
+    let load_fail = MockKeyringProvider::new();
+    load_fail
+        .fail_load
+        .store(true, std::sync::atomic::Ordering::Release);
+    let store =
+        Store::memory()?.with_key_provider(Arc::clone(&load_fail) as Arc<dyn MasterKeyProvider>);
+    let err = store
+        .save_host_password("host-a", "pw")
+        .expect_err("Keyring load error must fail closed");
+    assert!(is_keyring_unavailable_error(&err), "{err:#}");
+    assert!(!store.has_host_password("host-a")?);
+
+    // 2. 密钥环写入失败：拒绝保存，SQLite 不写入记录。
+    let store_fail = MockKeyringProvider::new();
+    store_fail
+        .fail_store
+        .store(true, std::sync::atomic::Ordering::Release);
+    let store =
+        Store::memory()?.with_key_provider(Arc::clone(&store_fail) as Arc<dyn MasterKeyProvider>);
+    let err = store
+        .save_host_password("host-a", "pw")
+        .expect_err("Keyring store error must fail closed");
+    assert!(is_keyring_unavailable_error(&err), "{err:#}");
+    assert!(!store.has_host_password("host-a")?);
+
+    // 3. 写入后回读缺失或内容不一致：拒绝保存，SQLite 不写入记录。
+    let drop_ring = MockKeyringProvider::new();
+    drop_ring
+        .drop_on_store
+        .store(true, std::sync::atomic::Ordering::Release);
+    let store =
+        Store::memory()?.with_key_provider(Arc::clone(&drop_ring) as Arc<dyn MasterKeyProvider>);
+    let err = store
+        .save_host_password("host-a", "pw")
+        .expect_err("Missing key on read-back must fail closed");
+    assert!(is_keyring_unavailable_error(&err), "{err:#}");
+    assert!(!store.has_host_password("host-a")?);
+
+    let corrupt_ring = MockKeyringProvider::new();
+    corrupt_ring
+        .corrupt_readback
+        .store(true, std::sync::atomic::Ordering::Release);
+    let store = Store::memory()?
+        .with_key_provider(Arc::clone(&corrupt_ring) as Arc<dyn MasterKeyProvider>);
+    let err = store
+        .save_host_password("host-a", "pw")
+        .expect_err("Mismatched key on read-back must fail closed");
+    assert!(is_keyring_unavailable_error(&err), "{err:#}");
+    assert!(!store.has_host_password("host-a")?);
+    Ok(())
+}
+
+#[test]
+fn r02_legacy_qshellv1_blob_is_rejected_with_clear_error() -> Result<()> {
+    let mut legacy_blob = crate::vault::LEGACY_FALLBACK_PREFIX.to_vec();
+    legacy_blob.extend_from_slice(&[0x11; 32]);
+
+    // 校验默认后端（Windows DPAPI / 非 Windows OS Keyring）均显式拒绝旧格式。
+    let default_store = Store::memory()?;
+    default_store.connection.execute(
+        "INSERT INTO host_credentials (host_id, secret) VALUES ('host-legacy', ?1)",
+        [&legacy_blob],
+    )?;
+    let err = default_store
+        .load_host_password("host-legacy")
+        .expect_err("Legacy QSHELLV1 credential must be rejected");
+    assert!(is_legacy_credential_error(&err), "{err:#}");
+
+    // 校验 AEAD 路径也显式拒绝旧格式。
+    let mock_ring = MockKeyringProvider::new();
+    let aead_store =
+        Store::memory()?.with_key_provider(Arc::clone(&mock_ring) as Arc<dyn MasterKeyProvider>);
+    aead_store.connection.execute(
+        "INSERT INTO host_credentials (host_id, secret) VALUES ('host-legacy', ?1)",
+        [&legacy_blob],
+    )?;
+    let err2 = aead_store
+        .load_host_password("host-legacy")
+        .expect_err("Legacy QSHELLV1 credential must be rejected in AEAD path");
+    assert!(is_legacy_credential_error(&err2), "{err2:#}");
+    Ok(())
+}
+
+#[test]
+fn r02_master_key_redacts_debug_and_zeroizes_memory() {
+    use zeroize::Zeroize;
+    let mut key = MasterKey::new([0xAB; MASTER_KEY_LEN]);
+    let debug = format!("{key:?}");
+    assert!(debug.contains("REDACTED"), "{debug}");
+    assert!(!debug.contains("171"), "{debug}");
+    key.zeroize();
+    assert_eq!(key.as_bytes(), &[0u8; MASTER_KEY_LEN]);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn r02_non_windows_os_keyring_fails_closed_when_unavailable() -> Result<()> {
+    // 仅在无 Secret Service D-Bus 会话的环境验证默认后端确实 fail-closed。
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+        let store = Store::memory()?;
+        let err = store
+            .save_host_password("host-headless", "secret")
+            .expect_err("Headless Linux without keyring daemon must fail closed");
+        assert!(is_keyring_unavailable_error(&err), "{err:#}");
+        assert!(!store.has_host_password("host-headless")?);
+    }
     Ok(())
 }
 
@@ -1003,7 +1214,8 @@ fn v2_schema_migrates_to_v3_preserving_data_and_rejecting_corrupt_v2() -> Result
         )?;
     }
 
-    let store = Store::open(&file.0)?;
+    let provider = MockKeyringProvider::new();
+    let store = open_test_store(&file.0, &provider)?;
     assert_eq!(store.revision.get(), 7);
     assert_eq!(store.load()?, expected);
     assert_eq!(store.audit_events(10)?, vec![event]);
@@ -1256,7 +1468,8 @@ fn backup_to_creates_consistent_copy_with_credentials_audits_and_special_paths()
     let expected = workspace();
     let event = audit("backup-audit");
 
-    let mut store = Store::open(&src_file.0)?;
+    let provider = MockKeyringProvider::new();
+    let mut store = open_test_store(&src_file.0, &provider)?;
     store.save(&expected)?;
     store.append_audit(&event)?;
     store.save_host_password("host-1", "backup-secret-pw")?;
@@ -1271,7 +1484,7 @@ fn backup_to_creates_consistent_copy_with_credentials_audits_and_special_paths()
     // 目标文件已存在时不得静默覆盖。
     assert!(store.backup_to(&dst_file).is_err());
 
-    let restored = Store::open(&dst_file)?;
+    let restored = open_test_store(&dst_file, &provider)?;
     assert_eq!(restored.load()?, expected);
     assert_eq!(restored.audit_events(10)?, vec![event]);
     assert_eq!(

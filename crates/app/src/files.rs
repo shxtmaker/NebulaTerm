@@ -685,14 +685,15 @@ impl Workspace {
         let askpass = match load_host_askpass(&self.store, &host.id) {
             Ok(secret) => secret,
             Err(error) => {
+                let detail = crate::hosts::format_vault_error(lang, &error);
                 job.status = JobStatus::Failed;
                 job.detail = match lang {
-                    Lang::Zh => format!("读取已保存密码失败：{error:#}"),
-                    Lang::En => format!("Failed to load saved password: {error:#}"),
+                    Lang::Zh => format!("读取已保存密码失败：{detail}"),
+                    Lang::En => format!("Failed to load saved password: {detail}"),
                 };
                 self.files.status = match lang {
-                    Lang::Zh => format!("{operation} 失败：{error:#}"),
-                    Lang::En => format!("{operation} failed: {error:#}"),
+                    Lang::Zh => format!("{operation} 失败：{detail}"),
+                    Lang::En => format!("{operation} failed: {detail}"),
                 };
                 self.record(Some(host.id), "sftp", &operation, "failed");
                 self.pump_queue(cx);
@@ -2297,7 +2298,32 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
 
-        let store = Store::memory().unwrap();
+        let store = {
+            let store = Store::memory().unwrap();
+            #[cfg(not(windows))]
+            let store = {
+                use std::sync::{Arc, Mutex};
+                use workspace_store::{KeyLookup, MasterKey, MasterKeyProvider};
+                #[derive(Default)]
+                struct TestKeyring(Mutex<Option<MasterKey>>);
+                impl MasterKeyProvider for TestKeyring {
+                    fn load_key(&self) -> anyhow::Result<KeyLookup> {
+                        Ok(self
+                            .0
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .map_or(KeyLookup::NotFound, KeyLookup::Found))
+                    }
+                    fn store_key(&self, key: &MasterKey) -> anyhow::Result<()> {
+                        *self.0.lock().unwrap() = Some(key.clone());
+                        Ok(())
+                    }
+                }
+                store.with_key_provider(Arc::new(TestKeyring::default()))
+            };
+            store
+        };
         assert!(load_host_askpass(&store, "host-1").unwrap().is_none());
         store.save_host_password("host-1", "s3cr3t").unwrap();
         let secret = load_host_askpass(&store, "host-1").unwrap().unwrap();

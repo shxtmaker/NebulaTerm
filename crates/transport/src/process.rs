@@ -25,11 +25,15 @@ pub(crate) fn batch_command(program: &str) -> Command {
 pub(crate) fn batch_command_with_askpass(
     program: &str,
     askpass: Option<&AskpassSecret>,
+    expected_host: Option<&str>,
 ) -> Result<(Command, Option<AskpassSession>)> {
     let mut command = batch_command(program);
     let session = match askpass {
         Some(secret) => {
-            let session = AskpassSession::start(secret)?;
+            let session = match expected_host {
+                Some(host) => AskpassSession::start_for_host(secret, host)?,
+                None => AskpassSession::start(secret)?,
+            };
             session.apply_to_command(&mut command);
             Some(session)
         }

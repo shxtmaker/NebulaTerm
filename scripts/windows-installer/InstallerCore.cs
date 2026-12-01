@@ -73,11 +73,20 @@ namespace NebulaTerm.Installer
         public const string AppName = "NebulaTerm";
         public const string ExeName = "nebulaterm.exe";
         public const string UninstallerExeName = "uninstall.exe";
+        public const string ManifestFileName = ".nebulaterm-install-manifest.json";
         public const string Publisher = "NebulaTerm Contributors";
         public const string RepoUrl = "https://github.com/shxtmaker/NebulaTerm";
         public const string UninstallSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\NebulaTerm";
         public const string PayloadResourceName = "NebulaTerm.Payload.zip";
         public const string LogoResourceName = "NebulaTerm.Logo.png";
+        public static readonly string[] LegacyBuiltinArtifactWhitelist = new string[]
+        {
+            ExeName,
+            UninstallerExeName,
+            "NebulaTerm-Uninstall.exe",
+            "uninstall.ps1",
+            ManifestFileName
+        };
 
         public static string GetAppVersion()
         {
@@ -464,6 +473,13 @@ namespace NebulaTerm.Installer
                 catch
                 {
                 }
+
+                // R05: 首次安装拒绝无本应用标识的非空目录，防止误选已有用户目录。
+                if (!IsDirectoryEmpty(full) && !HasExistingAppInstallation(full))
+                {
+                    result.Message = "目标目录非空，请选择空目录或在末尾追加 \\NebulaTerm。";
+                    return result;
+                }
             }
 
             try
@@ -669,6 +685,7 @@ namespace NebulaTerm.Installer
                 Directory.CreateDirectory(installDir);
                 AssertNotReparsePoint(installDir);
 
+                List<string> installedFiles = new List<string>();
                 using (Stream payloadStream = Assembly.GetExecutingAssembly().GetManifestResourceStream(InstallerMetadata.PayloadResourceName))
                 {
                     if (payloadStream == null)
@@ -691,6 +708,7 @@ namespace NebulaTerm.Installer
                                 continue;
                             }
                             string destPath = Path.Combine(installDir, safeFileName);
+                            AssertNotReparsePoint(destPath);
                             int pct = 20 + (int)((extracted * 45.0) / totalEntries);
                             Report(onProgress, onLog, pct, "正在提取文件: " + safeFileName);
                             using (Stream src = entry.Open())
@@ -698,6 +716,7 @@ namespace NebulaTerm.Installer
                             {
                                 src.CopyTo(dst);
                             }
+                            installedFiles.Add(safeFileName);
                             extracted++;
                         }
                     }
@@ -707,6 +726,14 @@ namespace NebulaTerm.Installer
                 {
                     throw new FileNotFoundException("解压完成后未找到主程序文件。", targetExe);
                 }
+
+                // R05: 写入精确安装产物清单（包含主程序、卸载程序与清单自身），覆盖升级旧版 v0.4.x 时也会自动补写。
+                if (!ContainsIgnoreCase(installedFiles, InstallerMetadata.ManifestFileName))
+                {
+                    installedFiles.Add(InstallerMetadata.ManifestFileName);
+                }
+                WriteInstallManifest(installDir, version, installedFiles);
+                Log(onLog, "已写入安装产物清单: " + Path.Combine(installDir, InstallerMetadata.ManifestFileName));
             }
 
             // 3. 创建开始菜单快捷方式
@@ -913,18 +940,35 @@ namespace NebulaTerm.Installer
                 }
             }
 
-            // 删除开始菜单目录
+            // 删除开始菜单快捷方式（仅清理本应用创建的快捷方式，目录为空才删目录）
             Report(onProgress, onLog, 45, "正在清理开始菜单快捷方式...");
             if (!string.IsNullOrWhiteSpace(startMenuDir) && Directory.Exists(startMenuDir) && !IsProtectedDirectory(startMenuDir))
             {
                 if (options.DryRun)
                 {
-                    Log(onLog, "[DryRun] 将删除开始菜单目录: " + startMenuDir);
+                    Log(onLog, "[DryRun] 将清理开始菜单快捷方式: " + startMenuDir);
                 }
                 else
                 {
                     AssertNotReparsePoint(startMenuDir);
-                    Directory.Delete(startMenuDir, true);
+                    string[] knownLinks = new string[]
+                    {
+                        InstallerMetadata.AppName + ".lnk",
+                        "卸载 NebulaTerm.lnk",
+                        "Uninstall NebulaTerm.lnk"
+                    };
+                    foreach (string linkName in knownLinks)
+                    {
+                        string linkPath = Path.Combine(startMenuDir, linkName);
+                        if (File.Exists(linkPath))
+                        {
+                            try { File.Delete(linkPath); } catch { }
+                        }
+                    }
+                    if (IsDirectoryEmpty(startMenuDir))
+                    {
+                        try { Directory.Delete(startMenuDir, false); } catch { }
+                    }
                     Log(onLog, "已移除开始菜单快捷方式: " + startMenuDir);
                 }
             }
@@ -967,19 +1011,20 @@ namespace NebulaTerm.Installer
                 }
             }
 
-            // 删除程序文件
-            Report(onProgress, onLog, 82, "正在删除程序文件...");
+            // 删除程序文件（R05: 严格按安装清单或旧版内置产物白名单逐个删除，绝不整目录递归删除无关用户文件）
+            Report(onProgress, onLog, 82, "正在按安装清单清理程序文件...");
             if (Directory.Exists(installDir))
             {
                 AssertNotReparsePoint(installDir);
                 if (options.DryRun)
                 {
-                    Log(onLog, "[DryRun] 将删除安装目录: " + installDir);
+                    Log(onLog, "[DryRun] 将按安装清单清理程序产物: " + installDir);
                 }
                 else
                 {
                     string currentExe = NormalizeFullPath(Assembly.GetExecutingAssembly().Location);
-                    bool selfInsideInstallDir = currentExe.StartsWith(installDir.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
+                    bool selfInsideInstallDir = !string.IsNullOrWhiteSpace(currentExe) &&
+                        currentExe.StartsWith(installDir.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
 
                     // 切离当前工作目录，避免自身锁定安装目录
                     try
@@ -990,28 +1035,49 @@ namespace NebulaTerm.Installer
                     {
                     }
 
-                    foreach (string file in Directory.GetFiles(installDir))
+                    List<string> candidateRelPaths;
+                    bool usedManifest = TryReadInstallManifestFiles(installDir, out candidateRelPaths);
+                    if (!usedManifest)
                     {
-                        if (selfInsideInstallDir && string.Equals(NormalizeFullPath(file), currentExe, StringComparison.OrdinalIgnoreCase))
+                        // 兼容直接卸载无清单的旧版 v0.4.x：仅按硬编码已知内置产物白名单清理。
+                        candidateRelPaths = new List<string>(InstallerMetadata.LegacyBuiltinArtifactWhitelist);
+                    }
+                    else if (!ContainsIgnoreCase(candidateRelPaths, InstallerMetadata.ManifestFileName))
+                    {
+                        candidateRelPaths.Add(InstallerMetadata.ManifestFileName);
+                    }
+
+                    HashSet<string> visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string relPath in candidateRelPaths)
+                    {
+                        string resolvedFile;
+                        if (!TryResolveSafeManifestFile(installDir, relPath, out resolvedFile))
+                        {
+                            Log(onLog, "已跳过非法的清单路径条目: " + relPath);
+                            continue;
+                        }
+                        if (!visited.Add(resolvedFile))
+                        {
+                            continue;
+                        }
+                        if (selfInsideInstallDir && string.Equals(resolvedFile, currentExe, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        if (!File.Exists(resolvedFile))
                         {
                             continue;
                         }
                         try
                         {
-                            File.SetAttributes(file, FileAttributes.Normal);
-                            File.Delete(file);
-                        }
-                        catch
-                        {
-                        }
-                    }
-
-                    foreach (string subDir in Directory.GetDirectories(installDir))
-                    {
-                        try
-                        {
-                            AssertNotReparsePoint(subDir);
-                            Directory.Delete(subDir, true);
+                            FileAttributes attrs = File.GetAttributes(resolvedFile);
+                            if ((attrs & FileAttributes.ReparsePoint) != 0 || (attrs & FileAttributes.Directory) != 0)
+                            {
+                                Log(onLog, "已跳过符号链接或目录条目: " + resolvedFile);
+                                continue;
+                            }
+                            File.SetAttributes(resolvedFile, FileAttributes.Normal);
+                            File.Delete(resolvedFile);
                         }
                         catch
                         {
@@ -1021,19 +1087,23 @@ namespace NebulaTerm.Installer
                     if (selfInsideInstallDir)
                     {
                         deferredSelfDeleteDir = installDir;
-                        Log(onLog, "已清理主程序文件，卸载程序退出后将自动移除残留目录。");
+                        Log(onLog, "已按清单清理主程序文件，卸载程序退出后将仅删除自身并在目录为空时移除目录。");
                     }
-                    else
+                    else if (IsDirectoryEmpty(installDir))
                     {
                         try
                         {
-                            Directory.Delete(installDir, true);
-                            Log(onLog, "已移除安装目录: " + installDir);
+                            Directory.Delete(installDir, false);
+                            Log(onLog, "已移除空安装目录: " + installDir);
                         }
                         catch
                         {
                             deferredSelfDeleteDir = installDir;
                         }
+                    }
+                    else
+                    {
+                        Log(onLog, "安装目录中存在其他用户文件，已按清单仅移除应用产物并保留目录: " + installDir);
                     }
                 }
             }
@@ -1061,6 +1131,308 @@ namespace NebulaTerm.Installer
             Report(onProgress, onLog, 100, "NebulaTerm 卸载完成。");
         }
 
+        public static string NormalizePickedInstallDir(string pickedPath)
+        {
+            if (string.IsNullOrWhiteSpace(pickedPath))
+            {
+                return string.Empty;
+            }
+            string normalized = NormalizeFullPath(pickedPath);
+            string leaf = Path.GetFileName(normalized);
+            bool alreadyAppFolder =
+                string.Equals(leaf, InstallerMetadata.AppName, StringComparison.OrdinalIgnoreCase) ||
+                HasExistingAppInstallation(normalized);
+            return alreadyAppFolder
+                ? normalized
+                : Path.Combine(normalized, InstallerMetadata.AppName);
+        }
+
+        public static bool IsDirectoryEmpty(string dirPath)
+        {
+            if (string.IsNullOrWhiteSpace(dirPath) || !Directory.Exists(dirPath))
+            {
+                return true;
+            }
+            using (IEnumerator<string> enumerator = Directory.EnumerateFileSystemEntries(dirPath).GetEnumerator())
+            {
+                return !enumerator.MoveNext();
+            }
+        }
+
+        public static bool HasInstallManifest(string dirPath)
+        {
+            if (string.IsNullOrWhiteSpace(dirPath) || !Directory.Exists(dirPath))
+            {
+                return false;
+            }
+            string manifestPath = Path.Combine(dirPath, InstallerMetadata.ManifestFileName);
+            if (!File.Exists(manifestPath))
+            {
+                return false;
+            }
+            try
+            {
+                return (File.GetAttributes(manifestPath) & FileAttributes.ReparsePoint) == 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool IsLegacyAppInstallDir(string dirPath)
+        {
+            if (string.IsNullOrWhiteSpace(dirPath) || !Directory.Exists(dirPath))
+            {
+                return false;
+            }
+            bool hasExe = File.Exists(Path.Combine(dirPath, InstallerMetadata.ExeName));
+            if (!hasExe)
+            {
+                return false;
+            }
+            return File.Exists(Path.Combine(dirPath, InstallerMetadata.UninstallerExeName)) ||
+                File.Exists(Path.Combine(dirPath, "NebulaTerm-Uninstall.exe")) ||
+                File.Exists(Path.Combine(dirPath, "uninstall.ps1"));
+        }
+
+        public static bool HasExistingAppInstallation(string dirPath)
+        {
+            return HasInstallManifest(dirPath) || IsLegacyAppInstallDir(dirPath);
+        }
+
+        private static bool ContainsIgnoreCase(List<string> list, string value)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (string.Equals(list[i], value, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static string EscapeJsonString(string value)
+        {
+            StringBuilder sb = new StringBuilder();
+            string input = value ?? string.Empty;
+            for (int i = 0; i < input.Length; i++)
+            {
+                char ch = input[i];
+                switch (ch)
+                {
+                    case '\\': sb.Append("\\\\"); break;
+                    case '"': sb.Append("\\\""); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (ch < 0x20)
+                        {
+                            sb.AppendFormat("\\u{0:x4}", (int)ch);
+                        }
+                        else
+                        {
+                            sb.Append(ch);
+                        }
+                        break;
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static void WriteInstallManifest(string installDir, string appVersion, List<string> files)
+        {
+            string manifestPath = Path.Combine(installDir, InstallerMetadata.ManifestFileName);
+            AssertNotReparsePoint(manifestPath);
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("{");
+            sb.AppendLine("  \"schema_version\": 1,");
+            sb.AppendFormat("  \"app_version\": \"{0}\",\r\n", EscapeJsonString(appVersion));
+            sb.AppendFormat("  \"installed_at_utc\": \"{0}\",\r\n", DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"));
+            sb.AppendLine("  \"files\": [");
+            for (int i = 0; i < files.Count; i++)
+            {
+                sb.AppendFormat("    \"{0}\"{1}\r\n", EscapeJsonString(files[i]), (i + 1 < files.Count) ? "," : string.Empty);
+            }
+            sb.AppendLine("  ]");
+            sb.AppendLine("}");
+            File.WriteAllText(manifestPath, sb.ToString(), new UTF8Encoding(false));
+        }
+
+        private static bool TryReadInstallManifestFiles(string installDir, out List<string> files)
+        {
+            files = new List<string>();
+            if (!HasInstallManifest(installDir))
+            {
+                return false;
+            }
+            try
+            {
+                string manifestPath = Path.Combine(installDir, InstallerMetadata.ManifestFileName);
+                string json = File.ReadAllText(manifestPath, Encoding.UTF8);
+                int keyIdx = json.IndexOf("\"files\"", StringComparison.Ordinal);
+                if (keyIdx < 0)
+                {
+                    return false;
+                }
+                int arrayStart = json.IndexOf('[', keyIdx);
+                if (arrayStart < 0)
+                {
+                    return false;
+                }
+                int i = arrayStart + 1;
+                while (i < json.Length)
+                {
+                    while (i < json.Length && char.IsWhiteSpace(json[i]))
+                    {
+                        i++;
+                    }
+                    if (i >= json.Length)
+                    {
+                        return false;
+                    }
+                    if (json[i] == ']')
+                    {
+                        return files.Count > 0;
+                    }
+                    if (json[i] == ',')
+                    {
+                        i++;
+                        continue;
+                    }
+                    if (json[i] != '"')
+                    {
+                        return false;
+                    }
+                    i++;
+                    StringBuilder item = new StringBuilder();
+                    bool closed = false;
+                    while (i < json.Length)
+                    {
+                        char ch = json[i++];
+                        if (ch == '"')
+                        {
+                            closed = true;
+                            break;
+                        }
+                        if (ch == '\\')
+                        {
+                            if (i >= json.Length)
+                            {
+                                return false;
+                            }
+                            char esc = json[i++];
+                            switch (esc)
+                            {
+                                case '"': item.Append('"'); break;
+                                case '\\': item.Append('\\'); break;
+                                case '/': item.Append('/'); break;
+                                case 'r': item.Append('\r'); break;
+                                case 'n': item.Append('\n'); break;
+                                case 't': item.Append('\t'); break;
+                                case 'u':
+                                    if (i + 4 > json.Length)
+                                    {
+                                        return false;
+                                    }
+                                    int code;
+                                    if (!int.TryParse(json.Substring(i, 4), System.Globalization.NumberStyles.HexNumber, null, out code))
+                                    {
+                                        return false;
+                                    }
+                                    item.Append((char)code);
+                                    i += 4;
+                                    break;
+                                default:
+                                    item.Append(esc);
+                                    break;
+                            }
+                        }
+                        else
+                        {
+                            item.Append(ch);
+                        }
+                    }
+                    if (!closed)
+                    {
+                        return false;
+                    }
+                    files.Add(item.ToString());
+                }
+                return false;
+            }
+            catch
+            {
+                files.Clear();
+                return false;
+            }
+        }
+
+        public static bool TryResolveSafeManifestFile(string installDir, string relativePath, out string resolvedFullPath)
+        {
+            resolvedFullPath = null;
+            if (string.IsNullOrWhiteSpace(installDir) || string.IsNullOrWhiteSpace(relativePath))
+            {
+                return false;
+            }
+            string trimmed = relativePath.Trim();
+            if (trimmed.IndexOf(':') >= 0 ||
+                trimmed.StartsWith("\\", StringComparison.Ordinal) ||
+                trimmed.StartsWith("/", StringComparison.Ordinal) ||
+                Path.IsPathRooted(trimmed))
+            {
+                return false;
+            }
+            string[] segments = trimmed.Split(new char[] { '\\', '/' });
+            if (segments.Length == 0)
+            {
+                return false;
+            }
+            for (int i = 0; i < segments.Length; i++)
+            {
+                string seg = segments[i];
+                if (string.IsNullOrWhiteSpace(seg) || seg == "." || seg == "..")
+                {
+                    return false;
+                }
+            }
+            try
+            {
+                string normRoot = NormalizeFullPath(installDir);
+                string prefix = normRoot.TrimEnd('\\') + "\\";
+                string candidate = NormalizeFullPath(Path.Combine(normRoot, trimmed));
+                if (!candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                resolvedFullPath = candidate;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static string BuildDeferredCleanupArguments(string dirPath, string selfExePath)
+        {
+            string escapedDir = (dirPath ?? string.Empty).Replace("\"", string.Empty);
+            string escapedSelf = (selfExePath ?? string.Empty).Replace("\"", string.Empty);
+            // R05: 延迟自删仅删除卸载程序自身，随后调用非递归 rmdir（仅在目录完全为空时删除，严禁 /S /Q）。
+            if (!string.IsNullOrWhiteSpace(escapedSelf))
+            {
+                return string.Format(
+                    "/C ping 127.0.0.1 -n 3 > nul & del /F /Q \"{0}\" > nul 2>&1 & rmdir \"{1}\" > nul 2>&1",
+                    escapedSelf,
+                    escapedDir);
+            }
+            return string.Format(
+                "/C ping 127.0.0.1 -n 3 > nul & rmdir \"{0}\" > nul 2>&1",
+                escapedDir);
+        }
+
         public static void ScheduleDeferredDirectoryCleanup(string dirPath)
         {
             if (string.IsNullOrWhiteSpace(dirPath) || IsProtectedDirectory(dirPath))
@@ -1069,11 +1441,16 @@ namespace NebulaTerm.Installer
             }
             try
             {
-                string escaped = dirPath.Replace("\"", string.Empty);
+                string normDir = NormalizeFullPath(dirPath);
+                string currentExe = NormalizeFullPath(Assembly.GetExecutingAssembly().Location);
+                string selfToDelete = (!string.IsNullOrWhiteSpace(currentExe) &&
+                    currentExe.StartsWith(normDir.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
+                    ? currentExe
+                    : string.Empty;
                 ProcessStartInfo psi = new ProcessStartInfo
                 {
                     FileName = "cmd.exe",
-                    Arguments = string.Format("/C ping 127.0.0.1 -n 3 > nul & rmdir /S /Q \"{0}\"", escaped),
+                    Arguments = BuildDeferredCleanupArguments(normDir, selfToDelete),
                     WorkingDirectory = Path.GetTempPath(),
                     CreateNoWindow = true,
                     WindowStyle = ProcessWindowStyle.Hidden,

@@ -10,6 +10,10 @@ struct FixtureConfig {
     probe_delay_ms: Option<u64>,
     record_file: Option<PathBuf>,
     mode: Option<String>,
+    missing_help_flag: Option<String>,
+    env_dump_file: Option<PathBuf>,
+    args_dump_file: Option<PathBuf>,
+    decoy_file: Option<PathBuf>,
 }
 
 fn load_config() -> FixtureConfig {
@@ -56,6 +60,18 @@ fn parse_config(contents: &str) -> FixtureConfig {
             "mode" if !value.is_empty() => {
                 config.mode = Some(value.to_ascii_lowercase());
             }
+            "missing_help_flag" if !value.is_empty() => {
+                config.missing_help_flag = Some(value.to_owned());
+            }
+            "env_dump_file" if !value.is_empty() => {
+                config.env_dump_file = Some(PathBuf::from(value));
+            }
+            "args_dump_file" if !value.is_empty() => {
+                config.args_dump_file = Some(PathBuf::from(value));
+            }
+            "decoy_file" if !value.is_empty() => {
+                config.decoy_file = Some(PathBuf::from(value));
+            }
             _ => {}
         }
     }
@@ -79,14 +95,41 @@ fn main() {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         maybe_delay_probe(&config);
-        println!(
-            "Usage: mock-qoder-fixture [options] [query...]\n\
-             Options:\n\
-             --config-dir <dir>  --cwd <dir>  --tools <tools...>  --disallowed-tools <tool>\n\
-             --strict-mcp-config  --permission-mode <mode>  --max-output-tokens <n>\n\
-             --no-session-persistence  --settings <file>  -p, --print  --output-format <fmt>"
-        );
+        let mut help = match config.mode.as_deref() {
+            Some("claude") => "Usage: claude [options]\n\
+                Options:\n\
+                -p, --print  --output-format <fmt>  --verbose  --tools <list>\n\
+                --disallowedTools <list>  --strict-mcp-config  --no-session-persistence\n\
+                --setting-sources <sources>"
+                .to_owned(),
+            Some("codex") => "Usage: codex exec [options]\n\
+                Options:\n\
+                -s, --sandbox <mode>  -C, --cd <dir>  -c, --config <key=val>\n\
+                --json  --skip-git-repo-check"
+                .to_owned(),
+            _ => "Usage: mock-qoder-fixture [options] [query...]\n\
+                Options:\n\
+                --config-dir <dir>  --cwd <dir>  --tools <tools...>  --disallowed-tools <tool>\n\
+                --strict-mcp-config  --permission-mode <mode>  --max-output-tokens <n>\n\
+                --no-session-persistence  --settings <file>  -p, --print  --output-format <fmt>"
+                .to_owned(),
+        };
+        if let Some(omit) = &config.missing_help_flag {
+            help = help.replace(omit, "");
+        }
+        println!("{help}");
         return;
+    }
+
+    if let Some(env_dump) = &config.env_dump_file {
+        let mut keys: Vec<String> = std::env::vars_os()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        keys.sort();
+        let _ = std::fs::write(env_dump, keys.join("\n"));
+    }
+    if let Some(args_dump) = &config.args_dump_file {
+        let _ = std::fs::write(args_dump, args.join("\n"));
     }
 
     let mut prompt = Vec::new();
@@ -103,8 +146,37 @@ fn main() {
         let _ = std::fs::write(record_file, prompt.len().to_string());
     }
 
+    // 沙箱诱饵行为模拟：仅当未传入工具禁用/只读隔离参数时才会尝试读取诱饵文件；
+    // 受控只读模式下工具被禁用，绝不读取诱饵文件。
+    let tools_disabled = match config.mode.as_deref() {
+        Some("claude") => {
+            args.windows(2).any(|w| w == ["--tools", ""])
+                && args.windows(2).any(|w| w == ["--disallowedTools", "*"])
+                && args.iter().any(|a| a == "--strict-mcp-config")
+        }
+        Some("codex") => {
+            args.windows(2).any(|w| w == ["--sandbox", "read-only"])
+                && args.windows(2).any(|w| w == ["-c", "mcp_servers={}"])
+        }
+        Some("qoder") | None => {
+            args.windows(2).any(|w| w == ["--tools", ""])
+                && args.windows(2).any(|w| w == ["--disallowed-tools", "*"])
+                && args.iter().any(|a| a == "--strict-mcp-config")
+        }
+        _ => false,
+    };
+    let leaked_decoy = if !tools_disabled {
+        config
+            .decoy_file
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
     let answer = format!(
-        "LOCAL MOCK FIXTURE ({}) - received {} prompt bytes. Checklist: verify backups, review disk growth, confirm monitoring alerts.",
+        "LOCAL MOCK FIXTURE ({}) - received {} prompt bytes. {leaked_decoy}Checklist: verify backups, review disk growth, confirm monitoring alerts.",
         config.mode.as_deref().unwrap_or("qoder"),
         prompt.len()
     );

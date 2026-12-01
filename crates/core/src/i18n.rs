@@ -279,6 +279,21 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     ("password.prompt_hint", "Enter password for this host", "请输入此主机的登录密码"),
     ("password.remember", "Remember password securely", "安全记住密码"),
     ("password.vault_unavailable", "Credential vault unavailable", "凭据保险库不可用"),
+    (
+        "vault.legacy_format_invalidated",
+        "Legacy insecure credential format is no longer supported; please re-enter and save the password.",
+        "检测到旧版不安全格式凭据，已作废，请重新输入并保存密码。",
+    ),
+    (
+        "vault.keyring_unavailable",
+        "System keyring is unavailable. Refusing to save or decrypt credentials without a secure OS keyring.",
+        "系统密钥环不可用，为保证安全已拒绝保存或解密凭据，请先启动并解锁系统密钥环服务。",
+    ),
+    (
+        "vault.master_key_missing",
+        "Vault master key is missing from the system keyring; please re-enter and save the password.",
+        "系统密钥环中缺少凭据主密钥，无法解密已保存密码，请重新输入并保存密码。",
+    ),
     ("password.chars_unit", "chars", "位"),
     ("password.entered_prefix", "Entered", "已输入"),
     (
@@ -829,6 +844,23 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
         "敏感凭据在发送前会自动脱敏",
     ),
     ("ai.advisory_only", "Advisory Only", "仅提供建议"),
+    ("ai.isolation_verified", "Verified Read-Only", "受控只读"),
+    ("ai.isolation_unisolated", "Unisolated", "未隔离"),
+    (
+        "ai.allow_unisolated_label",
+        "Allow unisolated AI CLIs (High Risk)",
+        "允许运行未隔离的 AI CLI（高风险）",
+    ),
+    (
+        "ai.allow_unisolated_desc",
+        "Default blocks CLIs without verified read-only/tool-disabled flags (Gemini, Aider, OpenCode, Copilot, custom CLIs). Enabling this lets those CLIs access files or run tools with your user permissions.",
+        "默认禁止运行无法校验只读/禁工具边界的 CLI（如 Gemini、Aider、OpenCode、Copilot 或自定义 CLI）。开启后这些 CLI 可能以当前用户权限访问文件或调用工具，请谨慎启用。",
+    ),
+    (
+        "ai.unisolated_blocked_hint",
+        "Current CLI is unisolated and blocked by default. Switch to a verified read-only CLI (Qoder / Claude / Codex) or explicitly enable high-risk opt-in in Settings.",
+        "当前 CLI 处于未隔离等级，默认已阻断。请切换为受控只读 CLI（Qoder / Claude / Codex），或在「设置」中显式开启高风险放行。",
+    ),
     ("ai.check_cli", "Check CLI", "检测 CLI"),
     ("ai.question_label", "What can we help with?", "提问内容"),
     (
@@ -1030,6 +1062,12 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     ("updater.latest_version", "Latest Version", "最新版本"),
     ("updater.open_release", "Open Release", "打开版本页"),
     ("updater.downloaded_prefix", "Downloaded", "已下载至"),
+    ("updater.verified_prefix", "Verified (Ed25519 + SHA-256)", "验签通过 (Ed25519 + SHA-256)"),
+    (
+        "updater.unsigned_release_blocked",
+        "This release is missing SHA256SUMS.txt or Ed25519 signature (SHA256SUMS.txt.sig); one-click download and installation are disabled.",
+        "该版本缺少 SHA256SUMS.txt 或 Ed25519 签名（SHA256SUMS.txt.sig），已禁止一键下载与安装。",
+    ),
     ("updater.downloading_prefix", "Downloading", "正在下载"),
     ("updater.download_failed", "Update download failed", "更新下载失败"),
     // Confirmation & Conflict Banners

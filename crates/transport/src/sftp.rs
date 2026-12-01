@@ -1,11 +1,12 @@
-use crate::args::{Mode, connection_args_with_options, jump_policy_with_askpass};
+use crate::args::{Mode, connection_args_with_proxy, jump_policy_with_askpass};
 use crate::askpass::AskpassSecret;
+use crate::jump_proxy::JumpProxySetup;
 use crate::process::{Capture, OwnedChild, batch_command_with_askpass};
 use anyhow::{Context, Result, bail, ensure};
 use core_model::Host;
-use std::collections::HashSet;
-use std::io::Write;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,13 +14,25 @@ use std::time::{Duration, Instant};
 const DEFAULT_METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_MAX_TRANSFER_DURATION: Duration = Duration::from_secs(6 * 60 * 60);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LISTING_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TREE_DEPTH: usize = 64;
+const MAX_TREE_ENTRIES: usize = 20_000;
+const TRANSFER_BATCH_SIZE: usize = 32;
+const DIR_BATCH_SIZE: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteEntry {
     pub name: String,
     pub is_dir: bool,
     pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DetailedRemoteEntry {
+    entry: RemoteEntry,
+    is_symlink: bool,
+    is_regular: bool,
 }
 
 /// Blocking OpenSSH SFTP batch client (key/agent or ephemeral askpass).
@@ -159,9 +172,17 @@ impl SftpClient {
     /// Symlinks are not followed to infer is_dir. Ambiguous escaped/control or
     /// truncated names and non-UTF-8 output are rejected, not guessed.
     pub fn list(&self, remote: &str) -> Result<Vec<RemoteEntry>> {
+        Ok(self
+            .list_detailed(remote)?
+            .into_iter()
+            .map(|item| item.entry)
+            .collect())
+    }
+
+    fn list_detailed(&self, remote: &str) -> Result<Vec<DetailedRemoteEntry>> {
         let cd = format!("cd {}", remote_operand(remote, false)?);
         let bytes = self.run_metadata(&[cd, "ls -lan".into()])?;
-        parse_listing(std::str::from_utf8(&bytes).context("SFTP listing is not UTF-8")?)
+        parse_detailed_listing(std::str::from_utf8(&bytes).context("SFTP listing is not UTF-8")?)
     }
 
     /// Transfers one literal file; does not recursively download directories.
@@ -174,19 +195,11 @@ impl SftpClient {
             "Download destination must be a file path, not a directory"
         );
         let dest = std::path::absolute(local).context("Resolve local SFTP path")?;
-        ensure!(
-            !dest.is_dir(),
-            "Download destination is a directory: {}",
-            dest.display()
-        );
+        validate_local_file_destination(&dest)?;
         let parent = dest
             .parent()
             .context("Download destination has no parent directory")?;
-        ensure!(
-            parent.is_dir(),
-            "Download destination parent directory does not exist: {}",
-            parent.display()
-        );
+        validate_local_safe_dir(parent)?;
         if self.is_cancelled() {
             bail!("SFTP operation cancelled");
         }
@@ -209,6 +222,7 @@ impl SftpClient {
             let _ = temp_path.close();
             bail!("SFTP operation cancelled");
         }
+        validate_local_file_destination(&dest)?;
         temp_path.persist(&dest).map_err(|err| {
             let error = err.error;
             let _ = err.path.close();
@@ -217,61 +231,412 @@ impl SftpClient {
         Ok(())
     }
 
+    /// 单文件失败安全上传：先上传至远端同目录 `.nebulaterm-upload-<id>.part`，
+    /// 传输完成且未取消后再安全替换目标（兼容 SFTP v3 的 `.bak` 交换与回滚）。
     pub fn upload(&self, local: &Path, remote: &str) -> Result<()> {
-        self.run_transfer(
-            &[format!(
-                "put {} {}",
-                local_operand(local, true)?,
-                remote_operand(remote, false)?
-            )],
-            None,
-        )?;
-        Ok(())
-    }
-
-    /// Recursively uploads a local directory; the remote target must not exist
-    /// yet or native sftp nests the source inside it.
-    pub fn upload_tree(&self, local: &Path, remote: &str) -> Result<()> {
-        self.run_transfer(
-            &[format!(
-                "put -r {} {}",
-                local_operand(local, true)?,
-                remote_operand(remote, false)?
-            )],
-            None,
-        )?;
-        Ok(())
-    }
-
-    /// 递归上传本地目录至远端父目录 `<remote_parent>/<dir_name>`；
-    /// 通过先 `cd` 到父目录再 `put -r <dir> "."`，避免重复上传时产生同名嵌套目录。
-    pub fn upload_dir_into(&self, local: &Path, remote_parent: &str) -> Result<()> {
         ensure!(
-            local.is_dir(),
+            local.is_file(),
+            "Local upload source is not a file: {}",
+            local.display()
+        );
+        let local_op = local_operand(local, true)?;
+        let (remote_tmp, remote_bak) = remote_temp_and_backup_paths(remote)?;
+        let tmp_op = remote_operand(&remote_tmp, false)?;
+        if self.is_cancelled() {
+            bail!("SFTP operation cancelled");
+        }
+        if let Err(error) = self.run_transfer(&[format!("put {local_op} {tmp_op}")], None) {
+            self.best_effort_remove_remotes(&[remote_tmp]);
+            return Err(error);
+        }
+        if self.is_cancelled() {
+            self.best_effort_remove_remotes(&[remote_tmp]);
+            bail!("SFTP operation cancelled");
+        }
+        self.commit_single_upload(&remote_tmp, remote, &remote_bak)
+    }
+
+    /// 递归上传本地目录至指定远端目录（弃用 `put -r`）：
+    /// 安全遍历本地目录树（拒绝符号链接/重解析点），分批通过 `.part` 临时文件上传并安全替换。
+    pub fn upload_tree(&self, local: &Path, remote: &str) -> Result<()> {
+        let (remote_parent, _) = split_remote_parent_and_name(remote)?;
+        self.upload_tree_with_parent(local, &remote_parent, remote)
+    }
+
+    /// 递归上传本地目录至远端父目录 `<remote_parent>/<dir_name>`（弃用 `put -r`）；
+    /// 校验父目录存在并逐文件通过 `.part` 临时落盘安全替换，避免重复上传嵌套或破坏旧文件。
+    pub fn upload_dir_into(&self, local: &Path, remote_parent: &str) -> Result<()> {
+        let meta = std::fs::symlink_metadata(local).with_context(|| {
+            format!(
+                "Local upload source does not exist: {}",
+                local.display()
+            )
+        })?;
+        ensure!(
+            !is_symlink_or_reparse_point(&meta),
+            "Refusing SFTP recursive upload: local source is a symlink or reparse point: {}",
+            local.display()
+        );
+        ensure!(
+            meta.is_dir(),
             "Local upload source is not a directory: {}",
             local.display()
         );
-        ensure!(
-            local.file_name().is_some(),
-            "Local upload directory must have a directory name: {}",
-            local.display()
-        );
-        let cd = format!("cd {}", remote_operand(remote_parent, false)?);
-        let put = format!("put -r {} \".\"", local_operand(local, true)?);
-        self.run_transfer(&[cd, put], None)?;
+        let dir_name = local
+            .file_name()
+            .and_then(|name| name.to_str())
+            .with_context(|| {
+                format!(
+                    "Local upload directory must have a valid UTF-8 name: {}",
+                    local.display()
+                )
+            })?;
+        validate_remote_segment(dir_name)?;
+        let _ = remote_operand(remote_parent, false)?;
+        let remote_target = join_remote_path(remote_parent, dir_name);
+        self.upload_tree_with_parent(local, remote_parent, &remote_target)
+    }
+
+    /// 递归下载远端目录至已存在的本地目录（弃用 `get -r`）：
+    /// 先通过 `list_detailed` 枚举目录树（拒绝符号链接），再分批下载至 `.part` 临时文件并原子替换。
+    pub fn download_tree(&self, remote: &str, local: &Path) -> Result<()> {
+        validate_local_safe_dir(local)?;
+        let (_, root_name) = split_remote_parent_and_name(remote)?;
+        validate_local_segment(&root_name)?;
+        if self.is_cancelled() {
+            bail!("SFTP operation cancelled");
+        }
+
+        let local_root = std::path::absolute(local)
+            .context("Resolve local SFTP directory")?
+            .join(&root_name);
+        let mut local_dirs = vec![local_root.clone()];
+        let mut file_tasks: Vec<(String, PathBuf)> = Vec::new();
+        let mut stack: Vec<(String, PathBuf, usize)> =
+            vec![(remote.to_owned(), local_root, 0)];
+        let mut total_entries: usize = 0;
+
+        while let Some((cur_remote, cur_local, depth)) = stack.pop() {
+            if self.is_cancelled() {
+                bail!("SFTP operation cancelled");
+            }
+            ensure!(
+                depth <= MAX_TREE_DEPTH,
+                "Remote SFTP directory tree exceeded maximum depth ({MAX_TREE_DEPTH}): {cur_remote}"
+            );
+            let entries = self.list_detailed(&cur_remote)?;
+            for item in entries {
+                total_entries += 1;
+                ensure!(
+                    total_entries <= MAX_TREE_ENTRIES,
+                    "Remote SFTP directory tree exceeded maximum entries ({MAX_TREE_ENTRIES})"
+                );
+                let name = &item.entry.name;
+                validate_local_segment(name)?;
+                let child_remote = join_remote_path(&cur_remote, name);
+                let child_local = cur_local.join(name);
+                if item.is_symlink {
+                    bail!("Refusing SFTP recursive download of symlink: {child_remote}");
+                }
+                if item.entry.is_dir {
+                    local_dirs.push(child_local.clone());
+                    stack.push((child_remote, child_local, depth + 1));
+                } else if item.is_regular {
+                    file_tasks.push((child_remote, child_local));
+                } else {
+                    bail!("Refusing SFTP recursive download of non-regular entry: {child_remote}");
+                }
+            }
+        }
+
+        // 先按父到子顺序校验并创建本地目录（拒绝任何符号链接/重解析点）。
+        for dir in &local_dirs {
+            ensure_local_dir_created_safely(dir)?;
+        }
+        // 预先校验所有目标文件路径非符号链接/目录。
+        for (_, dest_path) in &file_tasks {
+            validate_local_file_destination(dest_path)?;
+        }
+
+        for batch in file_tasks.chunks(TRANSFER_BATCH_SIZE) {
+            if self.is_cancelled() {
+                bail!("SFTP operation cancelled");
+            }
+            let mut staged: Vec<(tempfile::TempPath, PathBuf)> = Vec::with_capacity(batch.len());
+            let mut commands: Vec<String> = Vec::with_capacity(batch.len());
+            for (remote_file, dest_path) in batch {
+                let parent = dest_path
+                    .parent()
+                    .context("Download destination has no parent directory")?;
+                let temp_path = tempfile::Builder::new()
+                    .prefix(".qshell-download-")
+                    .suffix(".part")
+                    .tempfile_in(parent)
+                    .context("Create temporary recursive download file")?
+                    .into_temp_path();
+                let remote_op = remote_operand(remote_file, true)?;
+                let local_op = local_operand(&temp_path, false)?;
+                commands.push(format!("get {remote_op} {local_op}"));
+                staged.push((temp_path, dest_path.clone()));
+            }
+
+            let watch_file = staged.first().map(|(tmp, _)| tmp.as_ref());
+            if let Err(error) = self.run_transfer(&commands, watch_file) {
+                close_all_temp_paths(staged);
+                return Err(error);
+            }
+            if self.is_cancelled() {
+                close_all_temp_paths(staged);
+                bail!("SFTP operation cancelled");
+            }
+
+            let mut iter = staged.into_iter();
+            while let Some((temp_path, dest_path)) = iter.next() {
+                if self.is_cancelled() {
+                    let _ = temp_path.close();
+                    close_all_temp_paths(iter);
+                    bail!("SFTP operation cancelled");
+                }
+                if let Err(err) = validate_local_file_destination(&dest_path) {
+                    let _ = temp_path.close();
+                    close_all_temp_paths(iter);
+                    return Err(err);
+                }
+                if let Err(err) = temp_path.persist(&dest_path) {
+                    let error = err.error;
+                    let _ = err.path.close();
+                    close_all_temp_paths(iter);
+                    return Err(anyhow::Error::new(error).context(format!(
+                        "Replace downloaded file {}",
+                        dest_path.display()
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
-    /// Recursively downloads a remote directory into an existing local folder.
-    pub fn download_tree(&self, remote: &str, local: &Path) -> Result<()> {
-        self.run_transfer(
-            &[format!(
-                "get -r {} {}",
-                remote_operand(remote, true)?,
-                local_operand(local, false)?
-            )],
-            None,
-        )?;
+    fn upload_tree_with_parent(
+        &self,
+        local: &Path,
+        remote_parent: &str,
+        remote_root: &str,
+    ) -> Result<()> {
+        let LocalTree {
+            dirs: rel_dirs,
+            files: rel_files,
+        } = collect_local_tree(local)?;
+        if self.is_cancelled() {
+            bail!("SFTP operation cancelled");
+        }
+
+        // 先校验远端父目录存在并按父到子顺序确保全部目标目录已创建且确为目录。
+        let mut dir_commands = Vec::with_capacity(3 + rel_dirs.len() * 2);
+        dir_commands.push(format!("cd {}", remote_operand(remote_parent, false)?));
+        let root_op = remote_operand(remote_root, false)?;
+        dir_commands.push(format!("-mkdir {root_op}"));
+        dir_commands.push(format!("cd {root_op}"));
+        for rel_dir in &rel_dirs {
+            let full_dir = join_remote_path(remote_root, rel_dir);
+            let dir_op = remote_operand(&full_dir, false)?;
+            dir_commands.push(format!("-mkdir {dir_op}"));
+            dir_commands.push(format!("cd {dir_op}"));
+        }
+        for chunk in dir_commands.chunks(DIR_BATCH_SIZE) {
+            if self.is_cancelled() {
+                bail!("SFTP operation cancelled");
+            }
+            self.run_metadata(chunk)?;
+        }
+
+        for batch in rel_files.chunks(TRANSFER_BATCH_SIZE) {
+            if self.is_cancelled() {
+                bail!("SFTP operation cancelled");
+            }
+            let mut staged = Vec::with_capacity(batch.len());
+            let mut put_commands = Vec::with_capacity(batch.len());
+            for (local_file, rel_posix) in batch {
+                let remote_target = join_remote_path(remote_root, rel_posix);
+                let (remote_tmp, remote_bak) = remote_temp_and_backup_paths(&remote_target)?;
+                let local_op = local_operand(local_file, true)?;
+                let tmp_op = remote_operand(&remote_tmp, false)?;
+                put_commands.push(format!("put {local_op} {tmp_op}"));
+                staged.push((remote_target, remote_tmp, remote_bak));
+            }
+
+            let all_tmps: Vec<String> = staged.iter().map(|(_, tmp, _)| tmp.clone()).collect();
+            if let Err(error) = self.run_transfer(&put_commands, None) {
+                self.best_effort_remove_remotes(&all_tmps);
+                return Err(error);
+            }
+            if self.is_cancelled() {
+                self.best_effort_remove_remotes(&all_tmps);
+                bail!("SFTP operation cancelled");
+            }
+
+            self.commit_upload_batch(&staged)?;
+        }
+        Ok(())
+    }
+
+    fn cleanup_client(&self) -> Self {
+        let mut client = self.clone();
+        client.cancel = None;
+        client.metadata_timeout = client.metadata_timeout.min(CLEANUP_TIMEOUT);
+        client
+    }
+
+    fn best_effort_remove_remotes(&self, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        let commands: Vec<String> = paths
+            .iter()
+            .filter_map(|path| remote_operand(path, true).ok().map(|op| format!("-rm {op}")))
+            .collect();
+        let cleanup = self.cleanup_client();
+        for chunk in commands.chunks(DIR_BATCH_SIZE) {
+            let _ = cleanup.run_metadata(chunk);
+        }
+    }
+
+    fn commit_single_upload(
+        &self,
+        remote_tmp: &str,
+        remote_target: &str,
+        remote_bak: &str,
+    ) -> Result<()> {
+        let commit_client = self.cleanup_client();
+        let tmp_op = remote_operand(remote_tmp, false)?;
+        let target_op = remote_operand(remote_target, false)?;
+        let bak_op = remote_operand(remote_bak, false)?;
+        let tmp_rm_op = remote_operand(remote_tmp, true)?;
+        let bak_rm_op = remote_operand(remote_bak, true)?;
+
+        // 优先尝试直接原子 rename（目标不存在或服务端支持覆盖 rename 时一次完成）。
+        let direct_err = match commit_client.run_metadata(&[format!("rename {tmp_op} {target_op}")])
+        {
+            Ok(_) => return Ok(()),
+            Err(err) => err,
+        };
+
+        // 严禁把既有远端目录重命名为备份文件。
+        if commit_client
+            .run_metadata(&[format!("cd {target_op}")])
+            .is_ok()
+        {
+            let _ = commit_client.run_metadata(&[format!("-rm {tmp_rm_op}")]);
+            bail!("Cannot overwrite remote directory with file: {remote_target}");
+        }
+
+        // SFTP v3 不支持覆盖 rename 时：执行 backup-swap 并在第二步失败时回滚原文件。
+        let swap_cmds = vec![
+            format!("rename {target_op} {bak_op}"),
+            format!("rename {tmp_op} {target_op}"),
+            format!("-rm {bak_rm_op}"),
+        ];
+        if let Err(swap_err) = commit_client.run_metadata(&swap_cmds) {
+            let _ = commit_client.run_metadata(&[
+                format!("-rename {bak_op} {target_op}"),
+                format!("-rm {tmp_rm_op}"),
+            ]);
+            return Err(swap_err).with_context(|| {
+                format!(
+                    "Failed to replace remote file {remote_target} safely (initial rename failed: {direct_err:#})"
+                )
+            });
+        }
+        Ok(())
+    }
+
+    fn commit_upload_batch(&self, staged: &[(String, String, String)]) -> Result<()> {
+        if staged.is_empty() {
+            return Ok(());
+        }
+        // 预先检查各父目录现有条目，避免把远端目录误当作文件做 backup-swap，同时可单会话批量提交。
+        let mut dir_entries: HashMap<String, HashMap<String, bool>> = HashMap::new();
+        let mut all_listed = true;
+        for (target, _, _) in staged {
+            let (parent, _) = split_remote_parent_and_name(target)?;
+            if dir_entries.contains_key(&parent) {
+                continue;
+            }
+            match self.list_detailed(&parent) {
+                Ok(items) => {
+                    let map = items
+                        .into_iter()
+                        .map(|item| (item.entry.name, item.entry.is_dir))
+                        .collect();
+                    dir_entries.insert(parent, map);
+                }
+                Err(_) => {
+                    all_listed = false;
+                    break;
+                }
+            }
+        }
+
+        if !all_listed {
+            for (index, (target, tmp, bak)) in staged.iter().enumerate() {
+                if self.is_cancelled() {
+                    let remaining: Vec<String> = staged[index..]
+                        .iter()
+                        .map(|(_, t, _)| t.clone())
+                        .collect();
+                    self.best_effort_remove_remotes(&remaining);
+                    bail!("SFTP operation cancelled");
+                }
+                if let Err(err) = self.commit_single_upload(tmp, target, bak) {
+                    let remaining: Vec<String> = staged[index + 1..]
+                        .iter()
+                        .map(|(_, t, _)| t.clone())
+                        .collect();
+                    self.best_effort_remove_remotes(&remaining);
+                    return Err(err);
+                }
+            }
+            return Ok(());
+        }
+
+        let all_tmps: Vec<String> = staged.iter().map(|(_, tmp, _)| tmp.clone()).collect();
+        let mut commit_cmds = Vec::with_capacity(staged.len() * 3);
+        let mut rollback_cmds = Vec::with_capacity(staged.len() * 2);
+
+        for (target, tmp, bak) in staged {
+            let (parent, name) = split_remote_parent_and_name(target)?;
+            let existing_is_dir = dir_entries
+                .get(&parent)
+                .and_then(|map| map.get(&name))
+                .copied();
+            if existing_is_dir == Some(true) {
+                self.best_effort_remove_remotes(&all_tmps);
+                bail!("Cannot overwrite remote directory with file: {target}");
+            }
+            let tmp_op = remote_operand(tmp, false)?;
+            let target_op = remote_operand(target, false)?;
+            let tmp_rm_op = remote_operand(tmp, true)?;
+            if existing_is_dir == Some(false) {
+                let bak_op = remote_operand(bak, false)?;
+                let bak_rm_op = remote_operand(bak, true)?;
+                commit_cmds.push(format!("rename {target_op} {bak_op}"));
+                commit_cmds.push(format!("rename {tmp_op} {target_op}"));
+                commit_cmds.push(format!("-rm {bak_rm_op}"));
+                rollback_cmds.push(format!("-rename {bak_op} {target_op}"));
+            } else {
+                commit_cmds.push(format!("rename {tmp_op} {target_op}"));
+            }
+            rollback_cmds.push(format!("-rm {tmp_rm_op}"));
+        }
+
+        if self.is_cancelled() {
+            self.best_effort_remove_remotes(&all_tmps);
+            bail!("SFTP operation cancelled");
+        }
+        let commit_client = self.cleanup_client();
+        if let Err(err) = commit_client.run_metadata(&commit_cmds) {
+            let _ = commit_client.run_metadata(&rollback_cmds);
+            return Err(err).context("Commit staged SFTP upload batch safely");
+        }
         Ok(())
     }
 
@@ -388,22 +753,32 @@ impl SftpClient {
             // OpenSSH has an 8192-byte parser buffer and may expand quoted
             // glob escapes internally. Bound both input and expansion safely.
             ensure!(command.len() <= 4000, "SFTP command/path is too long");
-            batch.push('@'); // suppress batch command echoes, not errors
+            if !command.starts_with('-') {
+                batch.push('@'); // suppress batch command echoes, not errors
+            }
             batch.push_str(command);
             batch.push('\n');
         }
         let askpass_enabled = self.askpass.is_some();
         let _policy =
             jump_policy_with_askpass(&self.host, Mode::Sftp, &self.options, askpass_enabled)?;
-        let mut args = connection_args_with_options(
+        let _jump_proxy =
+            JumpProxySetup::prepare(&self.host, Mode::Sftp, &self.options, askpass_enabled)?;
+        let mut args = connection_args_with_proxy(
             &self.host,
             Mode::Sftp,
             _policy.as_deref(),
             askpass_enabled,
+            _jump_proxy
+                .as_ref()
+                .map(JumpProxySetup::proxy_command_option),
         )?;
         self.options.apply(&mut args)?;
         let (mut command, _askpass_session) =
-            batch_command_with_askpass("sftp", self.askpass.as_ref())?;
+            batch_command_with_askpass("sftp", self.askpass.as_ref(), Some(&self.host.address))?;
+        if let Some(proxy) = &_jump_proxy {
+            proxy.apply_to_command(&mut command);
+        }
         command
             .args(args)
             .stdin(Stdio::piped())
@@ -611,7 +986,254 @@ fn local_operand(path: &Path, globbed: bool) -> Result<String> {
     }
 }
 
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn validate_local_safe_dir(path: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path).with_context(|| {
+        format!(
+            "Local SFTP directory does not exist: {}",
+            path.display()
+        )
+    })?;
+    ensure!(
+        !is_symlink_or_reparse_point(&meta),
+        "Refusing SFTP operation on symlink or reparse directory: {}",
+        path.display()
+    );
+    ensure!(
+        meta.is_dir(),
+        "Local SFTP path is not a directory: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn ensure_local_dir_created_safely(dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            ensure!(
+                !is_symlink_or_reparse_point(&meta),
+                "Refusing SFTP download into symlink or reparse directory: {}",
+                dir.display()
+            );
+            ensure!(
+                meta.is_dir(),
+                "Local download path exists and is not a directory: {}",
+                dir.display()
+            );
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            std::fs::create_dir(dir)
+                .with_context(|| format!("Create local download directory {}", dir.display()))?;
+            Ok(())
+        }
+        Err(err) => Err(err)
+            .with_context(|| format!("Inspect local download directory {}", dir.display())),
+    }
+}
+
+fn validate_local_file_destination(dest: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            ensure!(
+                !is_symlink_or_reparse_point(&meta),
+                "Refusing SFTP download overwrite on symlink or reparse path: {}",
+                dest.display()
+            );
+            ensure!(
+                !meta.is_dir(),
+                "Download destination is a directory: {}",
+                dest.display()
+            );
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err)
+            .with_context(|| format!("Inspect download destination {}", dest.display())),
+    }
+}
+
+fn close_all_temp_paths(items: impl IntoIterator<Item = (tempfile::TempPath, PathBuf)>) {
+    for (temp_path, _) in items {
+        let _ = temp_path.close();
+    }
+}
+
+fn unique_transfer_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(seq);
+    h1.write_u32(std::process::id());
+    let a = h1.finish();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(a);
+    h2.write_u64(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let b = h2.finish();
+    format!("{a:016x}{b:016x}")
+}
+
+fn validate_remote_segment(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.chars().any(char::is_control),
+        "Unsafe SFTP path segment: {name:?}"
+    );
+    Ok(())
+}
+
+fn validate_local_segment(name: &str) -> Result<()> {
+    validate_remote_segment(name)?;
+    #[cfg(windows)]
+    ensure!(
+        !name.contains(':'),
+        "Unsafe Windows SFTP filename segment: {name:?}"
+    );
+    Ok(())
+}
+
+fn split_remote_parent_and_name(remote: &str) -> Result<(String, String)> {
+    ensure!(!remote.is_empty(), "SFTP path must not be empty");
+    ensure!(
+        !remote.chars().any(char::is_control),
+        "SFTP paths cannot contain control characters (including newline/NUL)"
+    );
+    ensure!(
+        !remote.ends_with('/'),
+        "SFTP target path must not end with '/': {remote:?}"
+    );
+    if let Some((parent, name)) = remote.rsplit_once('/') {
+        validate_remote_segment(name)?;
+        let parent_dir = if parent.is_empty() {
+            "/".to_owned()
+        } else {
+            parent.to_owned()
+        };
+        Ok((parent_dir, name.to_owned()))
+    } else {
+        validate_remote_segment(remote)?;
+        Ok((".".to_owned(), remote.to_owned()))
+    }
+}
+
+fn join_remote_path(parent: &str, child: &str) -> String {
+    if parent == "/" {
+        format!("/{child}")
+    } else if parent == "." {
+        child.to_owned()
+    } else {
+        format!("{}/{child}", parent.trim_end_matches('/'))
+    }
+}
+
+fn remote_temp_and_backup_paths(remote: &str) -> Result<(String, String)> {
+    let (parent, name) = split_remote_parent_and_name(remote)?;
+    let id = unique_transfer_id();
+    let tmp = join_remote_path(&parent, &format!(".nebulaterm-upload-{id}.part"));
+    let bak = join_remote_path(&parent, &format!("{name}.nebulaterm-bak-{id}"));
+    // 提前校验所有操作数均可合法编码。
+    let _ = remote_operand(remote, false)?;
+    let _ = remote_operand(&tmp, false)?;
+    let _ = remote_operand(&bak, false)?;
+    let _ = remote_operand(&tmp, true)?;
+    let _ = remote_operand(&bak, true)?;
+    Ok((tmp, bak))
+}
+
+#[derive(Debug)]
+struct LocalTree {
+    dirs: Vec<String>,
+    files: Vec<(PathBuf, String)>,
+}
+
+fn collect_local_tree(root: &Path) -> Result<LocalTree> {
+    validate_local_safe_dir(root)?;
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+    let mut total_entries: usize = 0;
+
+    while let Some((cur_dir, rel_prefix, depth)) = stack.pop() {
+        ensure!(
+            depth <= MAX_TREE_DEPTH,
+            "Local upload directory exceeded maximum depth ({MAX_TREE_DEPTH}): {}",
+            cur_dir.display()
+        );
+        let mut children: Vec<_> = std::fs::read_dir(&cur_dir)
+            .with_context(|| format!("Read local directory {}", cur_dir.display()))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| format!("Iterate local directory {}", cur_dir.display()))?;
+        children.sort_by_key(|entry| entry.file_name());
+
+        for entry in children {
+            total_entries += 1;
+            ensure!(
+                total_entries <= MAX_TREE_ENTRIES,
+                "Local upload directory exceeded maximum entries ({MAX_TREE_ENTRIES})"
+            );
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)
+                .with_context(|| format!("Inspect local upload entry {}", path.display()))?;
+            ensure!(
+                !is_symlink_or_reparse_point(&meta),
+                "Refusing SFTP recursive upload: symlink or reparse point detected: {}",
+                path.display()
+            );
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("Local upload filename must be valid UTF-8: {}", path.display()))?;
+            validate_remote_segment(&name)?;
+            let rel_posix = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            if meta.is_dir() {
+                dirs.push(rel_posix.clone());
+                stack.push((path, rel_posix, depth + 1));
+            } else if meta.is_file() {
+                files.push((path, rel_posix));
+            } else {
+                bail!(
+                    "Refusing SFTP recursive upload of non-regular file: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(LocalTree { dirs, files })
+}
+
+#[cfg(test)]
 fn parse_listing(output: &str) -> Result<Vec<RemoteEntry>> {
+    Ok(parse_detailed_listing(output)?
+        .into_iter()
+        .map(|item| item.entry)
+        .collect())
+}
+
+fn parse_detailed_listing(output: &str) -> Result<Vec<DetailedRemoteEntry>> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     for (index, raw) in output.split('\n').enumerate() {
@@ -633,25 +1255,25 @@ fn parse_listing(output: &str) -> Result<Vec<RemoteEntry>> {
         {
             continue;
         }
-        let entry = parse_entry(line).with_context(|| {
+        let item = parse_detailed_entry(line).with_context(|| {
             format!(
                 "Unsupported or ambiguous SFTP listing at line {}",
                 index + 1
             )
         })?;
-        if entry.name == "." || entry.name == ".." {
+        if item.entry.name == "." || item.entry.name == ".." {
             continue;
         }
         ensure!(
-            seen.insert(entry.name.clone()),
+            seen.insert(item.entry.name.clone()),
             "Duplicate/ambiguous SFTP listing entry"
         );
-        entries.push(entry);
+        entries.push(item);
     }
     Ok(entries)
 }
 
-fn parse_entry(line: &str) -> Result<RemoteEntry> {
+fn parse_detailed_entry(line: &str) -> Result<DetailedRemoteEntry> {
     ensure!(
         !line.chars().any(char::is_control),
         "Control character in listing"
@@ -741,10 +1363,14 @@ fn parse_entry(line: &str) -> Result<RemoteEntry> {
         "Missing, escaped, or non-basename filename"
     );
     // Numeric ls_file does not append a symlink target. " -> " is literal.
-    Ok(RemoteEntry {
-        name: name.to_owned(),
-        is_dir: mode[0] == b'd',
-        size,
+    Ok(DetailedRemoteEntry {
+        entry: RemoteEntry {
+            name: name.to_owned(),
+            is_dir: mode[0] == b'd',
+            size,
+        },
+        is_symlink: mode[0] == b'l',
+        is_regular: mode[0] == b'-',
     })
 }
 
@@ -924,5 +1550,52 @@ mod tests {
         assert!(client.read_text_file("/etc/hosts", 0).is_err());
         assert!(client.read_text_file("", 1024).is_err());
         assert!(client.write_text_file("bad\npath", "hi").is_err());
+    }
+
+    #[test]
+    fn remote_temp_and_backup_paths_stay_in_same_directory_and_reject_invalid() {
+        let (tmp, bak) = remote_temp_and_backup_paths("/dir/sub/file.txt").unwrap();
+        assert!(tmp.starts_with("/dir/sub/.nebulaterm-upload-") && tmp.ends_with(".part"));
+        assert!(bak.starts_with("/dir/sub/file.txt.nebulaterm-bak-"));
+
+        let (tmp_root, bak_root) = remote_temp_and_backup_paths("/top.bin").unwrap();
+        assert!(tmp_root.starts_with("/.nebulaterm-upload-") && tmp_root.ends_with(".part"));
+        assert!(bak_root.starts_with("/top.bin.nebulaterm-bak-"));
+
+        let (tmp_rel, bak_rel) = remote_temp_and_backup_paths("plain.txt").unwrap();
+        assert!(tmp_rel.starts_with(".nebulaterm-upload-") && tmp_rel.ends_with(".part"));
+        assert!(bak_rel.starts_with("plain.txt.nebulaterm-bak-"));
+
+        for bad in ["", "/", "/dir/", ".", "..", "/dir/..", "bad\nname"] {
+            assert!(remote_temp_and_backup_paths(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn collect_local_tree_rejects_symlinks_and_reparse_points() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
+        let src = root.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("ok.txt"), b"ok").unwrap();
+        let link = src.join("escape");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(outside.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+
+        let err = collect_local_tree(&src).expect_err("symlink/reparse inside tree must be rejected");
+        let msg = format!("{err:#}").to_lowercase();
+        assert!(msg.contains("symlink") || msg.contains("reparse"), "{msg}");
     }
 }

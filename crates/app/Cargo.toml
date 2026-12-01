@@ -9,7 +9,13 @@ gpui = { version = "=0.2.2", default-features = false }
 gpui-component = "=0.5.1"
 gpui-component-assets = "0.5"
 anyhow.workspace = true
+base64 = "0.22"
+ed25519-dalek = "2"
+getrandom = "0.2"
 serde_json.workspace = true
+sha2 = "0.10"
+tempfile = "3"
+zeroize = "1"
 core-model.workspace = true
 workspace-store.workspace = true
 ssh-transport.workspace = true
