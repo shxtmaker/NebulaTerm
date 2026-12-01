@@ -166,6 +166,7 @@ pub fn titlebar_icon_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .occlude()
         .h(px(COMPACT_HEIGHT))
         .flex_shrink_0()
         .flex()
@@ -200,6 +201,7 @@ pub fn titlebar_accent_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .occlude()
         .h(px(COMPACT_HEIGHT))
         .flex_shrink_0()
         .flex()
@@ -238,6 +240,7 @@ pub fn titlebar_accent_button(
 pub fn titlebar_square_button(id: impl Into<ElementId>, kind: AppIcon) -> Stateful<Div> {
     div()
         .id(id)
+        .occlude()
         .size(px(COMPACT_HEIGHT))
         .flex_shrink_0()
         .flex()

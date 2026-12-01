@@ -6,7 +6,7 @@
 
 **基于 Rust 与 GPUI 构建的 GPU 加速多协议远程终端与 AI 运维工作台**
 
-[![Version](https://img.shields.io/badge/version-v0.4.1-9474f4?style=flat-square)](https://github.com/shxtmaker/NebulaTerm/tags)
+[![Version](https://img.shields.io/badge/version-v0.4.2-9474f4?style=flat-square)](https://github.com/shxtmaker/NebulaTerm/tags)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-GPUI%200.2-5bc0de?style=flat-square)](https://www.gpui.rs/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-6bd4a2?style=flat-square)](#从源码构建与运行)
@@ -26,7 +26,7 @@
 
 ### 桌面体验与视觉设计
 - **原生 GPU 硬件加速**：基于 GPUI 构建，低延迟文本渲染与流畅交互。
-- **自绘一体标题栏**：融合品牌标识、工作区切换、会话标签、快捷工具与窗口控制按钮，并同步 Windows DWM 深浅色沉浸边框。
+- **自绘一体标题栏**：融合品牌标识、工作区切换、会话标签、快捷工具与窗口控制按钮，支持按住标题栏空白或品牌区域平滑拖动窗口、双击最大化/还原及 Windows DWM 深浅色沉浸边框同步。
 - **主题、壁纸与国际化**：支持深色、浅色及跟随系统主题切换，支持自定义终端背景图与透明度调节，内置**简体中文 / English** 一键切换。
 - **多窗口与系统托盘**：支持多工作区窗口并行运行，Windows 下支持关闭窗口最小化至系统托盘保活后台会话。
 
@@ -86,7 +86,7 @@
 
 ```text
 NebulaTerm/
-├── Cargo.toml                  # Workspace 清单（v0.4.1，Rust Edition 2024）
+├── Cargo.toml                  # Workspace 清单（v0.4.2，Rust Edition 2024）
 ├── crates/
 │   ├── app/                    # nebulaterm 主程序：GPUI 界面、主题、终端视图、SFTP/编辑器、监控、托盘与更新器
 │   ├── core/                   # core-model：核心数据结构、协议校验规则、中英文国际化词典
@@ -96,9 +96,10 @@ NebulaTerm/
 │   └── proc-tree/              # proc-tree：跨平台子进程树托管（Windows Job Object 等）
 └── scripts/
     ├── cargo.ps1 / cargo.sh    # Windows MSVC + DirectX fxc 构建环境封装脚本
-    ├── package-windows.ps1     # Windows x86_64 安装程序（.exe）与便携包（.zip）打包脚本
+    ├── windows-installer/      # Windows WPF 图形化安装向导与独立卸载程序源码
+    ├── package-windows.ps1     # Windows x86_64 图形化安装向导（.exe）与便携包（.zip）打包脚本
     ├── package-linux.sh        # Linux x86_64 发行包（.deb / .tar.gz）打包脚本
-    └── publish-release.ps1     # 校验清单（SHA256SUMS.txt）生成与 Release 上传脚本
+    └── publish-release.ps1     # 校验清单（SHA256SUMS.txt）生成与 GitHub / Gitea Release 上传脚本
 ```
 
 ---
@@ -145,24 +146,27 @@ cargo build --release -p nebulaterm
 ### 打包发行安装包
 
 ```powershell
-# Windows x86_64（生成 setup.exe 与 portable.zip）
-.\scripts\package-windows.ps1 -Version 0.4.1 -OutDir dist\v0.4.1
+# Windows x86_64（生成支持自定义安装位置的图形化向导 setup.exe 与 portable.zip）
+.\scripts\package-windows.ps1 -Version 0.4.2 -OutDir dist\v0.4.2
 ```
 
 ```bash
-# Linux x86_64（生成 .deb 与 .tar.gz）
-bash scripts/package-linux.sh --version 0.4.1 --out-dir dist/v0.4.1
+# Linux x86_64（生成 .deb 与 .tar.gz，内含支持 --prefix / --interactive 的 install.sh）
+bash scripts/package-linux.sh --version 0.4.2 --out-dir dist/v0.4.2
 ```
 
 ---
 
-## 数据存储与更新
+## 安装、数据存储与更新
 
+- **Windows 图形化安装向导（`setup.exe`）**：
+  - 支持自由浏览与**自定义安装位置**、切换「仅当前用户 / 所有用户（自动 UAC 提权）」、按需勾选桌面/开始菜单快捷方式与 `PATH` 环境变量，并实时校验目标磁盘剩余空间。
+  - 安装目录内自带图形化卸载程序 `uninstall.exe`（默认保留本地配置与会话数据，可按需勾选一并清理）；同时也支持 `/S` / `--quiet`、`--install-dir`、`--add-to-path` 等静默部署参数。
 - **本地数据目录**：
   - Windows：`%LOCALAPPDATA%\NebulaTerm`
   - Linux / macOS：`$HOME/NebulaTerm`
   - 可通过环境变量 `NEBULATERM_DATA_DIR` 自定义独立数据目录（便于多环境隔离或便携使用）。
-- **内置更新检查**：设置页面支持配置 GitHub 或 Gitea 仓库地址（如 `https://github.com/shxtmaker/NebulaTerm`），自动检测最新 Release 版本并下载对应平台安装包。
+- **内置更新检查**：默认更新仓库为官方 GitHub 仓库（`https://github.com/shxtmaker/NebulaTerm`），同时兼容自建 Gitea 仓库；自动检测最新 Release 版本、下载对应平台安装包，并支持在 Windows 下直接拉起安装向导。
 
 ---
 

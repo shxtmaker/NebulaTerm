@@ -16,7 +16,7 @@ mod vault;
 pub use import::{ImportCounts, WorkspaceImport};
 pub use ssh_config::import_ssh_config;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// 保存工作区时检测到并发修改冲突。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,7 +132,8 @@ impl Store {
                              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                          );",
                     )
-                    .context("Migrate workspace schema from version 1 to version 3")?;
+                    .context("Migrate workspace schema from version 1 to version 4")?;
+                migrate_legacy_update_repo_url(&transaction)?;
                 transaction
                     .pragma_update(None, "user_version", SCHEMA_VERSION)
                     .context("Set database schema version")?;
@@ -149,7 +150,18 @@ impl Store {
                              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                          );",
                     )
-                    .context("Migrate workspace schema from version 2 to version 3")?;
+                    .context("Migrate workspace schema from version 2 to version 4")?;
+                migrate_legacy_update_repo_url(&transaction)?;
+                transaction
+                    .pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .context("Set database schema version")?;
+            }
+            3 => {
+                // v3 -> v4：校验表结构并将仍使用旧版内网默认更新地址的工作区一次性迁移至 GitHub 官方地址。
+                read_workspace(&transaction)?;
+                validate_audit_schema(&transaction)?;
+                validate_credentials_schema(&transaction)?;
+                migrate_legacy_update_repo_url(&transaction)?;
                 transaction
                     .pragma_update(None, "user_version", SCHEMA_VERSION)
                     .context("Set database schema version")?;
@@ -579,6 +591,19 @@ fn validate_credentials_schema(connection: &Connection) -> Result<()> {
     connection
         .prepare("SELECT host_id, secret, updated_at FROM host_credentials LIMIT 0")
         .context("Validate host_credentials schema")?;
+    Ok(())
+}
+
+fn migrate_legacy_update_repo_url(connection: &Connection) -> Result<()> {
+    let (_, mut workspace) = read_workspace(connection)?;
+    let url = workspace.preferences.update_repo_url.trim();
+    if url.is_empty() || core_model::is_legacy_default_update_repo_url(url) {
+        workspace.preferences.update_repo_url = core_model::DEFAULT_UPDATE_REPO_URL.to_owned();
+        let data = serde_json::to_string(&workspace).context("Serialize migrated workspace")?;
+        connection
+            .execute("UPDATE workspace SET data = ?1 WHERE id = 1", [data])
+            .context("Persist migrated update_repo_url")?;
+    }
     Ok(())
 }
 

@@ -1071,3 +1071,89 @@ fn non_finite_wallpaper_opacity_and_new_preferences_merge_are_handled() -> Resul
     assert!(merge_workspace(&base, &local, &conflict_remote).is_err());
     Ok(())
 }
+
+#[test]
+fn v3_migration_updates_legacy_update_repo_url_to_github_and_preserves_custom_urls() -> Result<()> {
+    let legacy_file = TestDatabase::new();
+    {
+        let conn = Connection::open(&legacy_file.0)?;
+        let mut legacy_ws = WorkspaceData::default();
+        legacy_ws.preferences.update_repo_url = core_model::LEGACY_UPDATE_REPO_URL.into();
+        conn.execute_batch(
+            "CREATE TABLE workspace (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                revision INTEGER NOT NULL DEFAULT 1,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE audit_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                timestamp TEXT NOT NULL,
+                host_id TEXT,
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                outcome TEXT NOT NULL
+            );
+            CREATE TABLE host_credentials (
+                host_id TEXT PRIMARY KEY,
+                secret BLOB NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            PRAGMA user_version = 3;",
+        )?;
+        conn.execute(
+            "INSERT INTO workspace (id, revision, data) VALUES (1, 4, ?1)",
+            [serde_json::to_string(&legacy_ws)?],
+        )?;
+    }
+    let store = Store::open(&legacy_file.0)?;
+    let loaded = store.load()?;
+    assert_eq!(
+        loaded.preferences.update_repo_url,
+        core_model::DEFAULT_UPDATE_REPO_URL
+    );
+    let version: i64 = store
+        .connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    assert_eq!(version, SCHEMA_VERSION);
+
+    // 用户自定义的私有仓库地址在 v3 -> v4 迁移时必须完整保留。
+    let custom_file = TestDatabase::new();
+    {
+        let conn = Connection::open(&custom_file.0)?;
+        let mut custom_ws = WorkspaceData::default();
+        custom_ws.preferences.update_repo_url = "https://gitea.company.local/ops/NebulaTerm".into();
+        conn.execute_batch(
+            "CREATE TABLE workspace (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                revision INTEGER NOT NULL DEFAULT 1,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE audit_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                timestamp TEXT NOT NULL,
+                host_id TEXT,
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                outcome TEXT NOT NULL
+            );
+            CREATE TABLE host_credentials (
+                host_id TEXT PRIMARY KEY,
+                secret BLOB NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            PRAGMA user_version = 3;",
+        )?;
+        conn.execute(
+            "INSERT INTO workspace (id, revision, data) VALUES (1, 2, ?1)",
+            [serde_json::to_string(&custom_ws)?],
+        )?;
+    }
+    let custom_store = Store::open(&custom_file.0)?;
+    assert_eq!(
+        custom_store.load()?.preferences.update_repo_url,
+        "https://gitea.company.local/ops/NebulaTerm"
+    );
+    Ok(())
+}

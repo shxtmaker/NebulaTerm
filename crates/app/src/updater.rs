@@ -183,7 +183,7 @@ pub fn parse_repo_url(raw: &str) -> Result<RepoProvider> {
     let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
     ensure!(!owner.is_empty() && !repo.is_empty(), "Invalid repository owner/name");
 
-    if host.eq_ignore_ascii_case("github.com") {
+    if host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com") {
         Ok(RepoProvider::GitHub {
             owner: owner.to_owned(),
             repo: repo.to_owned(),
@@ -347,7 +347,7 @@ fn curl_executable() -> &'static str {
     }
 }
 
-fn fetch_json_with_status(url: &str) -> Result<(u16, String)> {
+fn fetch_json_with_status(url: &str, is_github: bool) -> Result<(u16, String)> {
     let url = validate_http_url(url)?;
     let mut cmd = Command::new(curl_executable());
     cmd.args([
@@ -357,13 +357,18 @@ fn fetch_json_with_status(url: &str) -> Result<(u16, String)> {
         "--max-time",
         "12",
         "-H",
-        "Accept: application/json",
+        if is_github {
+            "Accept: application/vnd.github+json"
+        } else {
+            "Accept: application/json"
+        },
         "-H",
         "User-Agent: NebulaTerm-Updater",
-        "--write-out",
-        "\n%{http_code}",
-        url,
     ]);
+    if is_github {
+        cmd.args(["-H", "X-GitHub-Api-Version: 2022-11-28"]);
+    }
+    cmd.args(["--write-out", "\n%{http_code}", url]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -408,19 +413,27 @@ fn fetch_tags_via_git(repo_url: &str, provider: &RepoProvider) -> Result<Release
 /// 在工作线程中检查远端仓库最新版本并与 `current_version` 进行比较。
 pub fn check_for_updates(repo_url: &str, current_version: &str) -> Result<UpdateCheckOutcome> {
     let provider = parse_repo_url(repo_url)?;
+    let is_github = matches!(provider, RepoProvider::GitHub { .. });
     let current_sem = SemVer::parse(current_version)
         .with_context(|| format!("Invalid current version: {current_version}"))?;
 
     let release_api = provider.latest_release_api_url();
-    let latest = match fetch_json_with_status(&release_api) {
+    let latest = match fetch_json_with_status(&release_api, is_github) {
         Ok((200..=299, body)) => parse_release_json(&body, &provider)?,
         Ok((404, _)) => {
             let tags_api = provider.tags_api_url();
-            match fetch_json_with_status(&tags_api) {
+            match fetch_json_with_status(&tags_api, is_github) {
                 Ok((200..=299, body)) => parse_tags_json(&body, &provider)
                     .or_else(|_| fetch_tags_via_git(repo_url, &provider))?,
                 _ => fetch_tags_via_git(repo_url, &provider)?,
             }
+        }
+        Ok((status @ (403 | 429), body)) => {
+            // GitHub 未鉴权 REST API 触发限流时自动回退至 `git ls-remote` 查询语义化标签。
+            fetch_tags_via_git(repo_url, &provider).map_err(|_| {
+                let preview: String = body.chars().take(160).collect();
+                anyhow::anyhow!("Update server returned HTTP {status}: {preview}")
+            })?
         }
         Ok((status, body)) => {
             let preview: String = body.chars().take(160).collect();
@@ -483,6 +496,53 @@ pub fn download_asset(url: &str, dest_dir: &Path, filename: &str) -> Result<Path
     Ok(destination)
 }
 
+/// 判断已下载文件是否为当前平台可直接拉起的独立安装程序。
+pub fn is_direct_installer_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    #[cfg(windows)]
+    {
+        ext.eq_ignore_ascii_case("exe")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ext;
+        false
+    }
+}
+
+/// 启动已下载的本地安装程序（仅允许拉起已存在的常规文件）。
+pub fn launch_installer(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_file(),
+        "Installer file not found: {}",
+        path.display()
+    );
+    #[cfg(windows)]
+    {
+        ensure!(
+            is_direct_installer_file(path),
+            "Unsupported Windows installer file: {}",
+            path.display()
+        );
+        Command::new(path)
+            .spawn()
+            .with_context(|| format!("Launch installer {}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let target = path.parent().unwrap_or(path);
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .with_context(|| format!("Open download folder {}", target.display()))?;
+        Ok(())
+    }
+}
+
 /// 在系统默认浏览器中安全打开发布页面 URL。
 pub fn open_url_in_browser(url: &str) -> Result<()> {
     let url = validate_http_url(url)?;
@@ -520,16 +580,23 @@ mod tests {
     }
 
     #[test]
-    fn parse_repo_url_supports_gitea_and_github() {
+    fn parse_repo_url_supports_github_and_gitea() {
+        let default_gh = parse_repo_url(core_model::DEFAULT_UPDATE_REPO_URL).unwrap();
+        assert_eq!(
+            default_gh.latest_release_api_url(),
+            "https://api.github.com/repos/shxtmaker/NebulaTerm/releases/latest"
+        );
+        assert_eq!(
+            default_gh.tags_api_url(),
+            "https://api.github.com/repos/shxtmaker/NebulaTerm/tags"
+        );
+        let gh_www = parse_repo_url("https://www.github.com/shxtmaker/NebulaTerm.git/").unwrap();
+        assert_eq!(gh_www, default_gh);
+
         let gitea = parse_repo_url("http://192.168.3.100:3300/lqy/Qshell").unwrap();
         assert_eq!(
             gitea.latest_release_api_url(),
             "http://192.168.3.100:3300/api/v1/repos/lqy/Qshell/releases/latest"
-        );
-        let gh = parse_repo_url("https://github.com/owner/Qshell.git/").unwrap();
-        assert_eq!(
-            gh.latest_release_api_url(),
-            "https://api.github.com/repos/owner/Qshell/releases/latest"
         );
         assert!(parse_repo_url("ftp://example.com/a/b").is_err());
         assert!(parse_repo_url("https://example.com/only-owner").is_err());
@@ -537,27 +604,27 @@ mod tests {
 
     #[test]
     fn parse_release_and_tag_json() {
-        let provider = parse_repo_url("http://192.168.3.100:3300/lqy/Qshell").unwrap();
+        let provider = parse_repo_url(core_model::DEFAULT_UPDATE_REPO_URL).unwrap();
         let json = r#"{
-            "tag_name": "v0.3.0",
-            "name": "Qshell 0.3.0",
-            "body": "Added tray and updater",
-            "html_url": "http://192.168.3.100:3300/lqy/Qshell/releases/tag/v0.3.0",
+            "tag_name": "v0.4.2",
+            "name": "NebulaTerm v0.4.2",
+            "body": "Titlebar drag, GitHub updater, customizable installer",
+            "html_url": "https://github.com/shxtmaker/NebulaTerm/releases/tag/v0.4.2",
             "assets": [
-                {"name": "qshell-win64.zip", "browser_download_url": "http://192.168.3.100:3300/attachments/1", "size": 12345}
+                {"name": "NebulaTerm-0.4.2-windows-x86_64-setup.exe", "browser_download_url": "https://github.com/shxtmaker/NebulaTerm/releases/download/v0.4.2/NebulaTerm-0.4.2-windows-x86_64-setup.exe", "size": 12345}
             ]
         }"#;
         let info = parse_release_json(json, &provider).unwrap();
-        assert_eq!(info.version, SemVer::parse("0.3.0").unwrap());
+        assert_eq!(info.version, SemVer::parse("0.4.2").unwrap());
         assert_eq!(info.assets.len(), 1);
-        assert_eq!(info.assets[0].name, "qshell-win64.zip");
+        assert_eq!(info.assets[0].name, "NebulaTerm-0.4.2-windows-x86_64-setup.exe");
 
-        let tags_json = r#"[{"name":"v0.1.0"},{"name":"v0.2.5"},{"name":"v0.2.1"}]"#;
+        let tags_json = r#"[{"name":"v0.4.0"},{"name":"v0.4.2"},{"name":"v0.4.1"}]"#;
         let from_tags = parse_tags_json(tags_json, &provider).unwrap();
-        assert_eq!(from_tags.tag_name, "v0.2.5");
+        assert_eq!(from_tags.tag_name, "v0.4.2");
         assert_eq!(
             from_tags.html_url,
-            "http://192.168.3.100:3300/lqy/Qshell/releases/tag/v0.2.5"
+            "https://github.com/shxtmaker/NebulaTerm/releases/tag/v0.4.2"
         );
     }
 }

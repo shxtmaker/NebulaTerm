@@ -68,6 +68,52 @@ impl AppShellController {
             }
         }
     }
+
+    pub fn start_window_move(&self, handle: AnyWindowHandle) {
+        let hwnd = self
+            .inner
+            .borrow()
+            .windows
+            .iter()
+            .find(|w| w.handle == handle)
+            .and_then(|w| w.hwnd);
+        if let Some(hwnd) = hwnd {
+            tray::start_window_move(hwnd);
+        }
+    }
+
+    pub fn quit_app(&self, cx: &mut App) {
+        let (workspaces, tray) = {
+            let mut state = self.inner.borrow_mut();
+            state.quit_requested = true;
+            let workspaces: Vec<_> = state.windows.iter().map(|w| w.workspace.clone()).collect();
+            (workspaces, state.tray.clone())
+        };
+        for ws in workspaces {
+            let _ = ws.update(cx, |ws, cx| ws.shutdown_cleanup(cx));
+        }
+        if let Some(tray) = tray {
+            tray.shutdown();
+        }
+        cx.quit();
+    }
+}
+
+/// 从 GPUI `Window` 直接读取底层 Windows 句柄（HWND），避免依赖可见窗口枚举猜值。
+pub fn window_hwnd(window: &Window) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+            RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+            _ => None,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
 }
 
 fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> anyhow::Result<()> {
@@ -115,6 +161,9 @@ fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> a
             ..Default::default()
         },
         move |window, cx| {
+            if let Some(hwnd) = window_hwnd(window) {
+                hwnd_for_close.set(Some(hwnd));
+            }
             theme::apply_theme(data.preferences.theme_mode, Some(window), cx);
             let view = cx.new(|cx| shell::Workspace::new(store, data, data_dir, window, cx));
             let weak_ws = view.downgrade();
@@ -125,7 +174,7 @@ fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> a
             let shared_close = Rc::clone(&shared_for_close);
             let hwnd_close = Rc::clone(&hwnd_for_close);
 
-            window.on_window_should_close(cx, move |_window, cx| {
+            window.on_window_should_close(cx, move |window, cx| {
                 let (quit_requested, visible_count, has_tray, fallback_keep_alive) = {
                     let state = shared_close.borrow();
                     (
@@ -146,10 +195,11 @@ fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> a
                 let keep_alive = weak_close
                     .read_with(cx, |ws, _| ws.data.preferences.tray_keep_alive)
                     .unwrap_or(fallback_keep_alive);
+                let target_hwnd = hwnd_close.get().or_else(|| window_hwnd(window));
                 if keep_alive
                     && has_tray
                     && visible_count <= 1
-                    && let Some(hwnd) = hwnd_close.get()
+                    && let Some(hwnd) = target_hwnd
                 {
                     tray::hide_window(hwnd);
                     if let Some(entry) = shared_close
@@ -176,7 +226,9 @@ fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> a
     )?;
 
     let after_hwnds = tray::snapshot_visible_thread_windows();
-    let captured_hwnd = after_hwnds.difference(&before_hwnds).next().copied();
+    let captured_hwnd = hwnd_cell
+        .get()
+        .or_else(|| after_hwnds.difference(&before_hwnds).next().copied());
     if let Some(hwnd) = captured_hwnd {
         tray::apply_window_icon(hwnd);
         tray::apply_window_theme(hwnd, !theme::is_light_mode());

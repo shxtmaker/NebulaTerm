@@ -1,15 +1,15 @@
 ﻿<#
 .SYNOPSIS
-    构建并打包 NebulaTerm Windows 发行包（IExpress 安装程序 .exe 与便携压缩包 .zip）。
+    构建并打包 NebulaTerm Windows 发行包（图形化向导安装程序 .exe 与便携压缩包 .zip）。
 
 .DESCRIPTION
     从 target\release\nebulaterm.exe 生成两个与内置更新器（crates/app/src/updater.rs）
     命名规范对齐的 Windows x86_64 发行产物：
-      1. NebulaTerm-<Version>-windows-x86_64-setup.exe     （原生 iexpress.exe 自解压安装程序）
-      2. NebulaTerm-<Version>-windows-x86_64-portable.zip  （绿色便携包，含 nebulaterm.exe、README.txt、install.ps1）
+      1. NebulaTerm-<Version>-windows-x86_64-setup.exe     （原生 WPF 图形化安装向导，支持自定义安装位置、安装范围、快捷方式、PATH 及独立图形化卸载程序）
+      2. NebulaTerm-<Version>-windows-x86_64-portable.zip  （绿色便携包，含 nebulaterm.exe、README.txt、支持自定义目录的 install.ps1）
 
 .PARAMETER Version
-    发行版本号（例如 "0.2.0" 或 "v0.2.0"）。留空时自动从 Cargo.toml 的 [workspace.package] 读取。
+    发行版本号（例如 "0.4.2" 或 "v0.4.2"）。留空时自动从 Cargo.toml 的 [workspace.package] 读取。
 
 .PARAMETER OutDir
     输出目录路径，默认为 <repo>\dist。
@@ -33,7 +33,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$repoUrl = 'http://192.168.3.100:3300/lqy/Qshell'
+$repoUrl = 'https://github.com/shxtmaker/NebulaTerm'
 
 function Resolve-FullPath {
     param([Parameter(Mandatory = $true)][string]$PathValue)
@@ -70,6 +70,17 @@ function Resolve-PackageVersion {
         throw "非法语义化版本号: '$InputVersion'"
     }
     return $clean
+}
+
+function Get-NumericAssemblyVersion {
+    param([Parameter(Mandatory = $true)][string]$SemVer)
+
+    $core = ($SemVer -split '[-+]')[0]
+    $parts = @($core.Split('.'))
+    $major = if ($parts.Count -ge 1) { [int]$parts[0] } else { 0 }
+    $minor = if ($parts.Count -ge 2) { [int]$parts[1] } else { 0 }
+    $patch = if ($parts.Count -ge 3) { [int]$parts[2] } else { 0 }
+    return "$major.$minor.$patch.0"
 }
 
 function Assert-ValidPeExecutable {
@@ -121,13 +132,100 @@ function Assert-ValidPeExecutable {
     }
 }
 
+function Invoke-CscBuild {
+    param(
+        [Parameter(Mandatory = $true)][string]$CscPath,
+        [Parameter(Mandatory = $true)][string]$FrameworkDir,
+        [Parameter(Mandatory = $true)][string]$OutputPath,
+        [Parameter(Mandatory = $true)][string[]]$SourceFiles,
+        [Parameter(Mandatory = $true)][string]$IconPath,
+        [Parameter(Mandatory = $true)][string]$ManifestPath,
+        [string[]]$EmbeddedResources = @()
+    )
+
+    $wpfDir = Join-Path $FrameworkDir 'WPF'
+    $refs = @(
+        (Join-Path $FrameworkDir 'System.dll'),
+        (Join-Path $FrameworkDir 'System.Core.dll'),
+        (Join-Path $FrameworkDir 'System.Drawing.dll'),
+        (Join-Path $FrameworkDir 'System.Windows.Forms.dll'),
+        (Join-Path $FrameworkDir 'System.Xaml.dll'),
+        (Join-Path $FrameworkDir 'System.IO.Compression.dll'),
+        (Join-Path $FrameworkDir 'System.IO.Compression.FileSystem.dll'),
+        (Join-Path $wpfDir 'WindowsBase.dll'),
+        (Join-Path $wpfDir 'PresentationCore.dll'),
+        (Join-Path $wpfDir 'PresentationFramework.dll')
+    )
+    foreach ($r in $refs) {
+        if (-not (Test-Path -LiteralPath $r -PathType Leaf)) {
+            throw "缺少 .NET Framework 编译引用: $r"
+        }
+    }
+
+    $rspPath = "$OutputPath.rsp"
+    $rspLines = New-Object System.Collections.Generic.List[string]
+    $rspLines.Add('/nologo')
+    $rspLines.Add('/target:winexe')
+    $rspLines.Add('/platform:x64')
+    $rspLines.Add('/optimize+')
+    $rspLines.Add('/utf8output')
+    $rspLines.Add("/out:`"$OutputPath`"")
+    $rspLines.Add("/win32icon:`"$IconPath`"")
+    $rspLines.Add("/win32manifest:`"$ManifestPath`"")
+    foreach ($r in $refs) {
+        $rspLines.Add("/reference:`"$r`"")
+    }
+    foreach ($res in $EmbeddedResources) {
+        $rspLines.Add("/resource:$res")
+    }
+    foreach ($src in $SourceFiles) {
+        $rspLines.Add("`"$src`"")
+    }
+
+    [System.IO.File]::WriteAllText($rspPath, ($rspLines -join "`r`n"), [System.Text.UTF8Encoding]::new($false))
+    try {
+        $output = & $CscPath "@$rspPath" 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw "csc.exe 编译 '$OutputPath' 失败（退出码 $LASTEXITCODE）：`n$($output -join "`n")"
+        }
+    } finally {
+        if (Test-Path -LiteralPath $rspPath) {
+            Remove-Item -LiteralPath $rspPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function New-AssemblyInfoContent {
+    param(
+        [string]$Title,
+        [string]$Description,
+        [string]$NumericVersion,
+        [string]$InformationalVersion
+    )
+
+    return @"
+using System.Reflection;
+using System.Runtime.InteropServices;
+
+[assembly: AssemblyTitle("$Title")]
+[assembly: AssemblyDescription("$Description")]
+[assembly: AssemblyCompany("NebulaTerm Contributors")]
+[assembly: AssemblyProduct("NebulaTerm")]
+[assembly: AssemblyCopyright("Copyright (c) NebulaTerm Contributors (MIT)")]
+[assembly: ComVisible(false)]
+[assembly: AssemblyVersion("$NumericVersion")]
+[assembly: AssemblyFileVersion("$NumericVersion")]
+[assembly: AssemblyInformationalVersion("$InformationalVersion")]
+"@
+}
+
 function New-UninstallScriptContent {
     param([string]$AppVersion)
 
     $template = @'
 <#
 .SYNOPSIS
-    卸载当前用户安装的 NebulaTerm（__APP_VERSION__）。
+    卸载当前用户通过便携包脚本安装的 NebulaTerm（__APP_VERSION__）。
 #>
 [CmdletBinding()]
 param(
@@ -143,10 +241,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
-    if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'nebulaterm.exe') -PathType Leaf)) {
+        $InstallDir = $PSScriptRoot
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\NebulaTerm'
+    } else {
         throw '环境变量 LOCALAPPDATA 未设置，请显式指定 -InstallDir。'
     }
-    $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\NebulaTerm'
 }
 if ([string]::IsNullOrWhiteSpace($StartMenuDir) -and -not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
     $StartMenuDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\NebulaTerm'
@@ -209,21 +310,15 @@ if (-not $Quiet -and -not $DryRun -and (Test-IsInteractiveConsole)) {
     }
 }
 
-# 同时切换 PowerShell 与 Win32 进程工作目录（Windows PowerShell 5.1 中 Set-Location 不会更新进程 CWD）。
 if (-not [string]::IsNullOrWhiteSpace($env:TEMP) -and (Test-Path -LiteralPath $env:TEMP -PathType Container)) {
     Set-Location -LiteralPath $env:TEMP
     [System.IO.Directory]::SetCurrentDirectory($env:TEMP)
 }
 
-# 仅停止路径位于当前安装目录内的 nebulaterm 进程。
 $runningProcs = @(Get-Process -Name 'nebulaterm' -ErrorAction SilentlyContinue)
 foreach ($proc in $runningProcs) {
     $procPath = $null
-    try {
-        $procPath = $proc.MainModule.FileName
-    } catch {
-        $procPath = $null
-    }
+    try { $procPath = $proc.MainModule.FileName } catch { $procPath = $null }
     if ($procPath -and $procPath.Equals($targetExe, [System.StringComparison]::OrdinalIgnoreCase)) {
         if ($DryRun) {
             Write-Output "[DryRun] 将停止正在运行的进程: $($proc.Id) ($procPath)"
@@ -235,7 +330,25 @@ foreach ($proc in $runningProcs) {
     }
 }
 
-# 删除指向当前安装目录的桌面快捷方式。
+# 从用户 PATH 移除安装目录（如曾添加）。
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if (-not [string]::IsNullOrWhiteSpace($userPath)) {
+    $parts = @($userPath.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $kept = @($parts | Where-Object {
+        try {
+            -not ([System.IO.Path]::GetFullPath($_.Trim()).TrimEnd('\', '/').Equals($resolvedInstallDir, [System.StringComparison]::OrdinalIgnoreCase))
+        } catch { $true }
+    })
+    if ($kept.Count -ne $parts.Count) {
+        if ($DryRun) {
+            Write-Output "[DryRun] 将从用户 PATH 移除: $resolvedInstallDir"
+        } else {
+            [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
+            Write-Output "已从用户 PATH 移除: $resolvedInstallDir"
+        }
+    }
+}
+
 if (-not [string]::IsNullOrWhiteSpace($DesktopDir)) {
     $desktopShortcut = Join-Path (Resolve-LocalFullPath -PathValue $DesktopDir) 'NebulaTerm.lnk'
     if (Test-Path -LiteralPath $desktopShortcut -PathType Leaf) {
@@ -262,7 +375,6 @@ if (-not [string]::IsNullOrWhiteSpace($DesktopDir)) {
     }
 }
 
-# 删除开始菜单快捷方式目录。
 if (-not [string]::IsNullOrWhiteSpace($StartMenuDir) -and (Test-Path -LiteralPath $StartMenuDir)) {
     $safeStartMenu = Assert-SafeTargetDirectory -PathToCheck $StartMenuDir
     if ($DryRun) {
@@ -273,7 +385,6 @@ if (-not [string]::IsNullOrWhiteSpace($StartMenuDir) -and (Test-Path -LiteralPat
     }
 }
 
-# 删除 Windows 添加/删除程序注册表项。
 if (-not [string]::IsNullOrWhiteSpace($RegistryPath) -and (Test-Path -LiteralPath $RegistryPath)) {
     if ($DryRun) {
         Write-Output "[DryRun] 将删除卸载注册表项: $RegistryPath"
@@ -283,7 +394,6 @@ if (-not [string]::IsNullOrWhiteSpace($RegistryPath) -and (Test-Path -LiteralPat
     }
 }
 
-# 删除安装目录文件（保留 %LOCALAPPDATA%\NebulaTerm 用户配置与会话数据）。
 if (Test-Path -LiteralPath $resolvedInstallDir) {
     $dirItem = Get-Item -LiteralPath $resolvedInstallDir -Force
     if ($dirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
@@ -316,7 +426,6 @@ function New-InstallScriptContent {
         [string]$UninstallScriptText
     )
 
-    # 将 uninstall.ps1 编码为 Base64 内嵌，以便从便携包运行 install.ps1 时也能生成有效的卸载脚本。
     $utf8Bom = [System.Text.UTF8Encoding]::new($true)
     [byte[]]$uninstallBytes = $utf8Bom.GetPreamble() + $utf8Bom.GetBytes($UninstallScriptText)
     $uninstallBase64 = [Convert]::ToBase64String($uninstallBytes)
@@ -324,7 +433,7 @@ function New-InstallScriptContent {
     $template = @'
 <#
 .SYNOPSIS
-    将 NebulaTerm __APP_VERSION__ 安装到当前用户目录，创建快捷方式并注册卸载信息。
+    将便携版 NebulaTerm __APP_VERSION__ 安装到自定义或默认目录，支持快捷方式、PATH 与卸载注册。
 #>
 [CmdletBinding()]
 param(
@@ -332,6 +441,7 @@ param(
     [string]$StartMenuDir = '',
     [string]$DesktopDir = '',
     [string]$RegistryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NebulaTerm',
+    [switch]$AddToPath,
     [switch]$NoDesktopShortcut,
     [switch]$NoStartMenuShortcut,
     [switch]$NoRegistry,
@@ -347,19 +457,6 @@ $appName = 'NebulaTerm'
 $appVersion = '__APP_VERSION__'
 $repoUrl = '__REPO_URL__'
 $embeddedUninstallBase64 = '__UNINSTALL_BASE64__'
-
-if ([string]::IsNullOrWhiteSpace($InstallDir)) {
-    if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        throw '环境变量 LOCALAPPDATA 未设置，请显式指定 -InstallDir。'
-    }
-    $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\NebulaTerm'
-}
-if ([string]::IsNullOrWhiteSpace($StartMenuDir) -and -not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
-    $StartMenuDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\NebulaTerm'
-}
-if ([string]::IsNullOrWhiteSpace($DesktopDir)) {
-    $DesktopDir = [Environment]::GetFolderPath('Desktop')
-}
 
 function Resolve-LocalFullPath {
     param([Parameter(Mandatory = $true)][string]$PathValue)
@@ -402,19 +499,56 @@ function New-ShortcutFile {
     $wsh = New-Object -ComObject WScript.Shell
     $shortcut = $wsh.CreateShortcut($ShortcutPath)
     $shortcut.TargetPath = $TargetPath
-    if (-not [string]::IsNullOrWhiteSpace($Arguments)) {
-        $shortcut.Arguments = $Arguments
-    }
-    if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
-        $shortcut.WorkingDirectory = $WorkingDirectory
-    }
-    if (-not [string]::IsNullOrWhiteSpace($IconLocation)) {
-        $shortcut.IconLocation = $IconLocation
-    }
-    if (-not [string]::IsNullOrWhiteSpace($Description)) {
-        $shortcut.Description = $Description
-    }
+    if (-not [string]::IsNullOrWhiteSpace($Arguments)) { $shortcut.Arguments = $Arguments }
+    if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) { $shortcut.WorkingDirectory = $WorkingDirectory }
+    if (-not [string]::IsNullOrWhiteSpace($IconLocation)) { $shortcut.IconLocation = $IconLocation }
+    if (-not [string]::IsNullOrWhiteSpace($Description)) { $shortcut.Description = $Description }
     $shortcut.Save()
+}
+
+$defaultInstallDir = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    Join-Path $env:LOCALAPPDATA 'Programs\NebulaTerm'
+} else {
+    ''
+}
+
+# 交互式引导自定义安装目录与可选组件（当未显式传入 -InstallDir 且未开启 -Quiet/-DryRun 时）。
+if ([string]::IsNullOrWhiteSpace($InstallDir) -and -not $Quiet -and -not $DryRun -and (Test-IsInteractiveConsole)) {
+    Write-Output "=== NebulaTerm $appVersion 自定义安装 ==="
+    $inputDir = Read-Host "请输入安装位置（直接回车使用默认路径: $defaultInstallDir）"
+    $InstallDir = if ([string]::IsNullOrWhiteSpace($inputDir)) { $defaultInstallDir } else { $inputDir.Trim().Trim('"') }
+
+    if (-not $NoDesktopShortcut) {
+        $ansDesktop = Read-Host '是否创建桌面快捷方式？[Y/n]'
+        if (-not [string]::IsNullOrWhiteSpace($ansDesktop) -and $ansDesktop.Trim() -match '^(?i:n|no)$') {
+            $NoDesktopShortcut = $true
+        }
+    }
+    if (-not $NoStartMenuShortcut) {
+        $ansMenu = Read-Host '是否创建开始菜单快捷方式？[Y/n]'
+        if (-not [string]::IsNullOrWhiteSpace($ansMenu) -and $ansMenu.Trim() -match '^(?i:n|no)$') {
+            $NoStartMenuShortcut = $true
+        }
+    }
+    if (-not $AddToPath) {
+        $ansPath = Read-Host '是否将安装目录添加到用户 PATH 环境变量？[y/N]'
+        if (-not [string]::IsNullOrWhiteSpace($ansPath) -and $ansPath.Trim() -match '^(?i:y|yes)$') {
+            $AddToPath = $true
+        }
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+    if ([string]::IsNullOrWhiteSpace($defaultInstallDir)) {
+        throw '环境变量 LOCALAPPDATA 未设置，请显式指定 -InstallDir。'
+    }
+    $InstallDir = $defaultInstallDir
+}
+if ([string]::IsNullOrWhiteSpace($StartMenuDir) -and -not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+    $StartMenuDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\NebulaTerm'
+}
+if ([string]::IsNullOrWhiteSpace($DesktopDir)) {
+    $DesktopDir = [Environment]::GetFolderPath('Desktop')
 }
 
 try {
@@ -426,21 +560,16 @@ try {
         throw "安装源文件缺失: $sourceExe"
     }
 
-    $resolvedInstallDir = Resolve-LocalFullPath -PathValue $InstallDir
+    $resolvedInstallDir = (Resolve-LocalFullPath -PathValue $InstallDir).TrimEnd('\', '/')
     $targetExe = Join-Path $resolvedInstallDir 'nebulaterm.exe'
     $targetUninstall = Join-Path $resolvedInstallDir 'uninstall.ps1'
 
     Write-Output "正在安装 $appName $appVersion 到: $resolvedInstallDir"
 
-    # 检查目标路径是否有运行中的 NebulaTerm 实例，避免覆盖时文件被锁。
     $running = @(Get-Process -Name 'nebulaterm' -ErrorAction SilentlyContinue)
     foreach ($proc in $running) {
         $procPath = $null
-        try {
-            $procPath = $proc.MainModule.FileName
-        } catch {
-            $procPath = $null
-        }
+        try { $procPath = $proc.MainModule.FileName } catch { $procPath = $null }
         if ($procPath -and $procPath.Equals($targetExe, [System.StringComparison]::OrdinalIgnoreCase)) {
             if ($DryRun) {
                 Write-Output "[DryRun] 检测到运行中的 NebulaTerm 进程 (PID $($proc.Id))。"
@@ -465,7 +594,6 @@ try {
         }
     }
 
-    # 创建开始菜单快捷方式。
     if (-not $NoStartMenuShortcut -and -not [string]::IsNullOrWhiteSpace($StartMenuDir)) {
         $resolvedStartMenu = Resolve-LocalFullPath -PathValue $StartMenuDir
         $startMenuAppLnk = Join-Path $resolvedStartMenu 'NebulaTerm.lnk'
@@ -478,23 +606,12 @@ try {
         } else {
             New-Item -ItemType Directory -Path $resolvedStartMenu -Force | Out-Null
             Assert-NotReparsePoint -PathToCheck $resolvedStartMenu
-            New-ShortcutFile `
-                -ShortcutPath $startMenuAppLnk `
-                -TargetPath $targetExe `
-                -WorkingDirectory $resolvedInstallDir `
-                -IconLocation "$targetExe,0" `
-                -Description 'NebulaTerm - SSH & AI Terminal Workspace'
-            New-ShortcutFile `
-                -ShortcutPath $startMenuUninstallLnk `
-                -TargetPath 'powershell.exe' `
-                -Arguments "-NoProfile -ExecutionPolicy Bypass -File `"$targetUninstall`"" `
-                -WorkingDirectory $uninstallWorkDir `
-                -Description 'Uninstall NebulaTerm'
+            New-ShortcutFile -ShortcutPath $startMenuAppLnk -TargetPath $targetExe -WorkingDirectory $resolvedInstallDir -IconLocation "$targetExe,0" -Description 'NebulaTerm - SSH & AI Terminal Workspace'
+            New-ShortcutFile -ShortcutPath $startMenuUninstallLnk -TargetPath 'powershell.exe' -Arguments "-NoProfile -ExecutionPolicy Bypass -File `"$targetUninstall`" -InstallDir `"$resolvedInstallDir`"" -WorkingDirectory $uninstallWorkDir -Description 'Uninstall NebulaTerm'
             Write-Output "已创建开始菜单快捷方式: $resolvedStartMenu"
         }
     }
 
-    # 创建桌面快捷方式。
     if (-not $NoDesktopShortcut -and -not [string]::IsNullOrWhiteSpace($DesktopDir)) {
         $resolvedDesktop = Resolve-LocalFullPath -PathValue $DesktopDir
         $desktopAppLnk = Join-Path $resolvedDesktop 'NebulaTerm.lnk'
@@ -504,20 +621,40 @@ try {
             if (-not (Test-Path -LiteralPath $resolvedDesktop)) {
                 New-Item -ItemType Directory -Path $resolvedDesktop -Force | Out-Null
             }
-            New-ShortcutFile `
-                -ShortcutPath $desktopAppLnk `
-                -TargetPath $targetExe `
-                -WorkingDirectory $resolvedInstallDir `
-                -IconLocation "$targetExe,0" `
-                -Description 'NebulaTerm - SSH & AI Terminal Workspace'
+            New-ShortcutFile -ShortcutPath $desktopAppLnk -TargetPath $targetExe -WorkingDirectory $resolvedInstallDir -IconLocation "$targetExe,0" -Description 'NebulaTerm - SSH & AI Terminal Workspace'
             Write-Output "已创建桌面快捷方式: $desktopAppLnk"
         }
     }
 
-    # 注册 Windows 添加/删除程序（当前用户 HKCU）。
+    if ($AddToPath) {
+        if ($DryRun) {
+            Write-Output "[DryRun] 将添加到用户 PATH: $resolvedInstallDir"
+        } else {
+            $currentPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+            $entries = @()
+            if (-not [string]::IsNullOrWhiteSpace($currentPath)) {
+                $entries = @($currentPath.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            }
+            $alreadyExists = $false
+            foreach ($e in $entries) {
+                try {
+                    if ([System.IO.Path]::GetFullPath($e.Trim()).TrimEnd('\', '/').Equals($resolvedInstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $alreadyExists = $true
+                        break
+                    }
+                } catch {}
+            }
+            if (-not $alreadyExists) {
+                $entries += $resolvedInstallDir
+                [Environment]::SetEnvironmentVariable('Path', ($entries -join ';'), 'User')
+            }
+            Write-Output "已添加到用户 PATH 环境变量: $resolvedInstallDir"
+        }
+    }
+
     if (-not $NoRegistry -and -not [string]::IsNullOrWhiteSpace($RegistryPath)) {
-        $uninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$targetUninstall`""
-        $quietUninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$targetUninstall`" -Quiet"
+        $uninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$targetUninstall`" -InstallDir `"$resolvedInstallDir`""
+        $quietUninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$targetUninstall`" -InstallDir `"$resolvedInstallDir`" -Quiet"
         $sizeSource = if (Test-Path -LiteralPath $targetExe -PathType Leaf) { $targetExe } else { $sourceExe }
         $estimatedSizeKb = [int][Math]::Ceiling((Get-Item -LiteralPath $sizeSource).Length / 1KB)
 
@@ -543,7 +680,6 @@ try {
 
     Write-Output "$appName $appVersion 安装完成。"
 
-    # 交互式模式下询问是否立即启动 NebulaTerm（从安装目录启动，避免锁定 IExpress 临时解压目录）。
     if (-not $DryRun -and -not $Quiet -and -not $NoLaunch -and (Test-IsInteractiveConsole)) {
         $answer = Read-Host "是否立即启动 $appName？[Y/n]"
         if ([string]::IsNullOrWhiteSpace($answer) -or $answer.Trim() -match '^(?i:y|yes)$') {
@@ -573,11 +709,13 @@ NebulaTerm $AppVersion (Windows x86_64 Portable)
 ================================================
 
 快速开始 / Quick Start:
-1. 绿色便携运行：直接双击本目录中的 nebulaterm.exe 即可运行，无需管理员权限。
-2. 本地标准安装（可选）：右键或通过 PowerShell 运行 install.ps1：
+1. 绿色便携运行：直接双击本目录中的 nebulaterm.exe 即可运行，无需安装。
+2. 图形化向导安装（推荐）：从 GitHub Releases 下载 NebulaTerm-$AppVersion-windows-x86_64-setup.exe，
+   双击运行即可在可视化向导中自定义安装位置、安装范围（当前用户/所有用户）、快捷方式与 PATH 环境变量。
+3. 便携包脚本安装（可选）：右键或通过 PowerShell 运行 install.ps1：
      powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
-   安装脚本会将 NebulaTerm 复制到 %LOCALAPPDATA%\Programs\NebulaTerm\，
-   创建开始菜单与桌面快捷方式，并注册到 Windows「应用与功能」以便随时卸载。
+   交互模式可自定义安装目录、快捷方式及 PATH，也可通过命令行参数静默部署：
+     powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir "D:\Apps\NebulaTerm" -AddToPath -Quiet
 
 数据目录 / Data Directory:
 - 默认用户数据目录：%LOCALAPPDATA%\NebulaTerm
@@ -591,6 +729,7 @@ NebulaTerm $AppVersion (Windows x86_64 Portable)
 }
 
 $resolvedVersion = Resolve-PackageVersion -InputVersion $Version -RootPath $repoRoot
+$numericVersion = Get-NumericAssemblyVersion -SemVer $resolvedVersion
 $resolvedOutDir = if ([string]::IsNullOrWhiteSpace($OutDir)) {
     Join-Path $repoRoot 'dist'
 } else {
@@ -603,7 +742,8 @@ $resolvedBinaryPath = if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
 }
 
 Write-Output "=== NebulaTerm Windows 打包开始 ==="
-Write-Output "版本号   : $resolvedVersion"
+Write-Output "版本号   : $resolvedVersion (Assembly=$numericVersion)"
+Write-Output "仓库地址 : $repoUrl"
 Write-Output "输出目录 : $resolvedOutDir"
 
 if (-not $SkipBuild) {
@@ -629,9 +769,24 @@ if (-not $SkipBuild) {
 $srcPe = Assert-ValidPeExecutable -Path $resolvedBinaryPath -MinBytes 1048576 -RequireAmd64
 Write-Output ("源二进制验证通过: {0} ({1:N0} 字节, 架构 {2})" -f $srcPe.Path, $srcPe.Size, $srcPe.Machine)
 
-$iexpressPath = Join-Path $env:SystemRoot 'System32\iexpress.exe'
-if (-not (Test-Path -LiteralPath $iexpressPath -PathType Leaf)) {
-    throw "未找到 Windows 原生打包工具 iexpress.exe: $iexpressPath"
+$frameworkDir = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319'
+$cscPath = Join-Path $frameworkDir 'csc.exe'
+if (-not (Test-Path -LiteralPath $cscPath -PathType Leaf)) {
+    throw "未找到 Windows 内置 .NET Framework 64 位编译器: $cscPath"
+}
+
+$installerSrcDir = Join-Path $repoRoot 'scripts\windows-installer'
+$coreCs = Join-Path $installerSrcDir 'InstallerCore.cs'
+$setupCs = Join-Path $installerSrcDir 'SetupWizard.cs'
+$uninstallCs = Join-Path $installerSrcDir 'Uninstaller.cs'
+$manifestPath = Join-Path $installerSrcDir 'app.manifest'
+$iconPath = Join-Path $repoRoot 'crates\app\assets\branding\nebulaterm.ico'
+$logoPngPath = Join-Path $repoRoot 'crates\app\assets\branding\nebulaterm-128.png'
+
+foreach ($required in @($coreCs, $setupCs, $uninstallCs, $manifestPath, $iconPath, $logoPngPath)) {
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+        throw "缺少安装向导构建所需文件: $required"
+    }
 }
 
 New-Item -ItemType Directory -Path $resolvedOutDir -Force | Out-Null
@@ -641,84 +796,80 @@ $portableFileName = "NebulaTerm-$resolvedVersion-windows-x86_64-portable.zip"
 $finalSetupPath = Join-Path $resolvedOutDir $setupFileName
 $finalPortablePath = Join-Path $resolvedOutDir $portableFileName
 
-# 在纯 ASCII 临时目录中构建 IExpress（避免 SED 使用 ANSI 读取非 ASCII 输出路径时出错）。
 $tempRoot = Join-Path $env:TEMP ("nebulaterm-win-pkg-" + [guid]::NewGuid().ToString('N'))
-$setupStageDir = Join-Path $tempRoot 'setup'
+$payloadStageDir = Join-Path $tempRoot 'payload'
 $portableStageDir = Join-Path $tempRoot 'portable'
-$iexpressOutDir = Join-Path $tempRoot 'out'
+$buildOutDir = Join-Path $tempRoot 'out'
 
-New-Item -ItemType Directory -Path $setupStageDir, $portableStageDir, $iexpressOutDir -Force | Out-Null
+New-Item -ItemType Directory -Path $payloadStageDir, $portableStageDir, $buildOutDir -Force | Out-Null
 
 try {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
     $utf8Bom = [System.Text.UTF8Encoding]::new($true)
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
-    $uninstallContent = (New-UninstallScriptContent -AppVersion $resolvedVersion) -replace "`r?`n", "`r`n"
-    $installContent = (New-InstallScriptContent -AppVersion $resolvedVersion -RepoHomeUrl $repoUrl -UninstallScriptText $uninstallContent) -replace "`r?`n", "`r`n"
-    $readmeContent = New-PortableReadmeContent -AppVersion $resolvedVersion -RepoHomeUrl $repoUrl
+    # 1. 编译独立图形化卸载程序 uninstall.exe
+    $uninstallAsmInfoPath = Join-Path $tempRoot 'UninstallAssemblyInfo.cs'
+    [System.IO.File]::WriteAllText(
+        $uninstallAsmInfoPath,
+        (New-AssemblyInfoContent -Title 'NebulaTerm Uninstaller' -Description 'NebulaTerm Uninstaller' -NumericVersion $numericVersion -InformationalVersion $resolvedVersion),
+        $utf8NoBom
+    )
+    $stagedUninstallExe = Join-Path $payloadStageDir 'uninstall.exe'
+    Write-Output '正在编译图形化卸载程序: uninstall.exe ...'
+    Invoke-CscBuild `
+        -CscPath $cscPath `
+        -FrameworkDir $frameworkDir `
+        -OutputPath $stagedUninstallExe `
+        -SourceFiles @($coreCs, $uninstallCs, $uninstallAsmInfoPath) `
+        -IconPath $iconPath `
+        -ManifestPath $manifestPath `
+        -EmbeddedResources @("`"$logoPngPath`",NebulaTerm.Logo.png")
 
-    # 1. 准备 IExpress 安装包暂存文件（nebulaterm.exe + install.ps1 + uninstall.ps1）
-    Copy-Item -LiteralPath $resolvedBinaryPath -Destination (Join-Path $setupStageDir 'nebulaterm.exe') -Force
-    [System.IO.File]::WriteAllText((Join-Path $setupStageDir 'install.ps1'), $installContent, $utf8Bom)
-    [System.IO.File]::WriteAllText((Join-Path $setupStageDir 'uninstall.ps1'), $uninstallContent, $utf8Bom)
+    $uninstallPe = Assert-ValidPeExecutable -Path $stagedUninstallExe -MinBytes 8192 -RequireAmd64
+    Write-Output ("卸载程序编译通过: {0} ({1:N0} 字节, 架构 {2})" -f $uninstallPe.Path, $uninstallPe.Size, $uninstallPe.Machine)
 
-    $stagedSetupExe = Join-Path $iexpressOutDir $setupFileName
-    $sedPath = Join-Path $tempRoot 'nebulaterm-setup.sed'
+    # 2. 打包内嵌压缩载荷 payload.zip（nebulaterm.exe + uninstall.exe）
+    Copy-Item -LiteralPath $resolvedBinaryPath -Destination (Join-Path $payloadStageDir 'nebulaterm.exe') -Force
+    $payloadZipPath = Join-Path $tempRoot 'payload.zip'
+    Write-Output '正在压缩安装程序内嵌载荷: payload.zip ...'
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $payloadStageDir,
+        $payloadZipPath,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $false
+    )
 
-    $sedContent = @"
-[Version]
-Class=IEXPRESS
-SEDVersion=3
-[Options]
-PackagePurpose=InstallApp
-ShowInstallProgramWindow=0
-HideExtractAnimation=0
-UseLongFileName=1
-InsideCompressed=0
-CAB_FixedSize=0
-CAB_ResvCodeSigning=0
-RebootMode=N
-InstallPrompt=
-DisplayLicense=
-FinishMessage=
-TargetName=$stagedSetupExe
-FriendlyName=NebulaTerm $resolvedVersion Setup
-AppLaunched=powershell.exe -NoProfile -ExecutionPolicy Bypass -File install.ps1
-PostInstallCmd=<None>
-AdminQuietInstCmd=powershell.exe -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Quiet -NoLaunch
-UserQuietInstCmd=powershell.exe -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Quiet -NoLaunch
-SourceFiles=SourceFiles
-CompressionType=LZX
-CompressionMemory=21
-[Strings]
-FILE0="nebulaterm.exe"
-FILE1="install.ps1"
-FILE2="uninstall.ps1"
-[SourceFiles]
-SourceFiles0=$setupStageDir\
-[SourceFiles0]
-%FILE0%=
-%FILE1%=
-%FILE2%=
-"@ -replace "`r?`n", "`r`n"
-
-    # SED 文件必须采用无 BOM ASCII/ANSI 编码供 GetPrivateProfileStringA 解析。
-    [System.IO.File]::WriteAllText($sedPath, $sedContent, [System.Text.Encoding]::ASCII)
-
-    Write-Output "正在使用 iexpress.exe 构建安装程序: $setupFileName ..."
-    $iexpressProc = Start-Process -FilePath $iexpressPath -ArgumentList @('/N', '/Q', $sedPath) -Wait -PassThru
-    if ($iexpressProc.ExitCode -ne 0) {
-        throw "iexpress.exe 构建失败，退出码: $($iexpressProc.ExitCode)"
-    }
-    if (-not (Test-Path -LiteralPath $stagedSetupExe -PathType Leaf)) {
-        throw "iexpress.exe 未生成预期的安装程序: $stagedSetupExe"
-    }
+    # 3. 编译单文件图形化安装向导 NebulaTerm-<Version>-windows-x86_64-setup.exe
+    $setupAsmInfoPath = Join-Path $tempRoot 'SetupAssemblyInfo.cs'
+    [System.IO.File]::WriteAllText(
+        $setupAsmInfoPath,
+        (New-AssemblyInfoContent -Title "NebulaTerm $resolvedVersion Setup" -Description 'NebulaTerm Setup Wizard' -NumericVersion $numericVersion -InformationalVersion $resolvedVersion),
+        $utf8NoBom
+    )
+    $stagedSetupExe = Join-Path $buildOutDir $setupFileName
+    Write-Output "正在编译图形化安装向导: $setupFileName ..."
+    Invoke-CscBuild `
+        -CscPath $cscPath `
+        -FrameworkDir $frameworkDir `
+        -OutputPath $stagedSetupExe `
+        -SourceFiles @($coreCs, $setupCs, $setupAsmInfoPath) `
+        -IconPath $iconPath `
+        -ManifestPath $manifestPath `
+        -EmbeddedResources @(
+            "`"$payloadZipPath`",NebulaTerm.Payload.zip",
+            "`"$logoPngPath`",NebulaTerm.Logo.png"
+        )
 
     $setupPe = Assert-ValidPeExecutable -Path $stagedSetupExe -MinBytes 1048576 -RequireAmd64
     Copy-Item -LiteralPath $stagedSetupExe -Destination $finalSetupPath -Force
     Write-Output ("安装程序验证通过: {0} ({1:N0} 字节, 架构 {2})" -f $finalSetupPath, $setupPe.Size, $setupPe.Machine)
 
-    # 2. 准备并打包便携版 ZIP（nebulaterm.exe + README.txt + install.ps1）
+    # 4. 准备并打包便携版 ZIP（nebulaterm.exe + README.txt + install.ps1）
+    $uninstallContent = (New-UninstallScriptContent -AppVersion $resolvedVersion) -replace "`r?`n", "`r`n"
+    $installContent = (New-InstallScriptContent -AppVersion $resolvedVersion -RepoHomeUrl $repoUrl -UninstallScriptText $uninstallContent) -replace "`r?`n", "`r`n"
+    $readmeContent = New-PortableReadmeContent -AppVersion $resolvedVersion -RepoHomeUrl $repoUrl
+
     Copy-Item -LiteralPath $resolvedBinaryPath -Destination (Join-Path $portableStageDir 'nebulaterm.exe') -Force
     [System.IO.File]::WriteAllText((Join-Path $portableStageDir 'README.txt'), $readmeContent, $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $portableStageDir 'install.ps1'), $installContent, $utf8Bom)
@@ -728,7 +879,6 @@ SourceFiles0=$setupStageDir\
     }
 
     Write-Output "正在构建便携压缩包: $portableFileName ..."
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
     [System.IO.Compression.ZipFile]::CreateFromDirectory(
         $portableStageDir,
         $finalPortablePath,

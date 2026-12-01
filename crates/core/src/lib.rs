@@ -492,7 +492,22 @@ pub fn default_ai_cli_presets() -> Vec<AiCliPreset> {
     ]
 }
 
-pub const DEFAULT_UPDATE_REPO_URL: &str = "http://192.168.3.100:3300/lqy/Qshell";
+/// 旧版默认更新仓库地址（用于历史本地工作区数据的一次性无损迁移）。
+pub const LEGACY_UPDATE_REPO_URL: &str = "http://192.168.3.100:3300/lqy/Qshell";
+
+/// 默认更新仓库地址（GitHub 官方仓库）。
+pub const DEFAULT_UPDATE_REPO_URL: &str = "https://github.com/shxtmaker/NebulaTerm";
+
+/// 判断给定更新仓库地址是否为旧版内网 Gitea 默认地址（忽略首尾空白、尾斜杠与 `.git` 后缀）。
+pub fn is_legacy_default_update_repo_url(url: &str) -> bool {
+    let trimmed = url.trim().trim_end_matches('/');
+    let without_git = trimmed
+        .strip_suffix(".git")
+        .or_else(|| trimmed.strip_suffix(".GIT"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    without_git.eq_ignore_ascii_case(LEGACY_UPDATE_REPO_URL)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -798,5 +813,19 @@ mod tests {
         let serialized = serde_json::to_string(&data.hosts[0]).unwrap();
         assert!(!serialized.contains("has_saved_password"));
         assert!(!default_ai_cli_presets().is_empty());
+        assert_eq!(
+            DEFAULT_UPDATE_REPO_URL,
+            "https://github.com/shxtmaker/NebulaTerm"
+        );
+        assert!(is_legacy_default_update_repo_url(
+            "http://192.168.3.100:3300/lqy/Qshell"
+        ));
+        assert!(is_legacy_default_update_repo_url(
+            " http://192.168.3.100:3300/lqy/Qshell.git/ "
+        ));
+        assert!(!is_legacy_default_update_repo_url(DEFAULT_UPDATE_REPO_URL));
+        assert!(!is_legacy_default_update_repo_url(
+            "https://gitea.example.com/team/NebulaTerm"
+        ));
     }
 }

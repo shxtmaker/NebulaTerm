@@ -242,6 +242,7 @@ set -euo pipefail
 #
 # Usage:
 #   ./install.sh                  # User install into ~/.local (no root required)
+#   ./install.sh --interactive    # Guided prompt to customize install prefix
 #   ./install.sh --system         # System-wide install into /usr/local (requires root/sudo)
 #   ./install.sh --prefix DIR     # Custom install prefix
 #   ./install.sh --uninstall      # Remove NebulaTerm from the selected prefix
@@ -249,6 +250,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${HOME}/.local"
 UNINSTALL=0
+INTERACTIVE=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -260,12 +262,16 @@ while [[ $# -gt 0 ]]; do
             PREFIX="${2:-}"
             shift 2
             ;;
+        -i|--interactive)
+            INTERACTIVE=1
+            shift
+            ;;
         --uninstall)
             UNINSTALL=1
             shift
             ;;
         -h|--help)
-            sed -n '4,10p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '4,11p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -274,6 +280,13 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "${INTERACTIVE}" -eq 1 && "${UNINSTALL}" -eq 0 ]]; then
+    read -r -p "Install prefix [${PREFIX}]: " CUSTOM_PREFIX
+    if [[ -n "${CUSTOM_PREFIX}" ]]; then
+        PREFIX="${CUSTOM_PREFIX/#\~/$HOME}"
+    fi
+fi
 
 BIN_DIR="${PREFIX}/bin"
 APP_DIR="${PREFIX}/share/applications"
@@ -357,6 +370,10 @@ Quick Install (User, no root required):
   ./install.sh
   ~/.local/bin/nebulaterm
 
+Custom Install Directory:
+  ./install.sh --interactive
+  # or: ./install.sh --prefix /opt/nebulaterm
+
 System-wide Install:
   sudo ./install.sh --system
   nebulaterm
@@ -376,6 +393,9 @@ Runtime Requirements (Debian/Ubuntu):
 Configuration & Data Directory:
   Default: \$HOME/NebulaTerm (auto-migrates legacy \$HOME/AI-SSH on first launch;
            override with NEBULATERM_DATA_DIR or legacy AI_SSH_DATA_DIR)
+
+Repository & Releases:
+  https://github.com/shxtmaker/NebulaTerm
 EOF
 chmod 0644 "${TAR_PKG_DIR}/README.txt"
 

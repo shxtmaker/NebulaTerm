@@ -135,6 +135,7 @@ pub struct Workspace {
     drop_upload_rx: Vec<Receiver<DropUploadResult>>,
     rdp_handles: Vec<(String, RdpSessionHandle)>,
     window_hidden: bool,
+    titlebar_drag_pending: bool,
     _subscriptions: Vec<Subscription>,
     _refresh: Task<()>,
 }
@@ -706,6 +707,7 @@ impl Workspace {
             drop_upload_rx: Vec::new(),
             rdp_handles: Vec::new(),
             window_hidden: false,
+            titlebar_drag_pending: false,
             _subscriptions: vec![cmd_sub],
             _refresh: refresh,
         };
@@ -2654,11 +2656,47 @@ impl Workspace {
                         ),
                     })
                     .when_some(self.updater_download_path.as_ref(), |box_div, path| {
-                        box_div.child(hint(format!(
-                            "{}: {}",
-                            tr(lang, "updater.downloaded_prefix"),
-                            path.display()
-                        )))
+                        let installer_path = path.clone();
+                        let can_install = updater::is_direct_installer_file(path);
+                        box_div.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(hint(format!(
+                                    "{}: {}",
+                                    tr(lang, "updater.downloaded_prefix"),
+                                    path.display()
+                                )))
+                                .when(can_install, |row| {
+                                    row.child(
+                                        compact_primary_button(
+                                            "install-downloaded-update",
+                                            AppIcon::Download,
+                                            tr(lang, "updater.install").to_owned(),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match updater::launch_installer(&installer_path) {
+                                                Ok(()) => {
+                                                    let controller = cx
+                                                        .global::<crate::AppShellController>()
+                                                        .clone();
+                                                    cx.spawn(async move |_, cx| {
+                                                        let _ = cx.update(|cx| {
+                                                            controller.quit_app(cx);
+                                                        });
+                                                    })
+                                                    .detach();
+                                                }
+                                                Err(err) => {
+                                                    this.message(format!("{err:#}"), true, cx);
+                                                }
+                                            }
+                                        })),
+                                    )
+                                }),
+                        )
                     }),
             )
             // 6. 本地工作区与操作栏
@@ -3012,43 +3050,89 @@ impl Workspace {
             px(0.)
         };
 
-        let make_drag_region = |id: &'static str, content: Div| {
-            div()
-                .size_full()
-                .pt(drag_top_inset)
-                .child(
-                    content
-                        .id(id)
-                        .size_full()
-                        .window_control_area(WindowControlArea::Drag)
-                        .when(is_macos, |d| {
-                            d.on_mouse_down(MouseButton::Left, |ev, window, _| {
-                                if ev.click_count == 2 {
-                                    window.titlebar_double_click();
-                                }
-                            })
-                        })
-                        .when(is_linux_csd, |d| {
-                            d.on_mouse_down(MouseButton::Left, |ev, window, _| {
-                                if ev.click_count == 2 {
-                                    window.zoom_window();
-                                } else {
-                                    window.start_window_move();
-                                }
-                            })
-                            .on_mouse_down(MouseButton::Right, |ev, window, _| {
-                                window.show_window_menu(ev.position);
-                            })
-                        }),
-                )
-        };
+        // 覆盖标题栏全部非交互区域的底层拖拽命中层（先于前景按钮绘制，按钮通过 `.occlude()` 拦截命中）。
+        let drag_backdrop = div()
+            .id("titlebar-drag-area")
+            .absolute()
+            .top(drag_top_inset)
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    if is_macos && ev.click_count == 2 {
+                        window.titlebar_double_click();
+                        return;
+                    }
+                    if is_windows && ev.click_count == 2 {
+                        // 统一拦截客户端/非客户端双击，避免重复触发并确保最大化/还原均可正常切换。
+                        this.titlebar_drag_pending = false;
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        if let Some(hwnd) = crate::window_hwnd(window) {
+                            crate::tray::toggle_maximize_window(hwnd);
+                        }
+                        return;
+                    }
+                    if is_linux_csd && ev.click_count == 2 {
+                        this.titlebar_drag_pending = false;
+                        window.zoom_window();
+                        return;
+                    }
+                    if (is_windows || is_linux_csd) && ev.click_count == 1 {
+                        // 注意：不可在此调用 prevent_default/stop_propagation，
+                        // 否则会阻断 Windows 原生 WM_NCLBUTTONDOWN(HTCAPTION) 拖拽。
+                        this.titlebar_drag_pending = true;
+                    }
+                }),
+            )
+            .on_mouse_down_out(cx.listener(|this, _, _, _| {
+                this.titlebar_drag_pending = false;
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.titlebar_drag_pending = false;
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
+                if !this.titlebar_drag_pending {
+                    return;
+                }
+                this.titlebar_drag_pending = false;
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                if is_windows {
+                    // 回退路径：若首击时 WM_NCHITTEST 因旧命中缓存落入客户端区，则主动交由系统拖拽。
+                    if let Some(hwnd) = crate::window_hwnd(window) {
+                        crate::tray::start_window_move(hwnd);
+                    } else {
+                        cx.global::<crate::AppShellController>()
+                            .start_window_move(window.window_handle());
+                    }
+                } else if is_linux_csd {
+                    window.start_window_move();
+                }
+            }))
+            .when(is_linux_csd, |d| {
+                d.on_mouse_down(MouseButton::Right, |ev, window, _| {
+                    window.show_window_menu(ev.position);
+                })
+            });
 
-        let brand_inner = div()
+        let brand_zone = div()
+            .h_full()
+            .flex_shrink_0()
+            .when(sidebar_visible, |d| d.w(px(228.)))
+            .border_r_1()
+            .border_color(theme::border())
             .flex()
             .items_center()
             .gap_2()
             .px_3p5()
-            .pb(drag_top_inset)
             .when(is_macos && !is_fullscreen, |d| d.pl(px(76.)))
             .child(
                 img(BRAND_LOGO_PATH)
@@ -3075,15 +3159,8 @@ impl Workspace {
                 )
             });
 
-        let brand_zone = div()
-            .h_full()
-            .flex_shrink_0()
-            .when(sidebar_visible, |d| d.w(px(228.)))
-            .border_r_1()
-            .border_color(theme::border())
-            .child(make_drag_region("titlebar-brand-drag", brand_inner));
-
         let workspace_switcher = segmented_group(30.)
+            .occlude()
             .child(
                 segment_item(
                     "vault-tab",
@@ -3135,12 +3212,14 @@ impl Workspace {
             |id: &'static str, kind: AppIcon, area: WindowControlArea, is_close: bool| {
                 div()
                     .id(id)
+                    .occlude()
                     .w(px(44.))
                     .h_full()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
+                    .cursor_pointer()
                     .text_color(theme::muted())
                     .hover(move |s| {
                         if is_close {
@@ -3149,33 +3228,66 @@ impl Workspace {
                             s.bg(theme::hover()).text_color(theme::text())
                         }
                     })
-                    .when(is_windows, |d| d.window_control_area(area))
-                    .when(is_linux_csd, |d| {
-                        d.on_mouse_down(MouseButton::Left, |_, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        })
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
+                    .active(move |s| {
+                        if is_close {
+                            s.bg(rgb(0xa32216)).text_color(rgb(0xffffff))
+                        } else {
+                            s.bg(theme::elevated()).text_color(theme::text())
+                        }
+                    })
+                    // 使用标准客户端鼠标捕获与点击事件处理三键，规避 GPUI 0.2.2 Windows
+                    // 非客户端 `nc_button_pressed` 无 SetCapture 丢点击及 `zoom()` 无法还原的问题。
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        if is_windows {
+                            match area {
+                                WindowControlArea::Min => {
+                                    if let Some(hwnd) = crate::window_hwnd(window) {
+                                        crate::tray::minimize_window(hwnd);
+                                    } else {
+                                        window.minimize_window();
+                                    }
+                                }
+                                WindowControlArea::Max => {
+                                    if let Some(hwnd) = crate::window_hwnd(window) {
+                                        crate::tray::toggle_maximize_window(hwnd);
+                                    } else {
+                                        window.zoom_window();
+                                    }
+                                }
+                                WindowControlArea::Close => {
+                                    if let Some(hwnd) = crate::window_hwnd(window) {
+                                        crate::tray::request_close_window(hwnd);
+                                    } else {
+                                        window.remove_window();
+                                    }
+                                }
+                                WindowControlArea::Drag => {}
+                            }
+                        } else if is_linux_csd {
                             match area {
                                 WindowControlArea::Min => window.minimize_window(),
                                 WindowControlArea::Max => window.zoom_window(),
                                 WindowControlArea::Close => window.remove_window(),
                                 WindowControlArea::Drag => {}
                             }
-                        })
+                        }
                     })
                     .child(icon(kind, 12.))
             };
 
-        div()
+        let interactive_bar = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .items_center()
-            .h(px(44.))
-            .flex_shrink_0()
-            .bg(theme::sidebar())
-            .border_b_1()
-            .border_color(theme::border())
+            .child(drag_backdrop)
             .child(brand_zone)
             .child(
                 div()
@@ -3201,6 +3313,7 @@ impl Workspace {
                                 row.child(
                                     div()
                                         .id("session-tabs-scroll")
+                                        .occlude()
                                         .min_w_0()
                                         .overflow_x_scroll()
                                         .flex()
@@ -3304,13 +3417,7 @@ impl Workspace {
                                     }),
                                 ),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(24.))
-                                    .h_full()
-                                    .child(make_drag_region("titlebar-drag-spacer", div())),
-                            ),
+                            .child(div().flex_1().min_w(px(24.)).h_full()),
                     ),
             )
             .child(
@@ -3373,7 +3480,17 @@ impl Workspace {
                             cx.notify();
                         })),
                     ),
-            )
+            );
+
+        div()
+            .flex()
+            .items_center()
+            .h(px(44.))
+            .flex_shrink_0()
+            .bg(theme::sidebar())
+            .border_b_1()
+            .border_color(theme::border())
+            .child(interactive_bar)
             .when(show_window_controls, |bar| {
                 bar.child(div().w(px(1.)).h(px(18.)).flex_shrink_0().bg(theme::border()))
                     .child(
@@ -3843,61 +3960,13 @@ impl Render for Workspace {
             _ => self.render_library(window, cx).into_any_element(),
         };
 
-        div()
-            .relative()
-            .size_full()
+        let body_shell = div()
+            .id("workspace-body")
+            .track_focus(&self.focus)
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
-            .bg(theme::solid_background())
-            .text_color(theme::text())
-            .font_family(theme::ui_font())
-            .text_sm()
-            .id("workspace")
-            .track_focus(&self.focus)
-            .key_context("Workspace")
-            .when_some(wallpaper, |root, path| {
-                root.child(
-                    img(path)
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .object_fit(ObjectFit::Cover)
-                        .opacity(wallpaper_opacity),
-                )
-            })
-            .on_action(cx.listener(|this, _: &FocusHosts, window, cx| {
-                this.page = Page::Hosts;
-                this.sync_terminal_visibility(cx);
-                this.sync_monitor_visibility(cx);
-                this.search.update(cx, |input, cx| input.focus(window, cx));
-                cx.notify();
-            }))
-            .on_action(
-                cx.listener(|this, _: &NewLocalTerminal, window, cx| {
-                    this.connect(None, window, cx)
-                }),
-            )
-            .on_action(cx.listener(|this, _: &NewWindow, _, cx| {
-                this.open_new_window(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleAssistant, _, cx| {
-                this.ai_visible = !this.ai_visible;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &CloseTerminal, window, cx| {
-                if let Some(index) = this.active_session {
-                    this.close_session(index, window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &NextTerminal, window, cx| {
-                if !this.sessions.is_empty() {
-                    let index = this
-                        .active_session
-                        .map_or(0, |index| (index + 1) % this.sessions.len());
-                    this.activate_session(index, window, cx);
-                }
-            }))
-            .child(self.render_titlebar(window, cx))
             .when(!self.notice.is_empty(), |body| {
                 let err_flag = self.notice_error;
                 body.child(
@@ -4043,7 +4112,65 @@ impl Render for Workspace {
                     )
                     .child(div().flex_1())
                     .child(format!("NebulaTerm v{}", env!("CARGO_PKG_VERSION"))),
+            );
+
+        // 注意：根容器不挂载 `track_focus`，避免 GPUI 对焦点容器的 `MouseDown` 自动调用
+        // `window.prevent_default()` 从而吞掉 Windows 标题栏的 `WM_NCLBUTTONDOWN(HTCAPTION)`。
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::solid_background())
+            .text_color(theme::text())
+            .font_family(theme::ui_font())
+            .text_sm()
+            .id("workspace")
+            .key_context("Workspace")
+            .when_some(wallpaper, |root, path| {
+                root.child(
+                    img(path)
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .opacity(wallpaper_opacity),
+                )
+            })
+            .on_action(cx.listener(|this, _: &FocusHosts, window, cx| {
+                this.page = Page::Hosts;
+                this.sync_terminal_visibility(cx);
+                this.sync_monitor_visibility(cx);
+                this.search.update(cx, |input, cx| input.focus(window, cx));
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|this, _: &NewLocalTerminal, window, cx| {
+                    this.connect(None, window, cx)
+                }),
             )
+            .on_action(cx.listener(|this, _: &NewWindow, _, cx| {
+                this.open_new_window(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAssistant, _, cx| {
+                this.ai_visible = !this.ai_visible;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CloseTerminal, window, cx| {
+                if let Some(index) = this.active_session {
+                    this.close_session(index, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextTerminal, window, cx| {
+                if !this.sessions.is_empty() {
+                    let index = this
+                        .active_session
+                        .map_or(0, |index| (index + 1) % this.sessions.len());
+                    this.activate_session(index, window, cx);
+                }
+            }))
+            .child(self.render_titlebar(window, cx))
+            .child(body_shell)
             .when_some(self.confirmation.clone(), |body, action| {
                 body.child(self.render_confirmation(&action, cx))
             })
@@ -4311,11 +4438,28 @@ mod tests {
             "15",
             "20000",
             "",
-            "http://192.168.3.100:3300/lqy/Qshell",
+            "https://github.com/shxtmaker/NebulaTerm",
         )
         .unwrap();
         assert_eq!(ok.terminal_font_size, 15.0);
         assert_eq!(ok.terminal_scrollback, 20000);
+        assert_eq!(
+            ok.update_repo_url,
+            "https://github.com/shxtmaker/NebulaTerm"
+        );
+        let ok_gitea = validate_settings_preferences(
+            &prev,
+            "claude",
+            "14",
+            "10000",
+            "",
+            "http://192.168.3.100:3300/lqy/Qshell",
+        )
+        .unwrap();
+        assert_eq!(
+            ok_gitea.update_repo_url,
+            "http://192.168.3.100:3300/lqy/Qshell"
+        );
         assert!(
             validate_settings_preferences(&prev, "claude", "14", "10000", "", "ftp://bad/url")
                 .is_err()

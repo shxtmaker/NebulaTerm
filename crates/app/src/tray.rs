@@ -190,6 +190,46 @@ pub fn apply_window_theme(hwnd: isize, is_dark: bool) {
     let _ = (hwnd, is_dark);
 }
 
+/// 触发 Windows 原生标题栏拖动移动（作为 `WM_NCHITTEST` 首击回退路径）。
+pub fn start_window_move(hwnd: isize) {
+    #[cfg(windows)]
+    win32_tray::start_window_move(hwnd);
+    #[cfg(not(windows))]
+    let _ = hwnd;
+}
+
+/// 最小化指定 Windows 窗口。
+pub fn minimize_window(hwnd: isize) {
+    #[cfg(windows)]
+    win32_tray::minimize_window(hwnd);
+    #[cfg(not(windows))]
+    let _ = hwnd;
+}
+
+/// 切换指定 Windows 窗口的最大化 / 还原状态（修复 GPUI 0.2.2 `zoom()` 无法还原的问题）。
+pub fn toggle_maximize_window(hwnd: isize) {
+    #[cfg(windows)]
+    win32_tray::toggle_maximize_window(hwnd);
+    #[cfg(not(windows))]
+    let _ = hwnd;
+}
+
+/// 向指定 Windows 窗口投递 `WM_CLOSE` 消息（完整触发 `on_window_should_close` 与托盘保活策略）。
+pub fn request_close_window(hwnd: isize) {
+    #[cfg(windows)]
+    win32_tray::request_close_window(hwnd);
+    #[cfg(not(windows))]
+    let _ = hwnd;
+}
+
+/// 将屏幕坐标打包为 Win32 `LPARAM`（兼容多显示器负坐标）。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn pack_screen_point_lparam(x: i32, y: i32) -> isize {
+    let low = (x as i16) as u16 as usize;
+    let high = (y as i16) as u16 as usize;
+    ((high << 16) | low) as isize
+}
+
 /// 将字符串编码为带结尾 NUL 的定长 UTF-16 缓冲区。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
@@ -226,7 +266,9 @@ mod win32_tray {
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
     const WM_SETICON: u32 = 0x0080;
+    const WM_NCLBUTTONDOWN: u32 = 0x00A1;
     const WM_COMMAND: u32 = 0x0111;
+    const HTCAPTION: usize = 2;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
@@ -263,7 +305,9 @@ mod win32_tray {
     const TPM_RETURNCMD: u32 = 0x0100;
 
     const SW_HIDE: i32 = 0;
+    const SW_MAXIMIZE: i32 = 3;
     const SW_SHOW: i32 = 5;
+    const SW_MINIMIZE: i32 = 6;
     const SW_RESTORE: i32 = 9;
 
     const CMD_SHOW: usize = 1001;
@@ -385,10 +429,12 @@ mod win32_tray {
         ) -> i32;
         fn DestroyMenu(h_menu: Hmenu) -> i32;
         fn GetCursorPos(lp_point: *mut POINT) -> i32;
+        fn ReleaseCapture() -> i32;
         fn SetForegroundWindow(h_wnd: Hwnd) -> i32;
         fn ShowWindow(h_wnd: Hwnd, n_cmd_show: i32) -> i32;
         fn IsWindowVisible(h_wnd: Hwnd) -> i32;
         fn IsIconic(h_wnd: Hwnd) -> i32;
+        fn IsZoomed(h_wnd: Hwnd) -> i32;
         fn EnumThreadWindows(
             dw_thread_id: u32,
             lpfn: unsafe extern "system" fn(Hwnd, isize) -> i32,
@@ -812,11 +858,55 @@ mod win32_tray {
             }
         }
     }
+
+    pub fn start_window_move(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let h = hwnd as Hwnd;
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe {
+            ReleaseCapture();
+            GetCursorPos(&mut pt);
+            let lparam = super::pack_screen_point_lparam(pt.x, pt.y);
+            PostMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, lparam);
+        }
+    }
+
+    pub fn minimize_window(hwnd: isize) {
+        if hwnd != 0 {
+            unsafe {
+                ShowWindow(hwnd as Hwnd, SW_MINIMIZE);
+            }
+        }
+    }
+
+    pub fn toggle_maximize_window(hwnd: isize) {
+        if hwnd != 0 {
+            let h = hwnd as Hwnd;
+            unsafe {
+                let cmd = if IsZoomed(h) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                ShowWindow(h, cmd);
+            }
+        }
+    }
+
+    pub fn request_close_window(hwnd: isize) {
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd as Hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{TrayLabels, encode_utf16_fixed};
+    use super::{TrayLabels, encode_utf16_fixed, pack_screen_point_lparam};
     use core_model::i18n::Lang;
 
     #[test]
@@ -836,5 +926,16 @@ mod tests {
         let buf = encode_utf16_fixed::<6>("HelloWorld");
         assert_eq!(buf[5], 0);
         assert_eq!(String::from_utf16_lossy(&buf[..5]), "Hello");
+    }
+
+    #[test]
+    fn pack_screen_point_lparam_preserves_signed_coordinates() {
+        let pos = pack_screen_point_lparam(320, 24);
+        assert_eq!((pos as u16) as i16, 320);
+        assert_eq!(((pos as usize >> 16) as u16) as i16, 24);
+
+        let neg = pack_screen_point_lparam(-480, -12);
+        assert_eq!((neg as u16) as i16, -480);
+        assert_eq!(((neg as usize >> 16) as u16) as i16, -12);
     }
 }
