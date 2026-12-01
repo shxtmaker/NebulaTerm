@@ -276,7 +276,9 @@ impl TerminalSession {
             Mode::Terminal,
             policy.as_deref(),
             askpass_enabled,
-            jump_proxy.as_ref().map(JumpProxySetup::proxy_command_option),
+            jump_proxy
+                .as_ref()
+                .map(JumpProxySetup::proxy_command_option),
         )?;
         options.apply(&mut args)?;
         command.args(args);
@@ -854,7 +856,11 @@ mod tests {
             .expect("output must bump generation");
         assert!(after_output.generation > initial.generation);
         assert!(after_output.visible_text().contains("row-29"));
-        assert!(session.viewport_if_changed(after_output.generation).is_none());
+        assert!(
+            session
+                .viewport_if_changed(after_output.generation)
+                .is_none()
+        );
 
         // resize 应递增代际号并返回新尺寸视口。
         session.resize_parser(14, 28);
@@ -863,13 +869,25 @@ mod tests {
             .expect("resize must bump generation");
         assert_eq!(after_resize.size(), (14, 28));
         assert_eq!(after_resize.cell_count(), 14 * 28);
-        assert!(session.viewport_if_changed(after_resize.generation).is_none());
+        assert!(
+            session
+                .viewport_if_changed(after_resize.generation)
+                .is_none()
+        );
 
         // 已在底部时向下滚动或 scroll_to_bottom 不应产生无效代际号变化。
         assert_eq!(session.scroll(-3), 0);
-        assert!(session.viewport_if_changed(after_resize.generation).is_none());
+        assert!(
+            session
+                .viewport_if_changed(after_resize.generation)
+                .is_none()
+        );
         session.scroll_to_bottom();
-        assert!(session.viewport_if_changed(after_resize.generation).is_none());
+        assert!(
+            session
+                .viewport_if_changed(after_resize.generation)
+                .is_none()
+        );
 
         // 向上滚动改变 scrollback 后应触发更新；到顶后继续上滚不触发。
         assert_eq!(session.scroll(5), 5);
@@ -877,7 +895,11 @@ mod tests {
             .viewport_if_changed(after_resize.generation)
             .expect("scroll change must bump generation");
         assert_eq!(after_scroll.scrollback(), 5);
-        assert!(session.viewport_if_changed(after_scroll.generation).is_none());
+        assert!(
+            session
+                .viewport_if_changed(after_scroll.generation)
+                .is_none()
+        );
 
         let max_scroll = session.scroll(10_000);
         assert_eq!(max_scroll, 10);

@@ -666,14 +666,21 @@ fn migrate_legacy_default_cli_executable(connection: &Connection) -> Result<()> 
     let (_, mut workspace) = read_workspace(connection)?;
     let is_auto = workspace.preferences.ai_cli_id.trim().is_empty()
         || workspace.preferences.ai_cli_id.eq_ignore_ascii_case("auto");
-    let is_legacy_or_empty = |path: &Path| {
-        path.as_os_str().is_empty() || path == Path::new("qodercli")
-    };
+    let is_legacy_or_empty =
+        |path: &Path| path.as_os_str().is_empty() || path == Path::new("qodercli");
     if is_auto
         && is_legacy_or_empty(&workspace.preferences.ai_cli_executable)
         && is_legacy_or_empty(&workspace.preferences.qoder_executable)
-        && (!workspace.preferences.ai_cli_executable.as_os_str().is_empty()
-            || !workspace.preferences.qoder_executable.as_os_str().is_empty())
+        && (!workspace
+            .preferences
+            .ai_cli_executable
+            .as_os_str()
+            .is_empty()
+            || !workspace
+                .preferences
+                .qoder_executable
+                .as_os_str()
+                .is_empty())
     {
         workspace.preferences.ai_cli_executable = std::path::PathBuf::new();
         workspace.preferences.qoder_executable = std::path::PathBuf::new();

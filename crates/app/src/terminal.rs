@@ -14,8 +14,8 @@ use anyhow::{Context as _, Result, bail};
 use core_model::i18n::{Lang, tr};
 use gpui::{prelude::*, *};
 use ssh_transport::{
-    SerialSession, TelnetSession, TerminalSession, TerminalViewport, ViewportCell,
-    ZmodemDirection, ZmodemEvent,
+    SerialSession, TelnetSession, TerminalSession, TerminalViewport, ViewportCell, ZmodemDirection,
+    ZmodemEvent,
 };
 use std::{
     fs::{File, OpenOptions},
@@ -413,8 +413,12 @@ impl SessionRecorder {
             .open(&path)
             .with_context(|| format!("Open session log {}", path.display()))?;
         let mut writer = BufWriter::new(file);
-        writeln!(writer, "# NebulaTerm session log started at {} UTC", utc_timestamp_now())
-            .context("Write session log header")?;
+        writeln!(
+            writer,
+            "# NebulaTerm session log started at {} UTC",
+            utc_timestamp_now()
+        )
+        .context("Write session log header")?;
         writer.flush().context("Flush session log header")?;
         Ok(Self {
             path,
@@ -446,7 +450,8 @@ impl SessionRecorder {
                 write!(self.writer, "[{ts}] ")?;
                 self.at_line_start = false;
             }
-            self.writer.write_all(ch.encode_utf8(&mut [0; 4]).as_bytes())?;
+            self.writer
+                .write_all(ch.encode_utf8(&mut [0; 4]).as_bytes())?;
             if ch == '\n' {
                 self.at_line_start = true;
             }
@@ -464,7 +469,11 @@ impl SessionRecorder {
             writeln!(self.writer)?;
             self.at_line_start = true;
         }
-        writeln!(self.writer, "# NebulaTerm session log stopped at {} UTC", utc_timestamp_now())?;
+        writeln!(
+            self.writer,
+            "# NebulaTerm session log stopped at {} UTC",
+            utc_timestamp_now()
+        )?;
         self.writer.flush()?;
         Ok(())
     }
@@ -774,7 +783,10 @@ impl TerminalView {
     }
 
     /// 注册外部文件拖拽回调（供 `shell.rs` 绑定 SFTP / ZMODEM 上传）。
-    pub fn on_files_dropped(&mut self, handler: impl Fn(Vec<PathBuf>, &mut Window, &mut App) + 'static) {
+    pub fn on_files_dropped(
+        &mut self,
+        handler: impl Fn(Vec<PathBuf>, &mut Window, &mut App) + 'static,
+    ) {
         self.on_files_dropped_cb = Some(Rc::new(handler));
     }
 
@@ -829,10 +841,8 @@ impl TerminalView {
         if !zmodem_events.is_empty() {
             for ev in zmodem_events {
                 if let ZmodemEvent::Completed { filename, .. } = &ev {
-                    self.notice = Some(format!(
-                        "{}: {filename}",
-                        tr(self.lang, "zmodem.completed")
-                    ));
+                    self.notice =
+                        Some(format!("{}: {filename}", tr(self.lang, "zmodem.completed")));
                 } else if let ZmodemEvent::Failed { error, .. } = &ev {
                     self.error = Some(format!("{}: {error}", tr(self.lang, "zmodem.failed")));
                 }
@@ -920,10 +930,7 @@ impl TerminalView {
         if trimmed.is_empty() {
             bail!("{}", tr(self.lang, "terminal.enter_cmd_first"));
         }
-        if trimmed
-            .chars()
-            .any(|ch| ch.is_control() && ch != '\t')
-        {
+        if trimmed.chars().any(|ch| ch.is_control() && ch != '\t') {
             bail!("{}", tr(self.lang, "terminal.ctrl_chars_err"));
         }
         let payload = format!("{trimmed}\r");
@@ -974,12 +981,9 @@ impl TerminalView {
             .clone()
             .unwrap_or_else(default_downloads_dir);
         cx.spawn(async move |this, cx| {
-            let picked = smol::unblock(move || {
-                rfd::FileDialog::new()
-                    .set_directory(&initial)
-                    .pick_folder()
-            })
-            .await;
+            let picked =
+                smol::unblock(move || rfd::FileDialog::new().set_directory(&initial).pick_folder())
+                    .await;
             if let Some(dir) = picked {
                 let _ = this.update(cx, |view, cx| {
                     if let Err(err) = view.accept_zmodem_receive(dir, cx) {
@@ -1003,10 +1007,8 @@ impl TerminalView {
             {
                 let _ = this.update(cx, |view, cx| {
                     if let Err(err) = view.start_zmodem_send(files, cx) {
-                        view.error = Some(format!(
-                            "{}: {err:#}",
-                            tr(view.lang, "zmodem.send_failed")
-                        ));
+                        view.error =
+                            Some(format!("{}: {err:#}", tr(view.lang, "zmodem.send_failed")));
                         cx.notify();
                     }
                 });
@@ -1073,10 +1075,7 @@ impl TerminalView {
             && self.backend.supports_zmodem()
         {
             if let Err(err) = self.start_zmodem_send(files, cx) {
-                self.error = Some(format!(
-                    "{}: {err:#}",
-                    tr(self.lang, "zmodem.send_failed")
-                ));
+                self.error = Some(format!("{}: {err:#}", tr(self.lang, "zmodem.send_failed")));
                 cx.notify();
             }
             return;
@@ -1462,7 +1461,11 @@ impl TerminalView {
                 .border_color(theme::accent())
                 .text_xs()
                 .child(icon_badge(AppIcon::Download, "ZMODEM", theme::accent()))
-                .child(div().text_color(theme::text()).child(tr(lang, "zmodem.receive").to_owned()))
+                .child(
+                    div()
+                        .text_color(theme::text())
+                        .child(tr(lang, "zmodem.receive").to_owned()),
+                )
                 .child(div().flex_1())
                 .child(
                     banner_btn(
@@ -1518,7 +1521,11 @@ impl TerminalView {
                 .border_color(theme::accent())
                 .text_xs()
                 .child(icon_badge(AppIcon::Upload, "ZMODEM", theme::accent()))
-                .child(div().text_color(theme::text()).child(tr(lang, "zmodem.send").to_owned()))
+                .child(
+                    div()
+                        .text_color(theme::text())
+                        .child(tr(lang, "zmodem.send").to_owned()),
+                )
                 .child(div().flex_1())
                 .child(
                     banner_btn(
@@ -1550,7 +1557,9 @@ impl TerminalView {
             } => {
                 let (dir_tag, dir_icon) = match direction {
                     ZmodemDirection::Send => (tr(lang, "zmodem.dir_upload"), AppIcon::Upload),
-                    ZmodemDirection::Receive => (tr(lang, "zmodem.dir_download"), AppIcon::Download),
+                    ZmodemDirection::Receive => {
+                        (tr(lang, "zmodem.dir_download"), AppIcon::Download)
+                    }
                 };
                 let pct = total_bytes
                     .filter(|&t| t > 0)
@@ -1574,8 +1583,17 @@ impl TerminalView {
                     .border_t_1()
                     .border_color(theme::green())
                     .text_xs()
-                    .child(icon_badge(dir_icon, format!("ZMODEM · {dir_tag}"), theme::green()))
-                    .child(div().text_color(theme::text()).truncate().child(filename.clone()))
+                    .child(icon_badge(
+                        dir_icon,
+                        format!("ZMODEM · {dir_tag}"),
+                        theme::green(),
+                    ))
+                    .child(
+                        div()
+                            .text_color(theme::text())
+                            .truncate()
+                            .child(filename.clone()),
+                    )
                     .child(div().text_color(theme::muted()).child(size_text))
                     .child(div().flex_1())
                     .child(
@@ -1722,11 +1740,17 @@ impl Render for TerminalView {
         let (status, status_color) = if let Some(error) = &self.error {
             (error.clone(), theme::red())
         } else if self.finished {
-            (tr(lang, "terminal.status_exited").to_owned(), theme::amber())
+            (
+                tr(lang, "terminal.status_exited").to_owned(),
+                theme::amber(),
+            )
         } else if let Some(notice) = &self.notice {
             (notice.clone(), theme::amber())
         } else {
-            (tr(lang, "terminal.status_running").to_owned(), theme::muted())
+            (
+                tr(lang, "terminal.status_running").to_owned(),
+                theme::muted(),
+            )
         };
         let zmodem_banner = self.render_zmodem_banner(cx);
         let recording = self.is_recording();
@@ -2360,9 +2384,7 @@ mod tests {
         );
         assert_eq!(visible_cursor(&viewport), (2, 4));
         assert!(
-            viewport.hide_cursor()
-                && viewport.application_cursor()
-                && viewport.bracketed_paste()
+            viewport.hide_cursor() && viewport.application_cursor() && viewport.bracketed_paste()
         );
     }
 
@@ -2371,11 +2393,26 @@ mod tests {
         let mut parser = vt100::Parser::new(3, 12, 0);
         parser.process("ab界cd\r\nsecond".as_bytes());
         let viewport = TerminalViewport::from_parser(&parser, 1);
-        assert_eq!(selection_range(&viewport, ((0, 1), (0, 3))), ((0, 1), (0, 4)));
-        assert_eq!(selection_range(&viewport, ((0, 3), (0, 1))), ((0, 1), (0, 4)));
-        assert_eq!(selection_range(&viewport, ((0, 2), (0, 2))), ((0, 2), (0, 4)));
-        assert_eq!(selection_range(&viewport, ((0, 3), (0, 3))), ((0, 2), (0, 4)));
-        assert_eq!(selection_range(&viewport, ((0, 4), (1, 2))), ((0, 4), (1, 3)));
+        assert_eq!(
+            selection_range(&viewport, ((0, 1), (0, 3))),
+            ((0, 1), (0, 4))
+        );
+        assert_eq!(
+            selection_range(&viewport, ((0, 3), (0, 1))),
+            ((0, 1), (0, 4))
+        );
+        assert_eq!(
+            selection_range(&viewport, ((0, 2), (0, 2))),
+            ((0, 2), (0, 4))
+        );
+        assert_eq!(
+            selection_range(&viewport, ((0, 3), (0, 3))),
+            ((0, 2), (0, 4))
+        );
+        assert_eq!(
+            selection_range(&viewport, ((0, 4), (1, 2))),
+            ((0, 4), (1, 3))
+        );
 
         // 仅光标或样式变化不应破坏可见文本一致性，内容变更时应使选区失效。
         parser.process(b"\x1b[2;1H");

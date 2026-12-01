@@ -177,19 +177,11 @@ fn run_remote_exec(
     let mut child = OwnedChild::spawn(&mut command)
         .context("Start SSH monitor command; OpenSSH ssh must be installed")?;
     let mut stdout = Capture::start(
-        child
-            .child_mut()
-            .stdout
-            .take()
-            .context("Open SSH stdout")?,
+        child.child_mut().stdout.take().context("Open SSH stdout")?,
         MAX_MONITOR_OUTPUT_BYTES,
     )?;
     let stderr = Capture::start(
-        child
-            .child_mut()
-            .stderr
-            .take()
-            .context("Open SSH stderr")?,
+        child.child_mut().stderr.take().context("Open SSH stderr")?,
         64 * 1024,
     )?;
 
@@ -277,10 +269,8 @@ pub fn parse_remote_resources(
         counters.net_rx_bytes = rx;
         counters.net_tx_bytes = tx;
         if let (Some(prev), Some(dt)) = (prev, elapsed_secs) {
-            sample.net_rx_bytes_per_sec =
-                (rx.saturating_sub(prev.net_rx_bytes) as f64 / dt) as u64;
-            sample.net_tx_bytes_per_sec =
-                (tx.saturating_sub(prev.net_tx_bytes) as f64 / dt) as u64;
+            sample.net_rx_bytes_per_sec = (rx.saturating_sub(prev.net_rx_bytes) as f64 / dt) as u64;
+            sample.net_tx_bytes_per_sec = (tx.saturating_sub(prev.net_tx_bytes) as f64 / dt) as u64;
         }
     }
 
@@ -384,8 +374,11 @@ fn parse_proc_meminfo(section: &str) -> (u64, u64, u64, u64) {
             _ => {}
         }
     }
-    let avail_kb =
-        mem_available_kb.unwrap_or_else(|| mem_free_kb.saturating_add(buffers_kb).saturating_add(cached_kb));
+    let avail_kb = mem_available_kb.unwrap_or_else(|| {
+        mem_free_kb
+            .saturating_add(buffers_kb)
+            .saturating_add(cached_kb)
+    });
     let mem_used_kb = mem_total_kb.saturating_sub(avail_kb);
     let swap_used_kb = swap_total_kb.saturating_sub(swap_free_kb);
     (
@@ -424,11 +417,7 @@ fn parse_bsd_fallback(bsd_sys: &str, vmstat: &str) -> (u64, u64, f32) {
                 page_size = num.parse().unwrap_or(4096);
             }
         } else if let Some((k, v)) = line.split_once(':') {
-            let pages = v
-                .trim()
-                .trim_end_matches('.')
-                .parse::<u64>()
-                .unwrap_or(0);
+            let pages = v.trim().trim_end_matches('.').parse::<u64>().unwrap_or(0);
             match k.trim() {
                 "Pages active" => active_pages = pages,
                 "Pages wired down" => wired_pages = pages,
@@ -944,8 +933,12 @@ mod windows_impl {
                 .min(swap_total_bytes);
 
             let (disk_used_bytes, disk_total_bytes) = read_system_disk_usage();
-            let (disk_read_bytes_per_sec, disk_write_bytes_per_sec, net_rx_bytes_per_sec, net_tx_bytes_per_sec) =
-                self.pdh.as_mut().map_or((0, 0, 0, 0), PdhSampler::collect);
+            let (
+                disk_read_bytes_per_sec,
+                disk_write_bytes_per_sec,
+                net_rx_bytes_per_sec,
+                net_tx_bytes_per_sec,
+            ) = self.pdh.as_mut().map_or((0, 0, 0, 0), PdhSampler::collect);
 
             Ok(ResourceSample {
                 timestamp_ms: now_epoch_ms(),
@@ -985,12 +978,7 @@ mod windows_impl {
         let mut total_free = 0u64;
         // SAFETY: null-terminated root path and valid u64 pointers.
         if unsafe {
-            GetDiskFreeSpaceExW(
-                wide.as_ptr(),
-                &mut free_avail,
-                &mut total,
-                &mut total_free,
-            )
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free)
         } != 0
         {
             (total.saturating_sub(total_free), total)

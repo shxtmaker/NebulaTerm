@@ -24,8 +24,8 @@ const MAX_METADATA_ASSET_BYTES: usize = 256 * 1024;
 /// 官方离线 Ed25519 发布签名公钥（32 字节；对应私钥离线保存在仓库外，永不入库）。
 /// Public hex: `1a825cb0960e14bd25dbfeae20df1a7f50c9e54ca019380ab590eadfdef9c700`
 pub const RELEASE_SIGNING_PUBLIC_KEY: [u8; 32] = [
-    26, 130, 92, 176, 150, 14, 20, 189, 37, 219, 254, 174, 32, 223, 26, 127, 80, 201, 229, 76,
-    160, 25, 56, 10, 181, 144, 234, 223, 222, 249, 199, 0,
+    26, 130, 92, 176, 150, 14, 20, 189, 37, 219, 254, 174, 32, 223, 26, 127, 80, 201, 229, 76, 160,
+    25, 56, 10, 181, 144, 234, 223, 222, 249, 199, 0,
 ];
 
 /// 语义化版本号（支持可选预发布后缀，如 `0.2.0-rc.1`）。
@@ -44,7 +44,9 @@ impl SemVer {
             return None;
         }
         let (core, pre) = match trimmed.split_once('-') {
-            Some((left, right)) if !right.trim().is_empty() => (left, Some(right.trim().to_owned())),
+            Some((left, right)) if !right.trim().is_empty() => {
+                (left, Some(right.trim().to_owned()))
+            }
             Some((left, _)) => (left, None),
             None => (trimmed, None),
         };
@@ -192,9 +194,9 @@ pub fn parse_repo_url(raw: &str) -> Result<RepoProvider> {
         !trimmed.is_empty() && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control()),
         "Enter a valid repository URL without spaces or control characters"
     );
-    let rest = trimmed
-        .strip_prefix("https://")
-        .context("Update repository URL must start with https:// (insecure http:// is forbidden)")?;
+    let rest = trimmed.strip_prefix("https://").context(
+        "Update repository URL must start with https:// (insecure http:// is forbidden)",
+    )?;
 
     let mut segments = rest.split('/').filter(|part| !part.is_empty());
     let host = segments
@@ -249,7 +251,9 @@ pub fn find_verification_assets(release: &ReleaseInfo) -> Result<(&ReleaseAsset,
         .assets
         .iter()
         .find(|asset| asset.name == SHA256SUMS_ASSET_NAME)
-        .context("Release is missing required SHA256SUMS.txt manifest; refusing untrusted update")?;
+        .context(
+            "Release is missing required SHA256SUMS.txt manifest; refusing untrusted update",
+        )?;
     let sig = release
         .assets
         .iter()
@@ -433,7 +437,11 @@ fn build_curl_json_command(url: &str, is_github: bool) -> Result<Command> {
     Ok(cmd)
 }
 
-fn build_curl_download_command(url: &str, output_path: &Path, max_filesize: Option<usize>) -> Result<Command> {
+fn build_curl_download_command(
+    url: &str,
+    output_path: &Path,
+    max_filesize: Option<usize>,
+) -> Result<Command> {
     let url = validate_https_url(url)?;
     let mut cmd = Command::new(curl_executable());
     cmd.args([
@@ -490,7 +498,9 @@ fn fetch_bounded_https_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
         .context("Create temporary metadata file")?
         .into_temp_path();
     let mut cmd = build_curl_download_command(url, temp_path.as_ref(), Some(max_bytes))?;
-    let output = cmd.output().context("Fetch update verification metadata with curl")?;
+    let output = cmd
+        .output()
+        .context("Fetch update verification metadata with curl")?;
     if !output.status.success() {
         let _ = temp_path.close();
         bail!(
@@ -716,7 +726,9 @@ pub fn compute_file_sha256(path: &Path) -> Result<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let count = file.read(&mut buf).context("Read file for SHA-256 hashing")?;
+        let count = file
+            .read(&mut buf)
+            .context("Read file for SHA-256 hashing")?;
         if count == 0 {
             break;
         }
@@ -751,7 +763,8 @@ fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
     #[cfg(not(windows))]
     {
@@ -818,9 +831,8 @@ pub fn download_and_verify_release_asset(
         ),
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => {
-            return Err(err).with_context(|| {
-                format!("Inspect update target path {}", destination.display())
-            });
+            return Err(err)
+                .with_context(|| format!("Inspect update target path {}", destination.display()));
         }
     }
 
@@ -871,10 +883,7 @@ pub fn download_and_verify_release_asset(
 
 /// 判断已下载文件是否为当前平台可直接拉起的独立安装程序。
 pub fn is_direct_installer_file(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
     #[cfg(windows)]
     {
         ext.eq_ignore_ascii_case("exe")
@@ -1053,13 +1062,23 @@ mod tests {
 
     #[test]
     fn r06_curl_commands_enforce_https_only_and_forbid_protocol_downgrade_redirects() {
-        let json_cmd = build_curl_json_command("https://api.github.com/repos/a/b/releases/latest", true).unwrap();
+        let json_cmd =
+            build_curl_json_command("https://api.github.com/repos/a/b/releases/latest", true)
+                .unwrap();
         let json_args: Vec<String> = json_cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(json_args.windows(2).any(|w| w == ["--proto", "=https"]), "{json_args:?}");
-        assert!(json_args.windows(2).any(|w| w == ["--proto-redir", "=https"]), "{json_args:?}");
+        assert!(
+            json_args.windows(2).any(|w| w == ["--proto", "=https"]),
+            "{json_args:?}"
+        );
+        assert!(
+            json_args
+                .windows(2)
+                .any(|w| w == ["--proto-redir", "=https"]),
+            "{json_args:?}"
+        );
         assert!(json_args.contains(&"--tlsv1.2".into()), "{json_args:?}");
 
         let dl_cmd = build_curl_download_command(
@@ -1072,13 +1091,26 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(dl_args.windows(2).any(|w| w == ["--proto", "=https"]), "{dl_args:?}");
-        assert!(dl_args.windows(2).any(|w| w == ["--proto-redir", "=https"]), "{dl_args:?}");
+        assert!(
+            dl_args.windows(2).any(|w| w == ["--proto", "=https"]),
+            "{dl_args:?}"
+        );
+        assert!(
+            dl_args.windows(2).any(|w| w == ["--proto-redir", "=https"]),
+            "{dl_args:?}"
+        );
         assert!(dl_args.contains(&"--tlsv1.2".into()), "{dl_args:?}");
-        assert!(dl_args.windows(2).any(|w| w == ["--max-filesize", "262144"]), "{dl_args:?}");
+        assert!(
+            dl_args
+                .windows(2)
+                .any(|w| w == ["--max-filesize", "262144"]),
+            "{dl_args:?}"
+        );
 
         assert!(build_curl_json_command("http://example.com/api", false).is_err());
-        assert!(build_curl_download_command("http://example.com/file", Path::new("out"), None).is_err());
+        assert!(
+            build_curl_download_command("http://example.com/file", Path::new("out"), None).is_err()
+        );
     }
 
     #[test]
@@ -1108,7 +1140,9 @@ mod tests {
         assert_eq!(verified_hex, digest_hex);
 
         // 2. Wrong public key rejected.
-        let wrong_pub = SigningKey::from_bytes(&[9u8; 32]).verifying_key().to_bytes();
+        let wrong_pub = SigningKey::from_bytes(&[9u8; 32])
+            .verifying_key()
+            .to_bytes();
         assert!(
             verify_staged_installer(&part_path, installer_name, &sums, &sig_b64, &wrong_pub)
                 .is_err()
@@ -1134,8 +1168,14 @@ mod tests {
             verify_staged_installer(&part_path, installer_name, &sums, b"", &pub_bytes).is_err()
         );
         assert!(
-            verify_staged_installer(&part_path, installer_name, &sums, b"not-base64!!!", &pub_bytes)
-                .is_err()
+            verify_staged_installer(
+                &part_path,
+                installer_name,
+                &sums,
+                b"not-base64!!!",
+                &pub_bytes
+            )
+            .is_err()
         );
 
         // 5. Tampered installer bytes rejected even with valid signature over SHA256SUMS.txt.

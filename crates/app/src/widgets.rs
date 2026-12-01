@@ -360,11 +360,7 @@ pub fn compact_danger_button(
         .hover(|style| style.bg(theme::red_soft()))
 }
 
-pub fn square_icon_button(
-    id: impl Into<ElementId>,
-    kind: AppIcon,
-    size_px: f32,
-) -> Stateful<Div> {
+pub fn square_icon_button(id: impl Into<ElementId>, kind: AppIcon, size_px: f32) -> Stateful<Div> {
     let icon_px = (size_px * 0.48).clamp(12., 18.);
     div()
         .id(id)
@@ -495,7 +491,9 @@ pub fn checkbox_button(
                     theme::background()
                 })
                 .when(checked, |box_div| {
-                    box_div.text_color(rgb(0xffffff)).child(icon(AppIcon::Check, 11.))
+                    box_div
+                        .text_color(rgb(0xffffff))
+                        .child(icon(AppIcon::Check, 11.))
                 }),
         )
         .child(label.into())
@@ -517,11 +515,7 @@ pub fn field(label: impl Into<SharedString>, state: &Entity<InputState>) -> Div 
         .child(Input::new(state))
 }
 
-pub fn text_area(
-    label: impl Into<SharedString>,
-    state: &Entity<InputState>,
-    height: f32,
-) -> Div {
+pub fn text_area(label: impl Into<SharedString>, state: &Entity<InputState>, height: f32) -> Div {
     div()
         .flex()
         .flex_col()
@@ -588,10 +582,7 @@ pub fn icon_badge(kind: AppIcon, value: impl Into<SharedString>, color: Hsla) ->
         .child(value.into())
 }
 
-pub fn section_title(
-    title: impl Into<SharedString>,
-    subtitle: impl Into<SharedString>,
-) -> Div {
+pub fn section_title(title: impl Into<SharedString>, subtitle: impl Into<SharedString>) -> Div {
     div()
         .flex()
         .flex_col()

@@ -660,7 +660,9 @@ fn real_sftp_cancelled_overwrite_download_preserves_target_and_cleans_temp() -> 
         );
 
         context.phase("subsequent full download atomically replaces existing 2 MiB target");
-        context.client().download("/slow-overwrite.bin", &local_target)?;
+        context
+            .client()
+            .download("/slow-overwrite.bin", &local_target)?;
         ensure!(fs::read(&local_target)? == new_bytes);
         ensure!(
             partial_download_files(&context.root)?.is_empty(),
@@ -968,7 +970,9 @@ fn real_sftp_recursive_overwrite_upload_and_download_cancel_preserve_targets() -
         );
 
         context.phase("subsequent full recursive upload overwrites cleanly without leftovers");
-        context.client().upload_dir_into(&local_pkg, "/slow-upload")?;
+        context
+            .client()
+            .upload_dir_into(&local_pkg, "/slow-upload")?;
         ensure!(fs::read(remote_pkg.join("big.bin"))? == new_a);
         ensure!(fs::read(remote_pkg.join("sub/leaf.txt"))? == new_b);
         ensure!(temp_transfer_files(&remote_pkg)?.is_empty());
@@ -1298,7 +1302,10 @@ fn real_proxy_jump_never_leaks_destination_password_to_jump_host() -> Result<()>
         let entries = SftpClient::new(host.clone(), options.clone())
             .with_askpass(secret.clone())
             .list("/")?;
-        ensure!(!entries.is_empty(), "SFTP listing through jump host was empty");
+        ensure!(
+            !entries.is_empty(),
+            "SFTP listing through jump host was empty"
+        );
 
         // 2. Interactive Terminal through key-authed jump host to password-authed dest host
         let mut term =

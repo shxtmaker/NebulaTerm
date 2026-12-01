@@ -635,7 +635,11 @@ mod tests {
             let args = connection_args_with_options(&host(), mode, None, true).unwrap();
             assert!(args.contains(&OsString::from("BatchMode=no")));
             assert!(args.contains(&OsString::from("StrictHostKeyChecking=yes")));
-            assert!(!args.iter().any(|arg| arg.to_string_lossy().contains("secret")));
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg.to_string_lossy().contains("secret"))
+            );
         }
         let exec_args = connection_args_with_options(&host(), Mode::Exec, None, false).unwrap();
         assert!(exec_args.contains(&OsString::from("-T")));

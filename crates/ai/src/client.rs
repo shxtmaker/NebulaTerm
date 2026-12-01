@@ -460,7 +460,12 @@ impl AiClient {
             // R04: 移除危险的 `--yes` 自动确认参数，禁止 aider 静默接受修改或执行命令。
             "aider" => vec!["--no-pretty".into(), "--no-git".into()],
             "copilot" => vec!["-p".into()],
-            "gh" => vec!["copilot".into(), "suggest".into(), "-t".into(), "shell".into()],
+            "gh" => vec![
+                "copilot".into(),
+                "suggest".into(),
+                "-t".into(),
+                "shell".into(),
+            ],
             _ => Vec::new(),
         }
     }
@@ -525,8 +530,9 @@ impl AiClient {
             Ok(output) => output,
             Err(error) if is_cancelled(cancel) => return Err(error),
             Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("{} --help probe failed", self.adapter.display_name()));
+                return Err(error).with_context(|| {
+                    format!("{} --help probe failed", self.adapter.display_name())
+                });
             }
         };
         let validation = match self.adapter {
@@ -948,12 +954,7 @@ fn run_job(
     cleanup
 }
 
-fn complete(
-    sender: &Sender<AiEvent>,
-    state: &AtomicU8,
-    cancel: &AtomicBool,
-    mut success: bool,
-) {
+fn complete(sender: &Sender<AiEvent>, state: &AtomicU8, cancel: &AtomicBool, mut success: bool) {
     if cancel.load(Ordering::Acquire) {
         let _ = state.compare_exchange(RUNNING, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
     }
@@ -1093,7 +1094,9 @@ fn supervise(
             Ok(text) => std::borrow::Cow::Borrowed(text),
             Err(_) if !stderr_done => String::from_utf8_lossy(&stderr),
             Err(error) => {
-                sink.emit(AiEvent::Error("AI CLI stderr contains invalid UTF-8".into()))?;
+                sink.emit(AiEvent::Error(
+                    "AI CLI stderr contains invalid UTF-8".into(),
+                ))?;
                 return result.and(Err(error).context("AI CLI stderr contains invalid UTF-8"));
             }
         };
@@ -1186,7 +1189,10 @@ mod tests {
 
         let claude = AiClient::new(PathBuf::from("claude"), PathBuf::from("iso"));
         assert_eq!(claude.adapter(), CliAdapterKind::ClaudeStreamJson);
-        assert_eq!(claude.baseline_isolation_level(), CliIsolationLevel::VerifiedReadOnly);
+        assert_eq!(
+            claude.baseline_isolation_level(),
+            CliIsolationLevel::VerifiedReadOnly
+        );
         let args: Vec<_> = claude
             .inference_command(&directories)
             .unwrap()
@@ -1213,7 +1219,10 @@ mod tests {
 
         let codex = AiClient::new(PathBuf::from("codex"), PathBuf::from("iso"));
         assert_eq!(codex.adapter(), CliAdapterKind::CodexJson);
-        assert_eq!(codex.baseline_isolation_level(), CliIsolationLevel::VerifiedReadOnly);
+        assert_eq!(
+            codex.baseline_isolation_level(),
+            CliIsolationLevel::VerifiedReadOnly
+        );
         let args: Vec<_> = codex
             .inference_command(&directories)
             .unwrap()
@@ -1238,7 +1247,10 @@ mod tests {
 
         let gemini = AiClient::new(PathBuf::from("gemini"), PathBuf::from("iso"));
         assert_eq!(gemini.adapter(), CliAdapterKind::GeminiStreamJson);
-        assert_eq!(gemini.baseline_isolation_level(), CliIsolationLevel::Unisolated);
+        assert_eq!(
+            gemini.baseline_isolation_level(),
+            CliIsolationLevel::Unisolated
+        );
         let args: Vec<_> = gemini
             .inference_command(&directories)
             .unwrap()
@@ -1250,7 +1262,10 @@ mod tests {
         let custom = AiClient::new(PathBuf::from("custom-ai"), PathBuf::from("iso"))
             .with_extra_args(["--print"]);
         assert_eq!(custom.adapter(), CliAdapterKind::PlainText);
-        assert_eq!(custom.baseline_isolation_level(), CliIsolationLevel::Unisolated);
+        assert_eq!(
+            custom.baseline_isolation_level(),
+            CliIsolationLevel::Unisolated
+        );
         let args: Vec<_> = custom
             .inference_command(&directories)
             .unwrap()
@@ -1293,11 +1308,30 @@ mod tests {
             .get_args()
             .map(|s| s.to_str().unwrap().to_owned())
             .collect();
-        assert!(claude_args.windows(2).any(|w| w == ["--tools", ""]), "{claude_args:?}");
-        assert!(claude_args.windows(2).any(|w| w == ["--disallowedTools", "*"]), "{claude_args:?}");
-        assert!(claude_args.contains(&"--strict-mcp-config".into()), "{claude_args:?}");
-        assert!(claude_args.contains(&"--no-session-persistence".into()), "{claude_args:?}");
-        assert!(claude_args.windows(2).any(|w| w == ["--setting-sources", ""]), "{claude_args:?}");
+        assert!(
+            claude_args.windows(2).any(|w| w == ["--tools", ""]),
+            "{claude_args:?}"
+        );
+        assert!(
+            claude_args
+                .windows(2)
+                .any(|w| w == ["--disallowedTools", "*"]),
+            "{claude_args:?}"
+        );
+        assert!(
+            claude_args.contains(&"--strict-mcp-config".into()),
+            "{claude_args:?}"
+        );
+        assert!(
+            claude_args.contains(&"--no-session-persistence".into()),
+            "{claude_args:?}"
+        );
+        assert!(
+            claude_args
+                .windows(2)
+                .any(|w| w == ["--setting-sources", ""]),
+            "{claude_args:?}"
+        );
 
         let codex = AiClient::new(PathBuf::from("codex"), PathBuf::from("iso"));
         let codex_args: Vec<_> = codex
@@ -1306,9 +1340,20 @@ mod tests {
             .get_args()
             .map(|s| s.to_str().unwrap().to_owned())
             .collect();
-        assert!(codex_args.windows(2).any(|w| w == ["--sandbox", "read-only"]), "{codex_args:?}");
-        assert!(codex_args.windows(2).any(|w| w == ["--cd", "iso/work"]), "{codex_args:?}");
-        assert!(codex_args.windows(2).any(|w| w == ["-c", "mcp_servers={}"]), "{codex_args:?}");
+        assert!(
+            codex_args
+                .windows(2)
+                .any(|w| w == ["--sandbox", "read-only"]),
+            "{codex_args:?}"
+        );
+        assert!(
+            codex_args.windows(2).any(|w| w == ["--cd", "iso/work"]),
+            "{codex_args:?}"
+        );
+        assert!(
+            codex_args.windows(2).any(|w| w == ["-c", "mcp_servers={}"]),
+            "{codex_args:?}"
+        );
     }
 
     #[test]
@@ -1498,7 +1543,10 @@ mod tests {
         cancel.store(true, Ordering::Release);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !job.is_finished() {
-            assert!(Instant::now() < deadline, "shared cancel did not stop AiJob");
+            assert!(
+                Instant::now() < deadline,
+                "shared cancel did not stop AiJob"
+            );
             thread::sleep(Duration::from_millis(10));
         }
         let terminal: Vec<_> = job

@@ -886,7 +886,10 @@ impl MasterKeyProvider for MockKeyringProvider {
         let guard = self.key.lock().unwrap();
         match guard.as_ref() {
             Some(key) => {
-                if self.corrupt_readback.load(std::sync::atomic::Ordering::Acquire) {
+                if self
+                    .corrupt_readback
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
                     let mut bad = *key.as_bytes();
                     bad[0] ^= 0xff;
                     Ok(KeyLookup::Found(MasterKey::new(bad)))
@@ -902,7 +905,10 @@ impl MasterKeyProvider for MockKeyringProvider {
         if self.fail_store.load(std::sync::atomic::Ordering::Acquire) {
             anyhow::bail!("simulated keyring write denied");
         }
-        if !self.drop_on_store.load(std::sync::atomic::Ordering::Acquire) {
+        if !self
+            .drop_on_store
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             *self.key.lock().unwrap() = Some(key.clone());
         }
         Ok(())
@@ -1105,8 +1111,8 @@ fn r02_keyring_unavailable_or_failed_readback_fails_closed_without_writing_db() 
     corrupt_ring
         .corrupt_readback
         .store(true, std::sync::atomic::Ordering::Release);
-    let store = Store::memory()?
-        .with_key_provider(Arc::clone(&corrupt_ring) as Arc<dyn MasterKeyProvider>);
+    let store =
+        Store::memory()?.with_key_provider(Arc::clone(&corrupt_ring) as Arc<dyn MasterKeyProvider>);
     let err = store
         .save_host_password("host-a", "pw")
         .expect_err("Mismatched key on read-back must fail closed");
@@ -1456,7 +1462,10 @@ fn v4_migration_clears_legacy_default_qoder_cli_and_preserves_custom_cli() -> Re
     }
     let custom_store = Store::open(&custom_file.0)?;
     assert_eq!(
-        custom_store.load()?.preferences.effective_ai_cli_executable(),
+        custom_store
+            .load()?
+            .preferences
+            .effective_ai_cli_executable(),
         Path::new("C:/tools/my-cli.exe")
     );
     Ok(())
@@ -1474,10 +1483,7 @@ fn backup_to_creates_consistent_copy_with_credentials_audits_and_special_paths()
     store.append_audit(&event)?;
     store.save_host_password("host-1", "backup-secret-pw")?;
 
-    let backup_dir = std::env::temp_dir().join(format!(
-        "nebulaterm backup's 中文 {}",
-        new_id()
-    ));
+    let backup_dir = std::env::temp_dir().join(format!("nebulaterm backup's 中文 {}", new_id()));
     let dst_file = backup_dir.join("workspace.db");
 
     store.backup_to(&dst_file)?;

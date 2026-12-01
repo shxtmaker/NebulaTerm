@@ -12,9 +12,7 @@ fn main() {
 fn embed_windows_resources() {
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
     let clean_ver = version.split(['-', '+']).next().unwrap_or("0.0.0");
-    let mut parts = clean_ver
-        .split('.')
-        .map(|s| s.parse::<u16>().unwrap_or(0));
+    let mut parts = clean_ver.split('.').map(|s| s.parse::<u16>().unwrap_or(0));
     let major = parts.next().unwrap_or(0);
     let minor = parts.next().unwrap_or(0);
     let patch = parts.next().unwrap_or(0);

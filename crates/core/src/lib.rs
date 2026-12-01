@@ -220,14 +220,9 @@ impl Host {
 
     pub fn matches(&self, query: &str) -> bool {
         let query = query.to_lowercase();
-        [
-            &self.label,
-            &self.address,
-            &self.username,
-            &self.group,
-        ]
-        .iter()
-        .any(|value| value.to_lowercase().contains(&query))
+        [&self.label, &self.address, &self.username, &self.group]
+            .iter()
+            .any(|value| value.to_lowercase().contains(&query))
             || self.protocol.label().to_lowercase().contains(&query)
             || self
                 .serial
@@ -831,6 +826,11 @@ mod tests {
         let default_prefs = Preferences::default();
         assert!(default_prefs.ai_cli_executable.as_os_str().is_empty());
         assert!(default_prefs.qoder_executable.as_os_str().is_empty());
-        assert!(default_prefs.effective_ai_cli_executable().as_os_str().is_empty());
+        assert!(
+            default_prefs
+                .effective_ai_cli_executable()
+                .as_os_str()
+                .is_empty()
+        );
     }
 }

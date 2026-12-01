@@ -507,10 +507,8 @@ mod win32_tray {
         }
         let h = hwnd as Hwnd;
         unsafe {
-            let small = load_embedded_icon(
-                GetSystemMetrics(SM_CXSMICON),
-                GetSystemMetrics(SM_CYSMICON),
-            );
+            let small =
+                load_embedded_icon(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
             if !small.is_null() {
                 SendMessageW(h, WM_SETICON, ICON_SMALL, small as isize);
             }
@@ -788,9 +786,7 @@ mod win32_tray {
             pt: POINT { x: 0, y: 0 },
         };
         unsafe {
-            while !stopped.load(Ordering::Acquire)
-                && GetMessageW(&mut msg, null_mut(), 0, 0) > 0
-            {
+            while !stopped.load(Ordering::Acquire) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -829,11 +825,7 @@ mod win32_tray {
         }
         let mut set = HashSet::new();
         unsafe {
-            EnumThreadWindows(
-                GetCurrentThreadId(),
-                collect_cb,
-                (&raw mut set) as isize,
-            );
+            EnumThreadWindows(GetCurrentThreadId(), collect_cb, (&raw mut set) as isize);
         }
         set
     }

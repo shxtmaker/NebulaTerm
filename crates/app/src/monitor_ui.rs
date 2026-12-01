@@ -266,7 +266,10 @@ impl RemoteProcessModal {
         cx.notify();
     }
 
-    pub fn set_on_close(&mut self, handler: impl Fn(&mut Window, &mut App) + Send + Sync + 'static) {
+    pub fn set_on_close(
+        &mut self,
+        handler: impl Fn(&mut Window, &mut App) + Send + Sync + 'static,
+    ) {
         self.on_close = Some(Arc::new(handler));
     }
 
@@ -274,7 +277,11 @@ impl RemoteProcessModal {
         self.on_refresh_requested = Some(Arc::new(handler));
     }
 
-    fn ensure_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+    fn ensure_search_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
         if let Some(input) = &self.search {
             return input.clone();
         }
@@ -386,7 +393,11 @@ impl Render for RemoteProcessModal {
                             .flex()
                             .items_center()
                             .gap_2p5()
-                            .child(div().text_color(theme::accent()).child(icon(AppIcon::Cpu, 18.)))
+                            .child(
+                                div()
+                                    .text_color(theme::accent())
+                                    .child(icon(AppIcon::Cpu, 18.)),
+                            )
                             .child(
                                 div()
                                     .text_lg()
@@ -404,11 +415,13 @@ impl Render for RemoteProcessModal {
                                     AppIcon::RefreshCw,
                                     tr(lang, "common.refresh").to_owned(),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(cb) = this.on_refresh_requested.clone() {
-                                        cb(cx);
-                                    }
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        if let Some(cb) = this.on_refresh_requested.clone() {
+                                            cb(cx);
+                                        }
+                                    },
+                                )),
                             )
                             .child(
                                 square_icon_button("proc-close", AppIcon::Close, 28.).on_click(
@@ -443,7 +456,11 @@ impl Render for RemoteProcessModal {
                                     theme::green_soft()
                                 })
                                 .text_xs()
-                                .text_color(if *is_err { theme::red() } else { theme::green() })
+                                .text_color(if *is_err {
+                                    theme::red()
+                                } else {
+                                    theme::green()
+                                })
                                 .child(msg.clone()),
                         )
                     })
@@ -494,10 +511,12 @@ impl Render for RemoteProcessModal {
                                                 AppIcon::Close,
                                                 tr(lang, "common.cancel").to_owned(),
                                             )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.pending_kill = None;
-                                                cx.notify();
-                                            })),
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.pending_kill = None;
+                                                    cx.notify();
+                                                }),
+                                            ),
                                         )
                                         .child(
                                             compact_icon_button(
@@ -507,9 +526,11 @@ impl Render for RemoteProcessModal {
                                             )
                                             .border_color(theme::amber())
                                             .text_color(theme::amber())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.execute_kill(pid, RemoteSignal::Term, cx);
-                                            })),
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.execute_kill(pid, RemoteSignal::Term, cx);
+                                                }),
+                                            ),
                                         )
                                         .child(
                                             compact_primary_button(
@@ -519,9 +540,11 @@ impl Render for RemoteProcessModal {
                                             )
                                             .bg(theme::red())
                                             .border_color(theme::red())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.execute_kill(pid, RemoteSignal::Kill, cx);
-                                            })),
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.execute_kill(pid, RemoteSignal::Kill, cx);
+                                                }),
+                                            ),
                                         ),
                                 ),
                         )
@@ -541,11 +564,36 @@ impl Render for RemoteProcessModal {
                             .text_xs()
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme::muted())
-                            .child(div().w(px(64.)).flex_shrink_0().child(tr(lang, "process.pid").to_owned()))
-                            .child(div().w(px(84.)).flex_shrink_0().child(tr(lang, "process.user").to_owned()))
-                            .child(div().w(px(64.)).flex_shrink_0().child(tr(lang, "process.cpu").to_owned()))
-                            .child(div().w(px(64.)).flex_shrink_0().child(tr(lang, "process.mem").to_owned()))
-                            .child(div().flex_1().min_w_0().child(tr(lang, "process.command").to_owned()))
+                            .child(
+                                div()
+                                    .w(px(64.))
+                                    .flex_shrink_0()
+                                    .child(tr(lang, "process.pid").to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(84.))
+                                    .flex_shrink_0()
+                                    .child(tr(lang, "process.user").to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(64.))
+                                    .flex_shrink_0()
+                                    .child(tr(lang, "process.cpu").to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(64.))
+                                    .flex_shrink_0()
+                                    .child(tr(lang, "process.mem").to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(tr(lang, "process.command").to_owned()),
+                            )
                             .child(
                                 div()
                                     .w(px(148.))
@@ -826,7 +874,9 @@ impl ResourceMonitorView {
         cx: &mut Context<Self>,
     ) {
         let changed = match (&self.remote_target, &host) {
-            (Some(prev), Some(next)) => prev.host.id != next.id || prev.host.address != next.address,
+            (Some(prev), Some(next)) => {
+                prev.host.id != next.id || prev.host.address != next.address
+            }
             (None, None) => false,
             _ => true,
         };
@@ -877,7 +927,8 @@ impl ResourceMonitorView {
         let mode = self.mode;
         let target = self.remote_target.clone();
         // 当进程弹窗打开时，即使处于 Local 图表模式也同步刷新远端进程列表
-        let need_remote = mode == MonitorMode::Remote || (self.processes_modal_open && target.is_some());
+        let need_remote =
+            mode == MonitorMode::Remote || (self.processes_modal_open && target.is_some());
         if mode == MonitorMode::Remote && target.is_none() {
             self.last_error = Some(tr(self.lang, "monitor.unavailable").into());
             cx.notify();
@@ -1127,7 +1178,11 @@ impl Render for ResourceMonitorView {
             .child(
                 compact_icon_button(
                     "mon-pause",
-                    if self.paused { AppIcon::Play } else { AppIcon::Pause },
+                    if self.paused {
+                        AppIcon::Play
+                    } else {
+                        AppIcon::Pause
+                    },
                     if self.paused {
                         tr(lang, "monitor.resume").to_owned()
                     } else {
@@ -1179,7 +1234,11 @@ impl Render for ResourceMonitorView {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().text_color(theme::accent()).child(icon(AppIcon::Activity, 16.)))
+                        .child(
+                            div()
+                                .text_color(theme::accent())
+                                .child(icon(AppIcon::Activity, 16.)),
+                        )
                         .child(
                             div()
                                 .text_sm()
@@ -1367,12 +1426,7 @@ fn metric_chart_card(
         )
 }
 
-fn usage_bar_row(
-    label: &str,
-    percent: f32,
-    detail: String,
-    color: gpui::Hsla,
-) -> gpui::Div {
+fn usage_bar_row(label: &str, percent: f32, detail: String, color: gpui::Hsla) -> gpui::Div {
     let clamped = percent.clamp(0.0, 100.0);
     div()
         .flex()
@@ -1419,7 +1473,10 @@ fn paint_sparkline_chart(
     }
     let plot = Bounds::new(
         bounds.origin + point(pad, pad),
-        size(bounds.size.width - pad * 2.0, bounds.size.height - pad * 2.0),
+        size(
+            bounds.size.width - pad * 2.0,
+            bounds.size.height - pad * 2.0,
+        ),
     );
 
     // 水平网格参考线 (25%, 50%, 75%)
@@ -1447,10 +1504,7 @@ fn paint_sparkline_chart(
             .collect();
 
         if coords.len() == 1 {
-            let dot = Bounds::new(
-                coords[0] - point(px(2.5), px(2.5)),
-                size(px(5.), px(5.)),
-            );
+            let dot = Bounds::new(coords[0] - point(px(2.5), px(2.5)), size(px(5.), px(5.)));
             window.paint_quad(fill(dot, *color).corner_radii(px(2.5)));
             continue;
         }
@@ -1544,7 +1598,10 @@ mod tests {
             },
         ];
         sort_processes_by_cpu_desc(&mut procs);
-        assert_eq!(procs.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![15, 10, 20]);
+        assert_eq!(
+            procs.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            vec![15, 10, 20]
+        );
 
         let by_user = filter_processes(&procs, "ROOT");
         assert_eq!(by_user.len(), 1);

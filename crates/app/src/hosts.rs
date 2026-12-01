@@ -412,7 +412,14 @@ fn host_footer_summary_for_lang(host: &Host, lang: Lang) -> String {
         HostProtocol::Serial => host
             .serial
             .as_ref()
-            .map(|s| format!("{} · {} {}", s.port, s.baud_rate, tr(lang, "host.baud_unit")))
+            .map(|s| {
+                format!(
+                    "{} · {} {}",
+                    s.port,
+                    s.baud_rate,
+                    tr(lang, "host.baud_unit")
+                )
+            })
             .unwrap_or_else(|| tr(lang, "protocol.serial").into()),
         HostProtocol::Telnet => format!("{port_word} {} · Telnet", host.port),
         HostProtocol::Rdp => {
@@ -640,10 +647,14 @@ impl Workspace {
         let data = self.data.clone();
         cx.spawn(async move |this, cx| {
             let result = match selected.await {
-                Ok(Some(path)) => cx.background_executor().spawn(async move {
-                    let bytes = serde_json::to_vec_pretty(&data)?;
-                    std::fs::write(path, bytes).map_err(anyhow::Error::from)
-                }).await,
+                Ok(Some(path)) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let bytes = serde_json::to_vec_pretty(&data)?;
+                            std::fs::write(path, bytes).map_err(anyhow::Error::from)
+                        })
+                        .await
+                }
                 Ok(None) => return,
                 Err(error) => Err(error),
             };
@@ -655,7 +666,8 @@ impl Workspace {
                     cx,
                 ),
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn host_card(&self, host: Host, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -912,9 +924,11 @@ impl Workspace {
                                     AppIcon::Pencil,
                                     tr(lang, "common.edit").to_owned(),
                                 )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_host_editor(edit_host.clone(), window, cx)
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.open_host_editor(edit_host.clone(), window, cx)
+                                    },
+                                )),
                             )
                             .child(
                                 compact_primary_button(
@@ -922,9 +936,11 @@ impl Workspace {
                                     AppIcon::Plug,
                                     tr(lang, "host.connect").to_owned(),
                                 )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.connect(Some(connect_host.clone()), window, cx)
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.connect(Some(connect_host.clone()), window, cx)
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -957,7 +973,11 @@ impl Workspace {
                     .rounded(px(6.))
                     .bg(theme::input_bg())
                     .border_1()
-                    .border_color(if open { theme::accent() } else { theme::border() })
+                    .border_color(if open {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    })
                     .flex()
                     .items_center()
                     .justify_between()
@@ -987,19 +1007,14 @@ impl Workspace {
                                     .child(selected_display),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_color(theme::muted())
-                            .flex_shrink_0()
-                            .child(icon(
-                                if open {
-                                    AppIcon::ChevronUp
-                                } else {
-                                    AppIcon::ChevronDown
-                                },
-                                14.,
-                            )),
-                    )
+                    .child(div().text_color(theme::muted()).flex_shrink_0().child(icon(
+                        if open {
+                            AppIcon::ChevronUp
+                        } else {
+                            AppIcon::ChevronDown
+                        },
+                        14.,
+                    )))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(editor) = &mut this.host_editor {
                             editor.group_dropdown_open = !editor.group_dropdown_open;
@@ -1078,7 +1093,13 @@ impl Workspace {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .child(icon(AppIcon::Folder, 13.))
-                                                .child(div().flex_1().min_w_0().truncate().child(label)),
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .child(label),
+                                                ),
                                         )
                                         .when(is_selected, |row| {
                                             row.child(icon(AppIcon::Check, 13.))
@@ -1158,10 +1179,11 @@ impl Workspace {
                                                     if let Some(editor) = &mut this.host_editor {
                                                         editor.creating_group = false;
                                                         editor.new_group_error.clear();
-                                                        editor.new_group_input.update(
-                                                            cx,
-                                                            |s, cx| s.set_value("", window, cx),
-                                                        );
+                                                        editor
+                                                            .new_group_input
+                                                            .update(cx, |s, cx| {
+                                                                s.set_value("", window, cx)
+                                                            });
                                                     }
                                                     cx.notify();
                                                 })),
@@ -1299,8 +1321,9 @@ impl Workspace {
                                 if editor.save_password {
                                     editor.clear_saved_password = false;
                                     if editor.original.has_saved_password {
-                                        let mask =
-                                            saved_password_mask_placeholder(editor.saved_password_len);
+                                        let mask = saved_password_mask_placeholder(
+                                            editor.saved_password_len,
+                                        );
                                         editor.password.update(cx, |state, cx| {
                                             state.set_placeholder(mask, window, cx);
                                         });
@@ -1325,34 +1348,33 @@ impl Workspace {
                                     AppIcon::Trash2,
                                     tr(lang, "password.clear_password").to_owned(),
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let lang = this.lang();
-                                    if let Some(editor) = &mut this.host_editor {
-                                        editor.save_password = false;
-                                        editor.clear_saved_password = true;
-                                        let ph = tr(lang, "host.password_optional_placeholder")
-                                            .to_owned();
-                                        editor.password.update(cx, |state, cx| {
-                                            state.set_value("", window, cx);
-                                            state.set_placeholder(ph, window, cx);
-                                        });
-                                    }
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        let lang = this.lang();
+                                        if let Some(editor) = &mut this.host_editor {
+                                            editor.save_password = false;
+                                            editor.clear_saved_password = true;
+                                            let ph = tr(lang, "host.password_optional_placeholder")
+                                                .to_owned();
+                                            editor.password.update(cx, |state, cx| {
+                                                state.set_value("", window, cx);
+                                                state.set_placeholder(ph, window, cx);
+                                            });
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
                             )
                         },
                     ),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::muted())
-                    .child(if has_existing_saved && entered_chars == 0 {
-                        tr(lang, "password.saved_keep_hint").to_owned()
-                    } else {
-                        tr(lang, "host.password_hint").to_owned()
-                    }),
-            )
+            .child(div().text_xs().text_color(theme::muted()).child(
+                if has_existing_saved && entered_chars == 0 {
+                    tr(lang, "password.saved_keep_hint").to_owned()
+                } else {
+                    tr(lang, "host.password_hint").to_owned()
+                },
+            ))
     }
 
     fn render_serial_fields(&self, editor: &HostEditor, cx: &mut Context<Self>) -> Div {
@@ -1402,11 +1424,8 @@ impl Workspace {
                 let current_port = editor.serial_port.read(cx).value();
                 body.child(
                     div().flex().flex_wrap().gap_2().children(
-                        editor
-                            .available_serial_ports
-                            .iter()
-                            .enumerate()
-                            .map(|(index, port_name)| {
+                        editor.available_serial_ports.iter().enumerate().map(
+                            |(index, port_name)| {
                                 let port_value = port_name.clone();
                                 let selected = current_port.as_ref().trim() == port_name;
                                 select_chip_with_icon(
@@ -1415,16 +1434,19 @@ impl Workspace {
                                     port_name.clone(),
                                     selected,
                                 )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(editor) = &this.host_editor {
-                                        let val = port_value.clone();
-                                        editor.serial_port.update(cx, |state, cx| {
-                                            state.set_value(val, window, cx);
-                                        });
-                                    }
-                                    cx.notify();
-                                }))
-                            }),
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        if let Some(editor) = &this.host_editor {
+                                            let val = port_value.clone();
+                                            editor.serial_port.update(cx, |state, cx| {
+                                                state.set_value(val, window, cx);
+                                            });
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                            },
+                        ),
                     ),
                 )
             })
@@ -1452,24 +1474,24 @@ impl Workspace {
                             .text_color(theme::muted())
                             .child(tr_code(lang, "protocol.baud_rate")),
                     )
-                    .child(
-                        div().flex().flex_wrap().gap_2().children(
-                            SERIAL_BAUD_RATES.iter().enumerate().map(|(index, &baud)| {
-                                select_chip_with_icon(
-                                    ("serial-baud", index),
-                                    None,
-                                    baud.to_string(),
-                                    editor.serial_baud_rate == baud,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                    .child(div().flex().flex_wrap().gap_2().children(
+                        SERIAL_BAUD_RATES.iter().enumerate().map(|(index, &baud)| {
+                            select_chip_with_icon(
+                                ("serial-baud", index),
+                                None,
+                                baud.to_string(),
+                                editor.serial_baud_rate == baud,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     if let Some(editor) = &mut this.host_editor {
                                         editor.serial_baud_rate = baud;
                                     }
                                     cx.notify();
-                                }))
-                            }),
-                        ),
-                    ),
+                                },
+                            ))
+                        }),
+                    )),
             )
             .child(
                 div()
@@ -1488,22 +1510,24 @@ impl Workspace {
                                     .text_color(theme::muted())
                                     .child(tr_code(lang, "protocol.data_bits")),
                             )
-                            .child(div().flex().gap_2().children([7u8, 8u8].into_iter().enumerate().map(
-                                |(index, bits)| {
+                            .child(div().flex().gap_2().children(
+                                [7u8, 8u8].into_iter().enumerate().map(|(index, bits)| {
                                     select_chip_with_icon(
                                         ("serial-data-bits", index),
                                         None,
                                         bits.to_string(),
                                         editor.serial_data_bits == bits,
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(editor) = &mut this.host_editor {
-                                            editor.serial_data_bits = bits;
-                                        }
-                                        cx.notify();
-                                    }))
-                                },
-                            ))),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if let Some(editor) = &mut this.host_editor {
+                                                editor.serial_data_bits = bits;
+                                            }
+                                            cx.notify();
+                                        },
+                                    ))
+                                }),
+                            )),
                     )
                     .child(
                         div()
@@ -1518,22 +1542,24 @@ impl Workspace {
                                     .text_color(theme::muted())
                                     .child(tr_code(lang, "protocol.stop_bits")),
                             )
-                            .child(div().flex().gap_2().children([1u8, 2u8].into_iter().enumerate().map(
-                                |(index, bits)| {
+                            .child(div().flex().gap_2().children(
+                                [1u8, 2u8].into_iter().enumerate().map(|(index, bits)| {
                                     select_chip_with_icon(
                                         ("serial-stop-bits", index),
                                         None,
                                         bits.to_string(),
                                         editor.serial_stop_bits == bits,
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(editor) = &mut this.host_editor {
-                                            editor.serial_stop_bits = bits;
-                                        }
-                                        cx.notify();
-                                    }))
-                                },
-                            ))),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if let Some(editor) = &mut this.host_editor {
+                                                editor.serial_stop_bits = bits;
+                                            }
+                                            cx.notify();
+                                        },
+                                    ))
+                                }),
+                            )),
                     ),
             )
             .child(
@@ -1548,29 +1574,33 @@ impl Workspace {
                             .text_color(theme::muted())
                             .child(tr_code(lang, "protocol.parity")),
                     )
-                    .child(div().flex().flex_wrap().gap_2().children(
-                        [
-                            (SerialParity::None, tr_code(lang, "protocol.parity_none")),
-                            (SerialParity::Odd, tr_code(lang, "protocol.parity_odd")),
-                            (SerialParity::Even, tr_code(lang, "protocol.parity_even")),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (parity, label))| {
-                            select_chip_with_icon(
-                                ("serial-parity", index),
-                                None,
-                                label,
-                                editor.serial_parity == parity,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(editor) = &mut this.host_editor {
-                                    editor.serial_parity = parity;
-                                }
-                                cx.notify();
-                            }))
-                        }),
-                    )),
+                    .child(
+                        div().flex().flex_wrap().gap_2().children(
+                            [
+                                (SerialParity::None, tr_code(lang, "protocol.parity_none")),
+                                (SerialParity::Odd, tr_code(lang, "protocol.parity_odd")),
+                                (SerialParity::Even, tr_code(lang, "protocol.parity_even")),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, (parity, label))| {
+                                select_chip_with_icon(
+                                    ("serial-parity", index),
+                                    None,
+                                    label,
+                                    editor.serial_parity == parity,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if let Some(editor) = &mut this.host_editor {
+                                            editor.serial_parity = parity;
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -1584,35 +1614,39 @@ impl Workspace {
                             .text_color(theme::muted())
                             .child(tr_code(lang, "protocol.flow_control")),
                     )
-                    .child(div().flex().flex_wrap().gap_2().children(
-                        [
-                            (SerialFlowControl::None, tr_code(lang, "protocol.flow_none")),
-                            (
-                                SerialFlowControl::Hardware,
-                                tr_code(lang, "protocol.flow_hardware"),
-                            ),
-                            (
-                                SerialFlowControl::Software,
-                                tr_code(lang, "protocol.flow_software"),
-                            ),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (flow, label))| {
-                            select_chip_with_icon(
-                                ("serial-flow", index),
-                                None,
-                                label,
-                                editor.serial_flow_control == flow,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(editor) = &mut this.host_editor {
-                                    editor.serial_flow_control = flow;
-                                }
-                                cx.notify();
-                            }))
-                        }),
-                    )),
+                    .child(
+                        div().flex().flex_wrap().gap_2().children(
+                            [
+                                (SerialFlowControl::None, tr_code(lang, "protocol.flow_none")),
+                                (
+                                    SerialFlowControl::Hardware,
+                                    tr_code(lang, "protocol.flow_hardware"),
+                                ),
+                                (
+                                    SerialFlowControl::Software,
+                                    tr_code(lang, "protocol.flow_software"),
+                                ),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, (flow, label))| {
+                                select_chip_with_icon(
+                                    ("serial-flow", index),
+                                    None,
+                                    label,
+                                    editor.serial_flow_control == flow,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if let Some(editor) = &mut this.host_editor {
+                                            editor.serial_flow_control = flow;
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                        ),
+                    ),
             )
     }
 
@@ -1650,53 +1684,81 @@ impl Workspace {
                     .child(
                         div().flex().gap_1p5().children(
                             [
-                                (HostProtocol::Ssh, AppIcon::Server, tr_code(lang, "protocol.ssh")),
-                                (HostProtocol::Telnet, AppIcon::Plug, tr_code(lang, "protocol.telnet")),
-                                (HostProtocol::Serial, AppIcon::Cpu, tr_code(lang, "protocol.serial")),
-                                (HostProtocol::Rdp, AppIcon::Monitor, tr_code(lang, "protocol.rdp")),
+                                (
+                                    HostProtocol::Ssh,
+                                    AppIcon::Server,
+                                    tr_code(lang, "protocol.ssh"),
+                                ),
+                                (
+                                    HostProtocol::Telnet,
+                                    AppIcon::Plug,
+                                    tr_code(lang, "protocol.telnet"),
+                                ),
+                                (
+                                    HostProtocol::Serial,
+                                    AppIcon::Cpu,
+                                    tr_code(lang, "protocol.serial"),
+                                ),
+                                (
+                                    HostProtocol::Rdp,
+                                    AppIcon::Monitor,
+                                    tr_code(lang, "protocol.rdp"),
+                                ),
                             ]
                             .into_iter()
                             .enumerate()
-                            .map(|(index, (proto, proto_icon, label))| {
-                                select_chip_with_icon(
-                                    ("host-protocol", index),
-                                    Some(proto_icon),
-                                    label,
-                                    editor.protocol == proto,
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(editor) = &mut this.host_editor {
-                                        editor.protocol = proto;
-                                        let cur_port = editor.port.read(cx).value();
-                                        if is_standard_protocol_port(cur_port.as_ref()) {
-                                            editor.port.update(cx, |state, cx| {
-                                                state.set_value(
-                                                    default_port_for_protocol(proto),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }
-                                        if proto == HostProtocol::Serial
-                                            && editor.available_serial_ports.is_empty()
-                                        {
-                                            editor.available_serial_ports =
-                                                ssh_transport::list_serial_ports();
-                                            if editor.serial_port.read(cx).value().trim().is_empty()
-                                                && let Some(first) =
-                                                    editor.available_serial_ports.first()
-                                            {
-                                                let first = first.clone();
-                                                editor.serial_port.update(cx, |state, cx| {
-                                                    state.set_value(first, window, cx);
-                                                });
+                            .map(
+                                |(index, (proto, proto_icon, label))| {
+                                    select_chip_with_icon(
+                                        ("host-protocol", index),
+                                        Some(proto_icon),
+                                        label,
+                                        editor.protocol == proto,
+                                    )
+                                    .flex_1()
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            if let Some(editor) = &mut this.host_editor {
+                                                editor.protocol = proto;
+                                                let cur_port = editor.port.read(cx).value();
+                                                if is_standard_protocol_port(cur_port.as_ref()) {
+                                                    editor.port.update(cx, |state, cx| {
+                                                        state.set_value(
+                                                            default_port_for_protocol(proto),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                                if proto == HostProtocol::Serial
+                                                    && editor.available_serial_ports.is_empty()
+                                                {
+                                                    editor.available_serial_ports =
+                                                        ssh_transport::list_serial_ports();
+                                                    if editor
+                                                        .serial_port
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .is_empty()
+                                                        && let Some(first) =
+                                                            editor.available_serial_ports.first()
+                                                    {
+                                                        let first = first.clone();
+                                                        editor.serial_port.update(
+                                                            cx,
+                                                            |state, cx| {
+                                                                state.set_value(first, window, cx);
+                                                            },
+                                                        );
+                                                    }
+                                                }
                                             }
-                                        }
-                                    }
-                                    cx.notify();
-                                }))
-                            }),
+                                            cx.notify();
+                                        },
+                                    ))
+                                },
+                            ),
                         ),
                     ),
             )
@@ -1752,13 +1814,15 @@ impl Workspace {
                                     AppIcon::KeyRound,
                                     format!("{}: {}", tr_code(lang, "host.use_key"), key.name),
                                 )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(editor) = &this.host_editor {
-                                        editor.identity.update(cx, |state, cx| {
-                                            state.set_value(path.clone(), window, cx)
-                                        });
-                                    }
-                                }))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        if let Some(editor) = &this.host_editor {
+                                            editor.identity.update(cx, |state, cx| {
+                                                state.set_value(path.clone(), window, cx)
+                                            });
+                                        }
+                                    },
+                                ))
                             }),
                         ))
                     })
@@ -1774,7 +1838,8 @@ impl Workspace {
                             };
                             let lang_now = this.lang();
                             let field = editor.identity.downgrade();
-                            let selected = pick_path(cx, tr(lang_now, "host.select_key_prompt"), false);
+                            let selected =
+                                pick_path(cx, tr(lang_now, "host.select_key_prompt"), false);
                             cx.spawn_in(window, async move |this, cx| match selected.await {
                                 Ok(Some(path)) => {
                                     let _ = field.update_in(cx, |state, window, cx| {
@@ -1879,7 +1944,10 @@ impl Workspace {
                             ),
                     )
                     .child(field(tr_code(lang, "host.username"), &editor.username))
-                    .child(field(tr_code(lang, "protocol.rdp_domain"), &editor.rdp_domain))
+                    .child(field(
+                        tr_code(lang, "protocol.rdp_domain"),
+                        &editor.rdp_domain,
+                    ))
                     .child(self.render_group_selector(editor, cx))
                     .child(field(tr_code(lang, "host.tags"), &editor.tags))
                     .child(self.render_password_section(editor, cx));
@@ -1909,24 +1977,26 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_color(theme::accent()).child(icon(AppIcon::Server, 16.)))
                             .child(
                                 div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if saved {
-                                        tr_code(lang, "host.edit")
-                                    } else {
-                                        tr_code(lang, "host.add")
-                                    }),
-                            ),
+                                    .text_color(theme::accent())
+                                    .child(icon(AppIcon::Server, 16.)),
+                            )
+                            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(
+                                if saved {
+                                    tr_code(lang, "host.edit")
+                                } else {
+                                    tr_code(lang, "host.add")
+                                },
+                            )),
                     )
                     .child(
-                        square_icon_button("close-host-editor", AppIcon::Close, 28.)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        square_icon_button("close-host-editor", AppIcon::Close, 28.).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.host_editor = None;
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     ),
             )
             .when(!editor.error.is_empty(), |body| {
@@ -1960,17 +2030,21 @@ impl Workspace {
                                 AppIcon::Trash2,
                                 tr_code(lang, "common.delete"),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.confirmation = Some(Confirmation::DeleteHost(id.clone()));
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.confirmation = Some(Confirmation::DeleteHost(id.clone()));
+                                    cx.notify();
+                                },
+                            )),
                         )
                     })
                     .child(
                         icon_button("save-host", AppIcon::Save, tr_code(lang, "common.save"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.save_host(false, window, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.save_host(false, window, cx)
+                                }),
+                            ),
                     )
                     .child(
                         primary_icon_button(
@@ -1979,9 +2053,9 @@ impl Workspace {
                             tr_code(lang, "host.save_and_connect"),
                         )
                         .flex_1()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.save_host(true, window, cx)
-                        })),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.save_host(true, window, cx)),
+                        ),
                     ),
             )
     }
@@ -2068,9 +2142,9 @@ impl Workspace {
                                             AppIcon::Download,
                                             tr(lang, "host.import").to_owned(),
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.import_workspace(cx)
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.import_workspace(cx)),
+                                        ),
                                     )
                                     .child(
                                         icon_button(
@@ -2078,9 +2152,9 @@ impl Workspace {
                                             AppIcon::Upload,
                                             tr(lang, "host.export").to_owned(),
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.export_vault(cx)
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.export_vault(cx)),
+                                        ),
                                     )
                                     .child(
                                         primary_icon_button(
@@ -2088,13 +2162,15 @@ impl Workspace {
                                             AppIcon::Plus,
                                             tr(lang, "host.add").to_owned(),
                                         )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            let mut host = Host::default();
-                                            if let Some(group) = &this.group_filter {
-                                                host.group = group.clone();
-                                            }
-                                            this.open_host_editor(host, window, cx)
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                let mut host = Host::default();
+                                                if let Some(group) = &this.group_filter {
+                                                    host.group = group.clone();
+                                                }
+                                                this.open_host_editor(host, window, cx)
+                                            }),
+                                        ),
                                     ),
                             ),
                     )
@@ -2108,18 +2184,15 @@ impl Workspace {
                             .pt_4()
                             .pb_3()
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(220.))
-                                    .child(
-                                        Input::new(&self.search)
-                                            .prefix(
-                                                div()
-                                                    .text_color(theme::muted())
-                                                    .child(icon(AppIcon::Search, 14.)),
-                                            )
-                                            .cleanable(true),
-                                    ),
+                                div().flex_1().min_w(px(220.)).child(
+                                    Input::new(&self.search)
+                                        .prefix(
+                                            div()
+                                                .text_color(theme::muted())
+                                                .child(icon(AppIcon::Search, 14.)),
+                                        )
+                                        .cleanable(true),
+                                ),
                             )
                             .child(
                                 segmented_group(CONTROL_HEIGHT)
@@ -2131,11 +2204,13 @@ impl Workspace {
                                             self.group_filter.is_none() && !self.favorites_only,
                                             theme::accent(),
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.group_filter = None;
-                                            this.favorites_only = false;
-                                            cx.notify();
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.group_filter = None;
+                                                this.favorites_only = false;
+                                                cx.notify();
+                                            }),
+                                        ),
                                     )
                                     .child(
                                         segment_item(
@@ -2149,10 +2224,12 @@ impl Workspace {
                                             self.favorites_only,
                                             theme::amber(),
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.favorites_only = !this.favorites_only;
-                                            cx.notify();
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.favorites_only = !this.favorites_only;
+                                                cx.notify();
+                                            }),
+                                        ),
                                     ),
                             )
                             .child(
@@ -2165,12 +2242,14 @@ impl Workspace {
                                             !self.list_view,
                                             theme::accent(),
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if this.list_view {
-                                                this.list_view = false;
-                                                cx.notify();
-                                            }
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if this.list_view {
+                                                    this.list_view = false;
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
                                     )
                                     .child(
                                         segment_item(
@@ -2180,12 +2259,14 @@ impl Workspace {
                                             self.list_view,
                                             theme::accent(),
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.list_view {
-                                                this.list_view = true;
-                                                cx.notify();
-                                            }
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if !this.list_view {
+                                                    this.list_view = true;
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
                                     ),
                             ),
                     )
@@ -2298,11 +2379,9 @@ impl Workspace {
                                                         tr(lang, "host.open_local_terminal")
                                                             .to_owned(),
                                                     )
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.connect(None, window, cx)
-                                                        },
-                                                    )),
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.connect(None, window, cx)
+                                                    })),
                                                 ),
                                         ),
                                 )

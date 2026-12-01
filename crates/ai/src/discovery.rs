@@ -288,7 +288,9 @@ pub fn resolve_controlled_qoder_cli(configured: &Path, data_dir: &Path) -> PathB
     let path_var = std::env::var_os("PATH");
     let dirs = collect_search_dirs(Some(data_dir), path_var.as_deref(), cwd.as_deref());
     for dir in &dirs {
-        if let Some(found) = find_executable_in_dir(dir, Path::new("qodercli"), CliAdapterKind::QoderStreamJson) {
+        if let Some(found) =
+            find_executable_in_dir(dir, Path::new("qodercli"), CliAdapterKind::QoderStreamJson)
+        {
             return found;
         }
     }
@@ -488,10 +490,7 @@ fn probe_cli_version(executable: &Path) -> Option<String> {
         .env("NoDefaultCurrentDirectoryInExePath", "1")
         .arg("--version");
     let raw = process::capture(command, VERSION_PROBE_TIMEOUT).ok()?;
-    let line = raw
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
+    let line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
     let mut end = line.len().min(MAX_VERSION_LEN);
     while !line.is_char_boundary(end) {
         end -= 1;
@@ -630,11 +629,7 @@ fn local_qoder_binary_path(data_dir: &Path) -> PathBuf {
     }
 }
 
-fn find_executable_in_dir(
-    dir: &Path,
-    name: &Path,
-    adapter: CliAdapterKind,
-) -> Option<PathBuf> {
+fn find_executable_in_dir(dir: &Path, name: &Path, adapter: CliAdapterKind) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         if name.extension().is_some() {
@@ -755,8 +750,9 @@ pub fn sha256_file(path: &Path) -> Result<String> {
             Ok(count) => hasher.update(&buffer[..count]),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Could not read {} for SHA-256 hashing", path.display()));
+                return Err(error).with_context(|| {
+                    format!("Could not read {} for SHA-256 hashing", path.display())
+                });
             }
         }
     }
@@ -1099,7 +1095,9 @@ mod tests {
         .unwrap();
         let unsafe_dirs = collect_search_dirs(None, Some(&path_only_unsafe), Some(&cwd));
         assert!(
-            !unsafe_dirs.iter().any(|d| paths_equal(d, &cwd) || !d.is_absolute()),
+            !unsafe_dirs
+                .iter()
+                .any(|d| paths_equal(d, &cwd) || !d.is_absolute()),
             "unsafe dirs leaked into search list: {unsafe_dirs:?}"
         );
 

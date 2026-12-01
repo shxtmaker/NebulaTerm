@@ -12,7 +12,10 @@
 
 use gpui::{Hsla, rgb};
 use ssh_transport::{TerminalViewport, ViewportCell};
-use std::{net::{Ipv4Addr, Ipv6Addr}, ops::Range};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    ops::Range,
+};
 
 /// 语法高亮语义类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,7 +321,10 @@ fn scan_keywords(line: &str, spans: &mut Vec<HighlightSpan>) {
                 let span_start = if !whole_word {
                     // 向前扩展完整驼峰异常类名（如 ValueException）
                     let mut s = start;
-                    while s > 0 && (line.as_bytes()[s - 1].is_ascii_alphanumeric() || line.as_bytes()[s - 1] == b'_') {
+                    while s > 0
+                        && (line.as_bytes()[s - 1].is_ascii_alphanumeric()
+                            || line.as_bytes()[s - 1] == b'_')
+                    {
                         s -= 1;
                     }
                     s
@@ -408,13 +414,21 @@ fn scan_file_paths(line: &str, spans: &mut Vec<HighlightSpan>) {
             && matches!(bytes[i + 2], b'\\' | b'/')
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
         let is_unix_root = bytes[i] == b'/'
-            && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'=' | b':' | b'"' | b'\'' | b'(' | b'['))
+            && (i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'=' | b':' | b'"' | b'\'' | b'(' | b'['
+                ))
             && i + 1 < bytes.len()
             && is_path_body_char(bytes[i + 1]);
         let is_relative_prefix = ((i + 2 < bytes.len() && &bytes[i..i + 2] == b"~/")
             || (i + 2 < bytes.len() && &bytes[i..i + 2] == b"./")
             || (i + 3 < bytes.len() && &bytes[i..i + 3] == b"../"))
-            && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'=' | b':' | b'"' | b'\'' | b'('));
+            && (i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'=' | b':' | b'"' | b'\'' | b'('
+                ));
 
         if is_win_drive || is_unix_root || is_relative_prefix {
             let start = i;
@@ -573,15 +587,18 @@ mod tests {
         let find_kind = |needle: &str| {
             let start = line.find(needle).unwrap();
             let range = start..start + needle.len();
-            spans
-                .iter()
-                .find(|s| s.range == range)
-                .map(|s| s.kind)
+            spans.iter().find(|s| s.range == range).map(|s| s.kind)
         };
 
-        assert_eq!(find_kind("2026-11-23T03:14:15Z"), Some(HighlightKind::Timestamp));
+        assert_eq!(
+            find_kind("2026-11-23T03:14:15Z"),
+            Some(HighlightKind::Timestamp)
+        );
         assert_eq!(find_kind("ERROR"), Some(HighlightKind::Error));
-        assert_eq!(find_kind("https://api.example.com/v1"), Some(HighlightKind::Url));
+        assert_eq!(
+            find_kind("https://api.example.com/v1"),
+            Some(HighlightKind::Url)
+        );
         assert_eq!(find_kind("10.0.0.1/24"), Some(HighlightKind::IpAddress));
         assert_eq!(find_kind("/var/log/app.log"), Some(HighlightKind::FilePath));
     }
@@ -601,7 +618,10 @@ mod tests {
         assert!(has_slice("503", HighlightKind::HttpServerError));
         assert!(has_slice("\"retry_count\"", HighlightKind::JsonKey));
         assert!(has_slice("42", HighlightKind::Number));
-        assert!(has_slice(r"C:\Users\alice\qshell.log", HighlightKind::FilePath));
+        assert!(has_slice(
+            r"C:\Users\alice\qshell.log",
+            HighlightKind::FilePath
+        ));
         assert!(has_slice("2001:db8::1", HighlightKind::IpAddress));
     }
 
@@ -626,9 +646,24 @@ mod tests {
     fn handles_syslog_timestamps_and_exceptions() {
         let line = "Nov 23 03:14:15 web01 panic: RuntimeException status=404";
         let spans = highlight_line(line);
-        assert!(spans.iter().any(|s| &line[s.range.clone()] == "Nov 23 03:14:15" && s.kind == HighlightKind::Timestamp));
-        assert!(spans.iter().any(|s| &line[s.range.clone()] == "panic" && s.kind == HighlightKind::Error));
-        assert!(spans.iter().any(|s| &line[s.range.clone()] == "RuntimeException" && s.kind == HighlightKind::Error));
-        assert!(spans.iter().any(|s| &line[s.range.clone()] == "404" && s.kind == HighlightKind::HttpClientError));
+        assert!(
+            spans
+                .iter()
+                .any(|s| &line[s.range.clone()] == "Nov 23 03:14:15"
+                    && s.kind == HighlightKind::Timestamp)
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| &line[s.range.clone()] == "panic" && s.kind == HighlightKind::Error)
+        );
+        assert!(spans.iter().any(
+            |s| &line[s.range.clone()] == "RuntimeException" && s.kind == HighlightKind::Error
+        ));
+        assert!(
+            spans.iter().any(
+                |s| &line[s.range.clone()] == "404" && s.kind == HighlightKind::HttpClientError
+            )
+        );
     }
 }

@@ -550,11 +550,7 @@ impl Workspace {
 
     /// 启动绑定到指定 SSH 主机且开启 `auto_start` 的端口转发隧道（供会话建立时调用）。
     #[allow(dead_code)] // Wave 2B shell.rs auto-tunnel integration
-    pub fn start_auto_tunnels_for_host(
-        &mut self,
-        host: &core_model::Host,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn start_auto_tunnels_for_host(&mut self, host: &core_model::Host, cx: &mut Context<Self>) {
         if host.protocol != HostProtocol::Ssh {
             return;
         }
@@ -569,7 +565,9 @@ impl Workspace {
                 self.message(
                     match lang {
                         Lang::Zh => format!("已跳过自动启动隧道：读取凭据失败：{error:#}"),
-                        Lang::En => format!("Auto-start tunnels skipped; failed to load credentials: {error:#}"),
+                        Lang::En => format!(
+                            "Auto-start tunnels skipped; failed to load credentials: {error:#}"
+                        ),
                     },
                     true,
                     cx,
@@ -617,7 +615,11 @@ impl Workspace {
                         &forward.id,
                         "failed",
                     );
-                    failures.push(format!("{}: {}", forward.name, qoder_ai::redact_context(&format!("{error:#}"))));
+                    failures.push(format!(
+                        "{}: {}",
+                        forward.name,
+                        qoder_ai::redact_context(&format!("{error:#}"))
+                    ));
                 }
             }
         }
@@ -635,7 +637,9 @@ impl Workspace {
             self.message(
                 match lang {
                     Lang::Zh => format!("已为 {} 自动启动 {started} 条端口转发隧道。", host.label),
-                    Lang::En => format!("Started {started} auto-bound tunnel(s) for {}.", host.label),
+                    Lang::En => {
+                        format!("Started {started} auto-bound tunnel(s) for {}.", host.label)
+                    }
                 },
                 false,
                 cx,
@@ -933,7 +937,11 @@ impl Workspace {
                 body = body
                     .child(field(tr(lang, "snippet.name").to_owned(), name))
                     .child(field(tr(lang, "snippet.group").to_owned(), group))
-                    .child(text_area(tr(lang, "snippet.command").to_owned(), command, 190.))
+                    .child(text_area(
+                        tr(lang, "snippet.command").to_owned(),
+                        command,
+                        190.,
+                    ))
                     .child(hint(tr(lang, "snippet.editor_hint").to_owned()));
             }
             LibraryForm::Forward {
@@ -981,18 +989,20 @@ impl Workspace {
                                     selected,
                                 )
                                 .justify_start()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(LibraryEditor {
-                                        form: LibraryForm::Forward { host, .. },
-                                        ..
-                                    }) = &this.library_editor
-                                    {
-                                        host.update(cx, |state, cx| {
-                                            state.set_value(id.clone(), window, cx)
-                                        });
-                                    }
-                                    cx.notify();
-                                }))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        if let Some(LibraryEditor {
+                                            form: LibraryForm::Forward { host, .. },
+                                            ..
+                                        }) = &this.library_editor
+                                        {
+                                            host.update(cx, |state, cx| {
+                                                state.set_value(id.clone(), window, cx)
+                                            });
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
                             })),
                     )
                     .child(
@@ -1011,16 +1021,18 @@ impl Workspace {
                                     kind_label_for_lang(choice, lang).to_owned(),
                                     *kind == choice,
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(LibraryEditor {
-                                        form: LibraryForm::Forward { kind, .. },
-                                        ..
-                                    }) = &mut this.library_editor
-                                    {
-                                        *kind = choice;
-                                    }
-                                    cx.notify();
-                                }))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if let Some(LibraryEditor {
+                                            form: LibraryForm::Forward { kind, .. },
+                                            ..
+                                        }) = &mut this.library_editor
+                                        {
+                                            *kind = choice;
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
                             }),
                         ),
                     )
@@ -1101,11 +1113,12 @@ impl Workspace {
                             .child(title.to_owned()),
                     )
                     .child(
-                        square_icon_button("close-library-editor", AppIcon::Close, 28.)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        square_icon_button("close-library-editor", AppIcon::Close, 28.).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.library_editor = None;
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     ),
             )
             .child(
@@ -1244,14 +1257,16 @@ impl Workspace {
                                     AppIcon::Pencil,
                                     tr(lang, "common.edit").to_owned(),
                                 )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_library_editor(
-                                        Page::Keys,
-                                        Some(edit_id.clone()),
-                                        window,
-                                        cx,
-                                    )
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.open_library_editor(
+                                            Page::Keys,
+                                            Some(edit_id.clone()),
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                )),
                             )
                             .child(
                                 compact_danger_button(
@@ -1259,14 +1274,16 @@ impl Workspace {
                                     AppIcon::Trash2,
                                     tr(lang, "common.remove").to_owned(),
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request_library_delete(
-                                        Page::Keys,
-                                        delete_id.clone(),
-                                        name.clone(),
-                                        cx,
-                                    )
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.request_library_delete(
+                                            Page::Keys,
+                                            delete_id.clone(),
+                                            name.clone(),
+                                            cx,
+                                        )
+                                    },
+                                )),
                             ),
                     )
             }))
@@ -1305,123 +1322,151 @@ impl Workspace {
                     tr(lang, "snippet.empty_detail").to_owned(),
                 ))
             })
-            .children(self.data.snippets.iter().enumerate().map(|(index, snippet)| {
-                let edit_id = snippet.id.clone();
-                let delete_id = snippet.id.clone();
-                let snippet_id = snippet.id.clone();
-                let name = snippet.name.clone();
-                let copy = snippet.command.clone();
-                let send = snippet.command.clone();
-                let preview = snippet.command.lines().take(5).collect::<Vec<_>>().join("\n");
-                let group_label = display_group_name(lang, &snippet.group).into_owned();
-                card()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2p5()
-                            .child(icon_badge(
-                                AppIcon::Zap,
-                                tr(lang, "snippet.title").to_owned(),
-                                theme::accent(),
-                            ))
+            .children(
+                self.data
+                    .snippets
+                    .iter()
+                    .enumerate()
+                    .map(|(index, snippet)| {
+                        let edit_id = snippet.id.clone();
+                        let delete_id = snippet.id.clone();
+                        let snippet_id = snippet.id.clone();
+                        let name = snippet.name.clone();
+                        let copy = snippet.command.clone();
+                        let send = snippet.command.clone();
+                        let preview = snippet
+                            .command
+                            .lines()
+                            .take(5)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let group_label = display_group_name(lang, &snippet.group).into_owned();
+                        card()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(snippet.name.clone()),
-                            )
-                            .child(badge(group_label, theme::muted())),
-                    )
-                    .child(
-                        div()
-                            .p_3()
-                            .rounded_md()
-                            .bg(theme::background())
-                            .border_1()
-                            .border_color(theme::subtle_border())
-                            .font_family("Consolas")
-                            .text_xs()
-                            .child(preview),
-                    )
-                    .when(snippet.command.lines().count() > 5, |body| {
-                        body.child(hint(tr(lang, "snippet.preview_hint").to_owned()))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .justify_end()
-                            .child(
-                                compact_icon_button(
-                                    ("copy-snippet", index),
-                                    AppIcon::Copy,
-                                    tr(lang, "common.copy").to_owned(),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let lang = this.lang();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                                    this.message(tr(lang, "snippet.copied_notice"), false, cx);
-                                })),
-                            )
-                            .child(
-                                compact_icon_button(
-                                    ("edit-snippet", index),
-                                    AppIcon::Pencil,
-                                    tr(lang, "common.edit").to_owned(),
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_library_editor(
-                                        Page::Snippets,
-                                        Some(edit_id.clone()),
-                                        window,
-                                        cx,
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(icon_badge(
+                                        AppIcon::Zap,
+                                        tr(lang, "snippet.title").to_owned(),
+                                        theme::accent(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(snippet.name.clone()),
                                     )
-                                })),
+                                    .child(badge(group_label, theme::muted())),
                             )
                             .child(
-                                compact_danger_button(
-                                    ("delete-snippet", index),
-                                    AppIcon::Trash2,
-                                    tr(lang, "common.remove").to_owned(),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request_library_delete(
-                                        Page::Snippets,
-                                        delete_id.clone(),
-                                        name.clone(),
-                                        cx,
+                                div()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(theme::background())
+                                    .border_1()
+                                    .border_color(theme::subtle_border())
+                                    .font_family("Consolas")
+                                    .text_xs()
+                                    .child(preview),
+                            )
+                            .when(snippet.command.lines().count() > 5, |body| {
+                                body.child(hint(tr(lang, "snippet.preview_hint").to_owned()))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .justify_end()
+                                    .child(
+                                        compact_icon_button(
+                                            ("copy-snippet", index),
+                                            AppIcon::Copy,
+                                            tr(lang, "common.copy").to_owned(),
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let lang = this.lang();
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy.clone(),
+                                                ));
+                                                this.message(
+                                                    tr(lang, "snippet.copied_notice"),
+                                                    false,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
                                     )
-                                })),
+                                    .child(
+                                        compact_icon_button(
+                                            ("edit-snippet", index),
+                                            AppIcon::Pencil,
+                                            tr(lang, "common.edit").to_owned(),
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_library_editor(
+                                                    Page::Snippets,
+                                                    Some(edit_id.clone()),
+                                                    window,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        compact_danger_button(
+                                            ("delete-snippet", index),
+                                            AppIcon::Trash2,
+                                            tr(lang, "common.remove").to_owned(),
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.request_library_delete(
+                                                    Page::Snippets,
+                                                    delete_id.clone(),
+                                                    name.clone(),
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        compact_primary_button(
+                                            ("send-snippet", index),
+                                            AppIcon::Send,
+                                            tr(lang, "snippet.review_send").to_owned(),
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let lang = this.lang();
+                                                match validate_snippet("Snippet", &send) {
+                                                    Ok(()) => this.request_command(
+                                                        send.clone(),
+                                                        Some(snippet_id.clone()),
+                                                        cx,
+                                                    ),
+                                                    Err(error) => this.message(
+                                                        localize_validation_error(
+                                                            lang,
+                                                            &error.to_string(),
+                                                        )
+                                                        .into_owned(),
+                                                        true,
+                                                        cx,
+                                                    ),
+                                                }
+                                            }),
+                                        ),
+                                    ),
                             )
-                            .child(
-                                compact_primary_button(
-                                    ("send-snippet", index),
-                                    AppIcon::Send,
-                                    tr(lang, "snippet.review_send").to_owned(),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let lang = this.lang();
-                                    match validate_snippet("Snippet", &send) {
-                                        Ok(()) => this.request_command(
-                                            send.clone(),
-                                            Some(snippet_id.clone()),
-                                            cx,
-                                        ),
-                                        Err(error) => this.message(
-                                            localize_validation_error(lang, &error.to_string())
-                                                .into_owned(),
-                                            true,
-                                            cx,
-                                        ),
-                                    }
-                                })),
-                            ),
-                    )
-            }))
+                    }),
+            )
     }
 
     fn render_library_forwards(
@@ -1448,10 +1493,7 @@ impl Workspace {
                         tr(lang, "tunnel.def_removed").to_owned(),
                         theme::amber(),
                     ))
-                    .child(hint(format!(
-                        "{}: {id}",
-                        tr(lang, "tunnel.orphan_hint")
-                    )))
+                    .child(hint(format!("{}: {id}", tr(lang, "tunnel.orphan_hint"))))
                     .child(
                         div().flex().justify_end().child(
                             compact_danger_button(
@@ -1459,9 +1501,11 @@ impl Workspace {
                                 AppIcon::Square,
                                 tr(lang, "tunnel.stop_process").to_owned(),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.stop_library_tunnel(&id, cx);
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.stop_library_tunnel(&id, cx);
+                                },
+                            )),
                         ),
                     )
             }))
@@ -1472,153 +1516,179 @@ impl Workspace {
                     tr(lang, "tunnel.empty_detail").to_owned(),
                 ))
             })
-            .children(self.data.forwards.iter().enumerate().map(|(index, forward)| {
-                let owned = self.tunnels.contains_key(&forward.id);
-                let running = states.get(&forward.id).copied().unwrap_or(false);
-                let host = self.data.hosts.iter().find(|host| host.id == forward.host_id);
-                let host_label = host
-                    .map(|host| {
-                        format!(
-                            "{}: {} · {}:{}",
-                            tr(lang, "tunnel.ssh_host_prefix"),
-                            host.label,
-                            host.destination(),
-                            host.port
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        format!(
-                            "{} · {}",
-                            tr(lang, "tunnel.missing_ssh_host"),
-                            forward.host_id
-                        )
-                    });
-                let target = if forward.kind == ForwardKind::Dynamic {
-                    tr(lang, "tunnel.socks_proxy").into()
-                } else {
-                    format!("{}:{}", forward.target_address, forward.target_port)
-                };
-                let edit_id = forward.id.clone();
-                let delete_id = forward.id.clone();
-                let toggle_id = forward.id.clone();
-                let name = forward.name.clone();
-                let (status_label, status_icon, status_color) = if running {
-                    (tr(lang, "tunnel.running"), AppIcon::Play, theme::green())
-                } else if owned {
-                    (
-                        tr(lang, "tunnel.state_unknown"),
-                        AppIcon::TriangleAlert,
-                        theme::amber(),
-                    )
-                } else {
-                    (tr(lang, "tunnel.stopped"), AppIcon::Square, theme::muted())
-                };
-                card()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(icon_badge(
-                                AppIcon::Network,
-                                kind_label_for_lang(forward.kind, lang).to_owned(),
-                                theme::accent(),
-                            ))
+            .children(
+                self.data
+                    .forwards
+                    .iter()
+                    .enumerate()
+                    .map(|(index, forward)| {
+                        let owned = self.tunnels.contains_key(&forward.id);
+                        let running = states.get(&forward.id).copied().unwrap_or(false);
+                        let host = self
+                            .data
+                            .hosts
+                            .iter()
+                            .find(|host| host.id == forward.host_id);
+                        let host_label = host
+                            .map(|host| {
+                                format!(
+                                    "{}: {} · {}:{}",
+                                    tr(lang, "tunnel.ssh_host_prefix"),
+                                    host.label,
+                                    host.destination(),
+                                    host.port
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "{} · {}",
+                                    tr(lang, "tunnel.missing_ssh_host"),
+                                    forward.host_id
+                                )
+                            });
+                        let target = if forward.kind == ForwardKind::Dynamic {
+                            tr(lang, "tunnel.socks_proxy").into()
+                        } else {
+                            format!("{}:{}", forward.target_address, forward.target_port)
+                        };
+                        let edit_id = forward.id.clone();
+                        let delete_id = forward.id.clone();
+                        let toggle_id = forward.id.clone();
+                        let name = forward.name.clone();
+                        let (status_label, status_icon, status_color) = if running {
+                            (tr(lang, "tunnel.running"), AppIcon::Play, theme::green())
+                        } else if owned {
+                            (
+                                tr(lang, "tunnel.state_unknown"),
+                                AppIcon::TriangleAlert,
+                                theme::amber(),
+                            )
+                        } else {
+                            (tr(lang, "tunnel.stopped"), AppIcon::Square, theme::muted())
+                        };
+                        card()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(forward.name.clone()),
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(icon_badge(
+                                        AppIcon::Network,
+                                        kind_label_for_lang(forward.kind, lang).to_owned(),
+                                        theme::accent(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(forward.name.clone()),
+                                    )
+                                    .when(forward.auto_start, |row| {
+                                        row.child(icon_badge(
+                                            AppIcon::Zap,
+                                            tr(lang, "tunnel.auto_start").to_owned(),
+                                            theme::green(),
+                                        ))
+                                    })
+                                    .child(icon_badge(
+                                        status_icon,
+                                        status_label.to_owned(),
+                                        status_color,
+                                    )),
                             )
-                            .when(forward.auto_start, |row| {
-                                row.child(icon_badge(
-                                    AppIcon::Zap,
-                                    tr(lang, "tunnel.auto_start").to_owned(),
-                                    theme::green(),
-                                ))
+                            .child(hint(host_label))
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(theme::background())
+                                    .border_1()
+                                    .border_color(theme::subtle_border())
+                                    .font_family("Consolas")
+                                    .text_xs()
+                                    .child(format!("127.0.0.1:{}  →  {target}", forward.bind_port)),
+                            )
+                            .when(owned, |body| {
+                                body.child(hint(if running {
+                                    tr(lang, "tunnel.unverified_hint").to_owned()
+                                } else {
+                                    tr(lang, "tunnel.stop_retry_hint").to_owned()
+                                }))
                             })
-                            .child(icon_badge(status_icon, status_label.to_owned(), status_color)),
-                    )
-                    .child(hint(host_label))
-                    .child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(theme::background())
-                            .border_1()
-                            .border_color(theme::subtle_border())
-                            .font_family("Consolas")
-                            .text_xs()
-                            .child(format!("127.0.0.1:{}  →  {target}", forward.bind_port)),
-                    )
-                    .when(owned, |body| {
-                        body.child(hint(if running {
-                            tr(lang, "tunnel.unverified_hint").to_owned()
-                        } else {
-                            tr(lang, "tunnel.stop_retry_hint").to_owned()
-                        }))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .justify_end()
                             .child(
-                                compact_icon_button(
-                                    ("edit-forward", index),
-                                    AppIcon::Pencil,
-                                    tr(lang, "common.edit").to_owned(),
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_library_editor(
-                                        Page::Forwards,
-                                        Some(edit_id.clone()),
-                                        window,
-                                        cx,
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .justify_end()
+                                    .child(
+                                        compact_icon_button(
+                                            ("edit-forward", index),
+                                            AppIcon::Pencil,
+                                            tr(lang, "common.edit").to_owned(),
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_library_editor(
+                                                    Page::Forwards,
+                                                    Some(edit_id.clone()),
+                                                    window,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
                                     )
-                                })),
-                            )
-                            .child(
-                                compact_danger_button(
-                                    ("delete-forward", index),
-                                    AppIcon::Trash2,
-                                    tr(lang, "common.delete").to_owned(),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request_library_delete(
-                                        Page::Forwards,
-                                        delete_id.clone(),
-                                        name.clone(),
-                                        cx,
+                                    .child(
+                                        compact_danger_button(
+                                            ("delete-forward", index),
+                                            AppIcon::Trash2,
+                                            tr(lang, "common.delete").to_owned(),
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.request_library_delete(
+                                                    Page::Forwards,
+                                                    delete_id.clone(),
+                                                    name.clone(),
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
                                     )
-                                })),
+                                    .child(
+                                        compact_primary_button(
+                                            ("toggle-forward", index),
+                                            if owned {
+                                                AppIcon::Square
+                                            } else {
+                                                AppIcon::Play
+                                            },
+                                            if owned {
+                                                tr(lang, "tunnel.stop").to_owned()
+                                            } else {
+                                                tr(lang, "tunnel.start").to_owned()
+                                            },
+                                        )
+                                        .when(owned, |b| {
+                                            b.bg(theme::red()).border_color(theme::red())
+                                        })
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if this.tunnels.contains_key(&toggle_id) {
+                                                    this.stop_library_tunnel(&toggle_id, cx);
+                                                } else {
+                                                    this.start_library_tunnel(&toggle_id, cx);
+                                                }
+                                            }),
+                                        ),
+                                    ),
                             )
-                            .child(
-                                compact_primary_button(
-                                    ("toggle-forward", index),
-                                    if owned { AppIcon::Square } else { AppIcon::Play },
-                                    if owned {
-                                        tr(lang, "tunnel.stop").to_owned()
-                                    } else {
-                                        tr(lang, "tunnel.start").to_owned()
-                                    },
-                                )
-                                .when(owned, |b| b.bg(theme::red()).border_color(theme::red()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.tunnels.contains_key(&toggle_id) {
-                                        this.stop_library_tunnel(&toggle_id, cx);
-                                    } else {
-                                        this.start_library_tunnel(&toggle_id, cx);
-                                    }
-                                })),
-                            ),
-                    )
-            }))
+                    }),
+            )
     }
 
     fn render_library_activity(&self, cx: &mut Context<Self>) -> Div {
@@ -1673,9 +1743,7 @@ impl Workspace {
                             .iter()
                             .find(|host| &host.id == id)
                             .map(|host| host.label.clone())
-                            .unwrap_or_else(|| {
-                                format!("{} · {id}", tr(lang, "audit.removed_host"))
-                            })
+                            .unwrap_or_else(|| format!("{} · {id}", tr(lang, "audit.removed_host")))
                     })
                     .unwrap_or_else(|| tr(lang, "audit.local_workspace").into());
                 let action_text = audit_action_label(lang, &event.action).into_owned();
@@ -1775,15 +1843,21 @@ impl Workspace {
                                         AppIcon::ArrowLeft,
                                         tr(lang, "audit.back_to_settings").to_owned(),
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.page = Page::Settings;
-                                        this.sync_terminal_visibility(cx);
-                                        this.sync_monitor_visibility(cx);
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.page = Page::Settings;
+                                            this.sync_terminal_visibility(cx);
+                                            this.sync_monitor_visibility(cx);
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                             })
-                            .child(page_header(page_icon, title.to_owned(), subtitle.to_owned()))
+                            .child(page_header(
+                                page_icon,
+                                title.to_owned(),
+                                subtitle.to_owned(),
+                            ))
                             .child(div().flex_1())
                             .when_some(create, |body, label| {
                                 body.child(
@@ -1792,9 +1866,11 @@ impl Workspace {
                                         AppIcon::Plus,
                                         label.to_owned(),
                                     )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_library_editor(page, None, window, cx)
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.open_library_editor(page, None, window, cx)
+                                        },
+                                    )),
                                 )
                             }),
                     )

@@ -41,7 +41,9 @@ impl Tunnel {
             forward,
             policy.as_deref(),
             askpass_enabled,
-            jump_proxy.as_ref().map(JumpProxySetup::proxy_command_option),
+            jump_proxy
+                .as_ref()
+                .map(JumpProxySetup::proxy_command_option),
         )?;
         options.apply(&mut args)?;
         let (mut command, askpass_session) =
@@ -374,12 +376,14 @@ mod tests {
             address: "-bad".into(),
             ..Host::default()
         };
-        let res = mgr.start_bound_tunnels(&bad_host, &bindings, &crate::SshOptions::default(), None);
+        let res =
+            mgr.start_bound_tunnels(&bad_host, &bindings, &crate::SshOptions::default(), None);
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].0, "f1");
         assert!(res[0].1.is_err());
 
-        let res_auto = mgr.start_auto_tunnels(&bad_host, &forwards, &crate::SshOptions::default(), None);
+        let res_auto =
+            mgr.start_auto_tunnels(&bad_host, &forwards, &crate::SshOptions::default(), None);
         assert_eq!(res_auto.len(), 1);
         assert_eq!(res_auto[0].0, "f1");
         assert!(res_auto[0].1.is_err());

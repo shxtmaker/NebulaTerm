@@ -81,7 +81,8 @@ fn cmd_keygen(out_path: &Path) -> Result<()> {
     let signing_key = SigningKey::from_bytes(&seed);
     let verifying_key = signing_key.verifying_key();
 
-    let encoded_secret = Zeroizing::new(format!("{SECRET_PREFIX}{}\n", BASE64.encode(seed.as_ref())));
+    let encoded_secret =
+        Zeroizing::new(format!("{SECRET_PREFIX}{}\n", BASE64.encode(seed.as_ref())));
     let mut secret_file = create_private_file(out_path)?;
     secret_file
         .write_all(encoded_secret.as_bytes())
@@ -227,7 +228,10 @@ fn tighten_private_key_permissions(path: &Path) -> Result<()> {
             .args(["/inheritance:r", "/grant:r", &format!("*{sid}:F")])
             .status()
             .context("Tighten private key NTFS ACL via icacls")?;
-        ensure!(status.success(), "icacls failed to restrict key permissions");
+        ensure!(
+            status.success(),
+            "icacls failed to restrict key permissions"
+        );
     }
     #[cfg(not(windows))]
     {

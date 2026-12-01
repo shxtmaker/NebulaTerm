@@ -189,7 +189,10 @@ impl SftpClient {
     /// 先写入目标同目录的 `.part` 临时文件，仅在传输成功后原子替换目标文件。
     pub fn download(&self, remote: &str, local: &Path) -> Result<()> {
         let remote = remote_operand(remote, true)?;
-        ensure!(!local.as_os_str().is_empty(), "Local path must not be empty");
+        ensure!(
+            !local.as_os_str().is_empty(),
+            "Local path must not be empty"
+        );
         ensure!(
             !local.to_string_lossy().ends_with(['/', '\\']),
             "Download destination must be a file path, not a directory"
@@ -211,9 +214,10 @@ impl SftpClient {
             .context("Create temporary download file")?
             .into_temp_path();
         let local_target = local_operand(&temp_path, false)?;
-        if let Err(error) =
-            self.run_transfer(&[format!("get {remote} {local_target}")], Some(temp_path.as_ref()))
-        {
+        if let Err(error) = self.run_transfer(
+            &[format!("get {remote} {local_target}")],
+            Some(temp_path.as_ref()),
+        ) {
             let _ = temp_path.close();
             return Err(error);
         }
@@ -266,12 +270,8 @@ impl SftpClient {
     /// 递归上传本地目录至远端父目录 `<remote_parent>/<dir_name>`（弃用 `put -r`）；
     /// 校验父目录存在并逐文件通过 `.part` 临时落盘安全替换，避免重复上传嵌套或破坏旧文件。
     pub fn upload_dir_into(&self, local: &Path, remote_parent: &str) -> Result<()> {
-        let meta = std::fs::symlink_metadata(local).with_context(|| {
-            format!(
-                "Local upload source does not exist: {}",
-                local.display()
-            )
-        })?;
+        let meta = std::fs::symlink_metadata(local)
+            .with_context(|| format!("Local upload source does not exist: {}", local.display()))?;
         ensure!(
             !is_symlink_or_reparse_point(&meta),
             "Refusing SFTP recursive upload: local source is a symlink or reparse point: {}",
@@ -312,8 +312,7 @@ impl SftpClient {
             .join(&root_name);
         let mut local_dirs = vec![local_root.clone()];
         let mut file_tasks: Vec<(String, PathBuf)> = Vec::new();
-        let mut stack: Vec<(String, PathBuf, usize)> =
-            vec![(remote.to_owned(), local_root, 0)];
+        let mut stack: Vec<(String, PathBuf, usize)> = vec![(remote.to_owned(), local_root, 0)];
         let mut total_entries: usize = 0;
 
         while let Some((cur_remote, cur_local, depth)) = stack.pop() {
@@ -406,10 +405,8 @@ impl SftpClient {
                     let error = err.error;
                     let _ = err.path.close();
                     close_all_temp_paths(iter);
-                    return Err(anyhow::Error::new(error).context(format!(
-                        "Replace downloaded file {}",
-                        dest_path.display()
-                    )));
+                    return Err(anyhow::Error::new(error)
+                        .context(format!("Replace downloaded file {}", dest_path.display())));
                 }
             }
         }
@@ -492,7 +489,11 @@ impl SftpClient {
         }
         let commands: Vec<String> = paths
             .iter()
-            .filter_map(|path| remote_operand(path, true).ok().map(|op| format!("-rm {op}")))
+            .filter_map(|path| {
+                remote_operand(path, true)
+                    .ok()
+                    .map(|op| format!("-rm {op}"))
+            })
             .collect();
         let cleanup = self.cleanup_client();
         for chunk in commands.chunks(DIR_BATCH_SIZE) {
@@ -579,10 +580,8 @@ impl SftpClient {
         if !all_listed {
             for (index, (target, tmp, bak)) in staged.iter().enumerate() {
                 if self.is_cancelled() {
-                    let remaining: Vec<String> = staged[index..]
-                        .iter()
-                        .map(|(_, t, _)| t.clone())
-                        .collect();
+                    let remaining: Vec<String> =
+                        staged[index..].iter().map(|(_, t, _)| t.clone()).collect();
                     self.best_effort_remove_remotes(&remaining);
                     bail!("SFTP operation cancelled");
                 }
@@ -815,9 +814,13 @@ impl SftpClient {
             .context("Start SFTP input writer")?;
         let start = Instant::now();
         let mut progress = match &policy {
-            RunPolicy::Transfer { watch_file, .. } => {
-                Some(TransferProgress::new(start, &child, &stdout, &stderr, *watch_file))
-            }
+            RunPolicy::Transfer { watch_file, .. } => Some(TransferProgress::new(
+                start,
+                &child,
+                &stdout,
+                &stderr,
+                *watch_file,
+            )),
             RunPolicy::Metadata { .. } => None,
         };
         let status = loop {
@@ -927,8 +930,8 @@ pub(crate) fn validate_text_payload(bytes: &[u8], max_bytes: usize) -> Result<St
         !bytes.contains(&0),
         "Cannot open binary file containing NUL bytes in text editor"
     );
-    let text = std::str::from_utf8(bytes)
-        .context("Cannot open non-UTF-8 binary file in text editor")?;
+    let text =
+        std::str::from_utf8(bytes).context("Cannot open non-UTF-8 binary file in text editor")?;
     Ok(text.to_owned())
 }
 
@@ -991,7 +994,8 @@ fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
     #[cfg(not(windows))]
     {
@@ -1000,12 +1004,8 @@ fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
 }
 
 fn validate_local_safe_dir(path: &Path) -> Result<()> {
-    let meta = std::fs::symlink_metadata(path).with_context(|| {
-        format!(
-            "Local SFTP directory does not exist: {}",
-            path.display()
-        )
-    })?;
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("Local SFTP directory does not exist: {}", path.display()))?;
     ensure!(
         !is_symlink_or_reparse_point(&meta),
         "Refusing SFTP operation on symlink or reparse directory: {}",
@@ -1039,8 +1039,9 @@ fn ensure_local_dir_created_safely(dir: &Path) -> Result<()> {
                 .with_context(|| format!("Create local download directory {}", dir.display()))?;
             Ok(())
         }
-        Err(err) => Err(err)
-            .with_context(|| format!("Inspect local download directory {}", dir.display())),
+        Err(err) => {
+            Err(err).with_context(|| format!("Inspect local download directory {}", dir.display()))
+        }
     }
 }
 
@@ -1060,8 +1061,9 @@ fn validate_local_file_destination(dest: &Path) -> Result<()> {
             Ok(())
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err)
-            .with_context(|| format!("Inspect download destination {}", dest.display())),
+        Err(err) => {
+            Err(err).with_context(|| format!("Inspect download destination {}", dest.display()))
+        }
     }
 }
 
@@ -1199,10 +1201,12 @@ fn collect_local_tree(root: &Path) -> Result<LocalTree> {
                 "Refusing SFTP recursive upload: symlink or reparse point detected: {}",
                 path.display()
             );
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("Local upload filename must be valid UTF-8: {}", path.display()))?;
+            let name = entry.file_name().into_string().map_err(|_| {
+                anyhow::anyhow!(
+                    "Local upload filename must be valid UTF-8: {}",
+                    path.display()
+                )
+            })?;
             validate_remote_segment(&name)?;
             let rel_posix = if rel_prefix.is_empty() {
                 name
@@ -1537,7 +1541,10 @@ mod tests {
 
     #[test]
     fn text_editor_payload_rejects_binary_non_utf8_and_oversized_files() {
-        assert_eq!(validate_text_payload(b"hello\nworld", 64).unwrap(), "hello\nworld");
+        assert_eq!(
+            validate_text_payload(b"hello\nworld", 64).unwrap(),
+            "hello\nworld"
+        );
         assert!(validate_text_payload(b"hello\0world", 64).is_err());
         assert!(validate_text_payload(&[0xFF, 0xFE, 0x00], 64).is_err());
         assert!(validate_text_payload(b"too long", 4).is_err());
@@ -1594,7 +1601,8 @@ mod tests {
             assert!(status.success(), "mklink /J failed");
         }
 
-        let err = collect_local_tree(&src).expect_err("symlink/reparse inside tree must be rejected");
+        let err =
+            collect_local_tree(&src).expect_err("symlink/reparse inside tree must be rejected");
         let msg = format!("{err:#}").to_lowercase();
         assert!(msg.contains("symlink") || msg.contains("reparse"), "{msg}");
     }

@@ -214,13 +214,7 @@ fn push_zdle_escaped(out: &mut Vec<u8>, byte: u8, last_sent: &mut u8) {
 }
 
 pub fn encode_hex_header(frame_type: ZmodemFrameType, flags: [u8; 4]) -> Vec<u8> {
-    let raw = [
-        frame_type.to_u8(),
-        flags[0],
-        flags[1],
-        flags[2],
-        flags[3],
-    ];
+    let raw = [frame_type.to_u8(), flags[0], flags[1], flags[2], flags[3]];
     let crc = crc16_ccitt(&raw);
     let mut out = Vec::with_capacity(24);
     out.extend_from_slice(&[ZPAD, ZPAD, ZDLE, ZHEX]);
@@ -237,13 +231,7 @@ pub fn encode_hex_header(frame_type: ZmodemFrameType, flags: [u8; 4]) -> Vec<u8>
 }
 
 pub fn encode_bin16_header(frame_type: ZmodemFrameType, flags: [u8; 4]) -> Vec<u8> {
-    let raw = [
-        frame_type.to_u8(),
-        flags[0],
-        flags[1],
-        flags[2],
-        flags[3],
-    ];
+    let raw = [frame_type.to_u8(), flags[0], flags[1], flags[2], flags[3]];
     let crc = crc16_ccitt(&raw);
     let mut out = Vec::with_capacity(16);
     out.extend_from_slice(&[ZPAD, ZDLE, ZBIN]);
@@ -257,13 +245,7 @@ pub fn encode_bin16_header(frame_type: ZmodemFrameType, flags: [u8; 4]) -> Vec<u
 }
 
 pub fn encode_bin32_header(frame_type: ZmodemFrameType, flags: [u8; 4]) -> Vec<u8> {
-    let raw = [
-        frame_type.to_u8(),
-        flags[0],
-        flags[1],
-        flags[2],
-        flags[3],
-    ];
+    let raw = [frame_type.to_u8(), flags[0], flags[1], flags[2], flags[3]];
     let crc = crc32_ieee(&raw);
     let mut out = Vec::with_capacity(18);
     out.extend_from_slice(&[ZPAD, ZDLE, ZBIN32]);
@@ -401,10 +383,7 @@ struct ReceivingFile {
 #[derive(Debug)]
 enum SendPhase {
     Zrinit,
-    Zrpos {
-        filename: String,
-        total_bytes: u64,
-    },
+    Zrpos { filename: String, total_bytes: u64 },
     ZfinAck,
 }
 
@@ -1218,7 +1197,10 @@ enum HeaderScanAction {
 }
 
 fn zrinit_header() -> Vec<u8> {
-    encode_hex_header(ZmodemFrameType::Zrinit, [0, 0, 0, CANFDX | CANOVIO | CANFC32])
+    encode_hex_header(
+        ZmodemFrameType::Zrinit,
+        [0, 0, 0, CANFDX | CANOVIO | CANFC32],
+    )
 }
 
 fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
@@ -1226,7 +1208,8 @@ fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
     #[cfg(not(windows))]
     {
@@ -1265,8 +1248,9 @@ fn ensure_target_not_symlink(path: &Path) -> Result<()> {
             Ok(())
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err)
-            .with_context(|| format!("Inspect ZMODEM target metadata {}", path.display())),
+        Err(err) => {
+            Err(err).with_context(|| format!("Inspect ZMODEM target metadata {}", path.display()))
+        }
     }
 }
 
@@ -1462,7 +1446,11 @@ mod tests {
 
     #[test]
     fn bin16_and_bin32_headers_roundtrip_with_zdle_escapes() {
-        for encoding in [ZmodemEncoding::Hex, ZmodemEncoding::Bin16, ZmodemEncoding::Bin32] {
+        for encoding in [
+            ZmodemEncoding::Hex,
+            ZmodemEncoding::Bin16,
+            ZmodemEncoding::Bin32,
+        ] {
             let flags = [0x18, 0x11, 0x13, 0xFF];
             let wire = match encoding {
                 ZmodemEncoding::Hex => encode_hex_header(ZmodemFrameType::Zrpos, flags),
@@ -1638,10 +1626,16 @@ mod tests {
         std::fs::write(&existing, original).unwrap();
 
         let mut receiver = ZmodemEngine::new();
-        let _ = receiver.accept_receive(dst_dir.path().to_path_buf()).unwrap();
+        let _ = receiver
+            .accept_receive(dst_dir.path().to_path_buf())
+            .unwrap();
         let zfile = build_zfile_packet("foo.txt", 128, true);
         let step = receiver.feed_input(&zfile);
-        assert!(step.events.iter().any(|e| matches!(e, ZmodemEvent::Started { .. })));
+        assert!(
+            step.events
+                .iter()
+                .any(|e| matches!(e, ZmodemEvent::Started { .. }))
+        );
 
         // Cancel right after ZFILE metadata before any body bytes arrive.
         let _ = receiver.cancel();
@@ -1660,9 +1654,14 @@ mod tests {
         // Case 1: Remote sends 5x CAN mid-subpacket body.
         {
             let mut receiver = ZmodemEngine::new();
-            let _ = receiver.accept_receive(dst_dir.path().to_path_buf()).unwrap();
+            let _ = receiver
+                .accept_receive(dst_dir.path().to_path_buf())
+                .unwrap();
             let mut wire = build_zfile_packet("foo.txt", 64, true);
-            wire.extend_from_slice(&encode_bin32_header(ZmodemFrameType::Zdata, 0u32.to_le_bytes()));
+            wire.extend_from_slice(&encode_bin32_header(
+                ZmodemFrameType::Zdata,
+                0u32.to_le_bytes(),
+            ));
             wire.extend_from_slice(&encode_subpacket32(b"partial-chunk-1", ZCRCG));
             wire.extend_from_slice(b"incomplete-body");
             wire.extend_from_slice(&[ZDLE; 5]);
@@ -1677,9 +1676,14 @@ mod tests {
         // Case 2: Receiver dropped abruptly mid-transfer.
         {
             let mut receiver = ZmodemEngine::new();
-            let _ = receiver.accept_receive(dst_dir.path().to_path_buf()).unwrap();
+            let _ = receiver
+                .accept_receive(dst_dir.path().to_path_buf())
+                .unwrap();
             let mut wire = build_zfile_packet("foo.txt", 64, true);
-            wire.extend_from_slice(&encode_bin32_header(ZmodemFrameType::Zdata, 0u32.to_le_bytes()));
+            wire.extend_from_slice(&encode_bin32_header(
+                ZmodemFrameType::Zdata,
+                0u32.to_le_bytes(),
+            ));
             wire.extend_from_slice(&encode_subpacket32(b"partial-chunk-drop", ZCRCG));
             let _ = receiver.feed_input(&wire);
             assert!(!list_part_files(dst_dir.path()).is_empty());
@@ -1696,10 +1700,15 @@ mod tests {
         std::fs::write(&existing, original).unwrap();
 
         let mut receiver = ZmodemEngine::new();
-        let _ = receiver.accept_receive(dst_dir.path().to_path_buf()).unwrap();
+        let _ = receiver
+            .accept_receive(dst_dir.path().to_path_buf())
+            .unwrap();
 
         let mut wire = build_zfile_packet("foo.txt", 32, true);
-        wire.extend_from_slice(&encode_bin32_header(ZmodemFrameType::Zdata, 0u32.to_le_bytes()));
+        wire.extend_from_slice(&encode_bin32_header(
+            ZmodemFrameType::Zdata,
+            0u32.to_le_bytes(),
+        ));
         wire.extend_from_slice(&encode_subpacket32(b"good-first-part!", ZCRCG));
         let mut bad_sub = encode_subpacket32(b"bad-second-part!", ZCRCE);
         // Flip last CRC byte.
@@ -1707,11 +1716,23 @@ mod tests {
         bad_sub[last] ^= 0xFF;
         wire.extend_from_slice(&bad_sub);
         // Even if peer tries to send ZEOF afterwards, nothing must be committed.
-        wire.extend_from_slice(&encode_hex_header(ZmodemFrameType::Zeof, 32u32.to_le_bytes()));
+        wire.extend_from_slice(&encode_hex_header(
+            ZmodemFrameType::Zeof,
+            32u32.to_le_bytes(),
+        ));
 
         let step = receiver.feed_input(&wire);
-        assert!(step.events.iter().any(|e| matches!(e, ZmodemEvent::Failed { .. })));
-        assert!(!step.events.iter().any(|e| matches!(e, ZmodemEvent::Completed { .. })));
+        assert!(
+            step.events
+                .iter()
+                .any(|e| matches!(e, ZmodemEvent::Failed { .. }))
+        );
+        assert!(
+            !step
+                .events
+                .iter()
+                .any(|e| matches!(e, ZmodemEvent::Completed { .. }))
+        );
         assert_eq!(std::fs::read(&existing).unwrap(), original);
         assert!(!dst_dir.path().join("foo (1).txt").exists());
         assert!(list_part_files(dst_dir.path()).is_empty());
@@ -1736,7 +1757,10 @@ mod tests {
             } if filename == "foo (1).txt"
         )));
         assert_eq!(std::fs::read(&existing).unwrap(), b"original-v0");
-        assert_eq!(std::fs::read(dst_dir.path().join("foo (1).txt")).unwrap(), b"incoming-v1");
+        assert_eq!(
+            std::fs::read(dst_dir.path().join("foo (1).txt")).unwrap(),
+            b"incoming-v1"
+        );
 
         std::fs::write(&src_v1, b"incoming-v2").unwrap();
         let events2 = run_loopback_transfer(src_v1, dst_dir.path());
@@ -1749,8 +1773,14 @@ mod tests {
             } if filename == "foo (2).txt"
         )));
         assert_eq!(std::fs::read(&existing).unwrap(), b"original-v0");
-        assert_eq!(std::fs::read(dst_dir.path().join("foo (1).txt")).unwrap(), b"incoming-v1");
-        assert_eq!(std::fs::read(dst_dir.path().join("foo (2).txt")).unwrap(), b"incoming-v2");
+        assert_eq!(
+            std::fs::read(dst_dir.path().join("foo (1).txt")).unwrap(),
+            b"incoming-v1"
+        );
+        assert_eq!(
+            std::fs::read(dst_dir.path().join("foo (2).txt")).unwrap(),
+            b"incoming-v2"
+        );
         assert!(list_part_files(dst_dir.path()).is_empty());
     }
 
@@ -1806,8 +1836,17 @@ mod tests {
         let _ = receiver2.accept_receive(real_dir.clone()).unwrap();
         let zfile = build_zfile_packet("evil.txt", 16, true);
         let step = receiver2.feed_input(&zfile);
-        assert!(step.events.iter().any(|e| matches!(e, ZmodemEvent::Failed { .. })));
-        assert!(!step.events.iter().any(|e| matches!(e, ZmodemEvent::Started { .. })));
+        assert!(
+            step.events
+                .iter()
+                .any(|e| matches!(e, ZmodemEvent::Failed { .. }))
+        );
+        assert!(
+            !step
+                .events
+                .iter()
+                .any(|e| matches!(e, ZmodemEvent::Started { .. }))
+        );
         assert!(list_part_files(&real_dir).is_empty());
     }
 }

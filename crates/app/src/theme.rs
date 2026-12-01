@@ -129,11 +129,7 @@ fn sync_gpui_component_theme(light: bool, cx: &mut App) {
 
 /// 更新自定义背景图激活状态与透明度，以便各表面色自动保留轻微透底效果。
 pub fn set_wallpaper_state(active: bool, opacity: f32) {
-    let clamped = if active {
-        opacity.clamp(0.0, 0.9)
-    } else {
-        0.0
-    };
+    let clamped = if active { opacity.clamp(0.0, 0.9) } else { 0.0 };
     WALLPAPER_ACTIVE.store(active, Ordering::Release);
     WALLPAPER_OPACITY_BITS.store(clamped.to_bits(), Ordering::Release);
 }
@@ -307,20 +303,14 @@ mod win32_theme {
     }
 
     pub fn query_apps_use_light_theme() -> Option<bool> {
-        let sub_key: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
-            .encode_utf16()
-            .collect();
+        let sub_key: Vec<u16> =
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+                .encode_utf16()
+                .collect();
         let value_name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
         let mut hkey: Hkey = null_mut();
-        let open_rc = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                sub_key.as_ptr(),
-                0,
-                KEY_READ,
-                &mut hkey,
-            )
-        };
+        let open_rc =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_key.as_ptr(), 0, KEY_READ, &mut hkey) };
         if open_rc != 0 || hkey.is_null() {
             return None;
         }

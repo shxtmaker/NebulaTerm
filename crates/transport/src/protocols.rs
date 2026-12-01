@@ -115,7 +115,9 @@ impl SerialParams {
         let trimmed = self.port.trim();
         ensure!(!trimmed.is_empty(), "Serial port name is required");
         ensure!(
-            !trimmed.chars().any(char::is_control) && !trimmed.contains("..") && !trimmed.contains(' '),
+            !trimmed.chars().any(char::is_control)
+                && !trimmed.contains("..")
+                && !trimmed.contains(' '),
             "Invalid serial port name"
         );
         #[cfg(windows)]
@@ -1026,8 +1028,7 @@ impl TelnetSession {
                         Ok(0) => break,
                         Ok(n) => {
                             let (rows, cols) = lock(&parser_ref).screen().size();
-                            let (payload, replies) =
-                                lock(&codec_ref).feed(&buf[..n], rows, cols);
+                            let (payload, replies) = lock(&codec_ref).feed(&buf[..n], rows, cols);
                             if !replies.is_empty() {
                                 let mut w = lock(&writer_ref);
                                 if let Some(s) = w.as_mut() {
@@ -1043,7 +1044,9 @@ impl TelnetSession {
                         Err(err)
                             if matches!(
                                 err.kind(),
-                                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                                ErrorKind::WouldBlock
+                                    | ErrorKind::TimedOut
+                                    | ErrorKind::Interrupted
                             ) =>
                         {
                             continue;
@@ -1251,8 +1254,7 @@ pub(crate) fn build_rdp_file_contents(
     domain: Option<&str>,
 ) -> Result<String> {
     ensure!(
-        !address.trim().is_empty()
-            && !address.chars().any(|c| c.is_control() || c.is_whitespace()),
+        !address.trim().is_empty() && !address.chars().any(|c| c.is_control() || c.is_whitespace()),
         "Invalid RDP address"
     );
     ensure!(port > 0, "RDP port must be between 1 and 65535");
@@ -1360,8 +1362,8 @@ fn register_cmdkey(target: &str, user: &str, secret: &AskpassSecret) -> Result<(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let pass = std::str::from_utf8(secret.as_bytes())
-            .context("RDP password must be valid UTF-8")?;
+        let pass =
+            std::str::from_utf8(secret.as_bytes()).context("RDP password must be valid UTF-8")?;
         let mut cmd = Command::new("cmdkey.exe");
         cmd.arg(format!("/generic:{target}"))
             .arg(format!("/user:{user}"))
@@ -1438,7 +1440,9 @@ mod tests {
         let pkt = TelnetCodec::naws_packet(255, 511);
         assert_eq!(
             pkt,
-            vec![IAC, SB, OPT_NAWS, 0x01, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, IAC, SE]
+            vec![
+                IAC, SB, OPT_NAWS, 0x01, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, IAC, SE
+            ]
         );
     }
 

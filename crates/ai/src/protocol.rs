@@ -92,11 +92,7 @@ impl NdjsonReader {
         Ok(())
     }
 
-    fn eof(
-        &mut self,
-        label: &str,
-        mut on_record: impl FnMut(Value) -> Result<()>,
-    ) -> Result<()> {
+    fn eof(&mut self, label: &str, mut on_record: impl FnMut(Value) -> Result<()>) -> Result<()> {
         if !self.line.is_empty() {
             self.flush_line(label, &mut on_record)?;
         }
@@ -114,8 +110,8 @@ impl NdjsonReader {
             "{label} stream exceeded record limit"
         );
         let bytes = std::mem::take(&mut self.line);
-        let text =
-            std::str::from_utf8(&bytes).with_context(|| format!("{label} stdout contains invalid UTF-8"))?;
+        let text = std::str::from_utf8(&bytes)
+            .with_context(|| format!("{label} stdout contains invalid UTF-8"))?;
         if text.trim().is_empty() {
             return Ok(());
         }
@@ -224,7 +220,9 @@ impl AnthropicStreamProtocol {
                         tools.is_empty(),
                         "{label} reported enabled tools despite tool restrictions; stopping"
                     );
-                    events.push(AiEvent::Status(format!("{label} initialized; tools disabled")));
+                    events.push(AiEvent::Status(format!(
+                        "{label} initialized; tools disabled"
+                    )));
                 } else {
                     events.push(AiEvent::Status(format!("{label} initialized")));
                 }
@@ -237,11 +235,11 @@ impl AnthropicStreamProtocol {
                 if let Some(blocks) = content.as_array() {
                     for block in blocks {
                         match block["type"].as_str() {
-                            Some("text") => text.push_str(
-                                block["text"]
-                                    .as_str()
-                                    .with_context(|| format!("{label} text block is not a string"))?,
-                            ),
+                            Some("text") => {
+                                text.push_str(block["text"].as_str().with_context(|| {
+                                    format!("{label} text block is not a string")
+                                })?)
+                            }
                             Some("tool_use" | "server_tool_use") => {
                                 if self.strict_tools {
                                     bail!(
@@ -267,7 +265,9 @@ impl AnthropicStreamProtocol {
                 if let Some(previous) = id.and_then(|id| self.assistants.get(id)) {
                     let suffix = text
                         .strip_prefix(previous.as_str())
-                        .with_context(|| format!("{label} revised an already displayed assistant message"))?
+                        .with_context(|| {
+                            format!("{label} revised an already displayed assistant message")
+                        })?
                         .to_owned();
                     push_text(&mut self.transcript, &suffix, events);
                 } else if !self.streamed.is_empty() {
@@ -924,7 +924,11 @@ mod tests {
             .feed(b"{\"type\":\"turn.failed\",\"error\":{\"message\":\"auth expired\"}}\n")
             .unwrap();
         assert_eq!(failed.success(), Some(false));
-        assert!(err_events.iter().any(|e| matches!(e, AiEvent::Error(msg) if msg.contains("auth expired"))));
+        assert!(
+            err_events
+                .iter()
+                .any(|e| matches!(e, AiEvent::Error(msg) if msg.contains("auth expired")))
+        );
     }
 
     #[test]

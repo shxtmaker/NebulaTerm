@@ -11,8 +11,8 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -243,7 +243,10 @@ impl AskpassSession {
     /// Returns the environment variables required for OpenSSH to invoke this askpass session.
     pub fn env_vars(&self) -> Vec<(OsString, OsString)> {
         let mut vars = vec![
-            ("SSH_ASKPASS".into(), self.helper_path.as_os_str().to_owned()),
+            (
+                "SSH_ASKPASS".into(),
+                self.helper_path.as_os_str().to_owned(),
+            ),
             ("SSH_ASKPASS_REQUIRE".into(), "force".into()),
             ("DISPLAY".into(), "nebulaterm:0".into()),
             (ENV_HELPER_FLAG.into(), "1".into()),
@@ -338,8 +341,8 @@ pub fn resolve_helper_executable() -> Result<PathBuf> {
         return Ok(path);
     }
 
-    if let Some(override_bin) = std::env::var_os(ENV_BIN_OVERRIDE)
-        .or_else(|| std::env::var_os(LEGACY_ENV_BIN_OVERRIDE))
+    if let Some(override_bin) =
+        std::env::var_os(ENV_BIN_OVERRIDE).or_else(|| std::env::var_os(LEGACY_ENV_BIN_OVERRIDE))
     {
         let path = PathBuf::from(override_bin);
         if path.is_file() {
@@ -450,8 +453,14 @@ mod tests {
 
         // Verify env wiring never leaks password value.
         let envs = session.env_vars();
-        assert!(envs.iter().any(|(k, v)| k == "SSH_ASKPASS_REQUIRE" && v == "force"));
-        assert!(envs.iter().any(|(k, v)| k == "DISPLAY" && v == "nebulaterm:0"));
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "SSH_ASKPASS_REQUIRE" && v == "force")
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "DISPLAY" && v == "nebulaterm:0")
+        );
         assert!(
             !envs
                 .iter()
@@ -461,18 +470,30 @@ mod tests {
 
     #[test]
     fn askpass_prompt_validation_rejects_mismatched_host_and_non_password_prompts() {
-        assert!(validate_askpass_prompt("ops@dest.internal's password: ", Some("dest.internal")).is_ok());
+        assert!(
+            validate_askpass_prompt("ops@dest.internal's password: ", Some("dest.internal"))
+                .is_ok()
+        );
         assert!(validate_askpass_prompt("(ops@[::1]) Password: ", Some("::1")).is_ok());
         assert!(validate_askpass_prompt("Password: ", Some("dest.internal")).is_ok());
 
         assert!(
-            validate_askpass_prompt("ops@jump.internal's password: ", Some("dest.internal")).is_err()
+            validate_askpass_prompt("ops@jump.internal's password: ", Some("dest.internal"))
+                .is_err()
         );
         assert!(
-            validate_askpass_prompt("Enter passphrase for key '/home/ops/.ssh/id_ed25519': ", Some("dest.internal")).is_err()
+            validate_askpass_prompt(
+                "Enter passphrase for key '/home/ops/.ssh/id_ed25519': ",
+                Some("dest.internal")
+            )
+            .is_err()
         );
         assert!(
-            validate_askpass_prompt("Are you sure you want to continue connecting (yes/no)? ", Some("dest.internal")).is_err()
+            validate_askpass_prompt(
+                "Are you sure you want to continue connecting (yes/no)? ",
+                Some("dest.internal")
+            )
+            .is_err()
         );
     }
 }

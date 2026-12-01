@@ -80,9 +80,8 @@ impl TreeChild {
             // SAFETY: IO_COUNTERS 仅包含整数字段，零初始化有效。
             let mut counters: IO_COUNTERS = unsafe { std::mem::zeroed() };
             // SAFETY: self.child 在整个生命周期内持有有效进程句柄。
-            let ok = unsafe {
-                GetProcessIoCounters(self.child.as_raw_handle().cast(), &mut counters)
-            };
+            let ok =
+                unsafe { GetProcessIoCounters(self.child.as_raw_handle().cast(), &mut counters) };
             if ok != 0 {
                 Some(
                     counters
@@ -304,9 +303,9 @@ mod windows_job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     #[cfg(windows)]
     use std::io::{BufRead, BufReader};
-    use std::io::Read;
     use std::process::Stdio;
     use std::sync::mpsc;
 

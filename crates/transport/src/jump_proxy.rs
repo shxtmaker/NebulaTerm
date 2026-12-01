@@ -59,12 +59,8 @@ pub fn run_helper_from_env() -> Result<i32> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
 
-    let mut command = build_jump_ssh_command(
-        &jump_spec,
-        &target,
-        &policy_path,
-        identity_path.as_deref(),
-    )?;
+    let mut command =
+        build_jump_ssh_command(&jump_spec, &target, &policy_path, identity_path.as_deref())?;
     command
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -247,7 +243,10 @@ impl JumpProxySetup {
         let policy = write_jump_only_policy(mode, options)?;
         let mut env_vars = vec![
             (OsString::from(ENV_JUMP_HELPER), OsString::from("1")),
-            (OsString::from(ENV_JUMP_SPEC), OsString::from(validated_jump)),
+            (
+                OsString::from(ENV_JUMP_SPEC),
+                OsString::from(validated_jump),
+            ),
             (
                 OsString::from(ENV_JUMP_TARGET),
                 OsString::from(validated_target),
@@ -326,8 +325,8 @@ mod tests {
         assert!(policy_text.contains("ControlMaster no"));
         assert!(policy_text.contains("PermitLocalCommand no"));
 
-        let cmd = build_jump_ssh_command("ops@127.0.0.1:2222", "10.0.0.5:22", &policy, None)
-            .unwrap();
+        let cmd =
+            build_jump_ssh_command("ops@127.0.0.1:2222", "10.0.0.5:22", &policy, None).unwrap();
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -358,7 +357,10 @@ mod tests {
 
     #[test]
     fn jump_target_validation_supports_ipv4_ipv6_and_rejects_injection() {
-        assert_eq!(validate_jump_target("127.0.0.1:2222").unwrap(), "127.0.0.1:2222");
+        assert_eq!(
+            validate_jump_target("127.0.0.1:2222").unwrap(),
+            "127.0.0.1:2222"
+        );
         assert_eq!(validate_jump_target("[::1]:22").unwrap(), "[::1]:22");
         assert!(validate_jump_target("127.0.0.1:0").is_err());
         assert!(validate_jump_target("-oProxyCommand=evil:22").is_err());

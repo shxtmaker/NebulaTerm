@@ -5,8 +5,8 @@
 //! 键帽序列及子区域标签序列，并映射为标准 Twemoji 小写十六进制码点文件名标识。
 
 use gpui::{
-    App, Bounds, Corners, Hsla, Image, ImageFormat, PathBuilder, Pixels, RenderImage, Window,
-    fill, point, px, rgb, size,
+    App, Bounds, Corners, Hsla, Image, ImageFormat, PathBuilder, Pixels, RenderImage, Window, fill,
+    point, px, rgb, size,
 };
 use std::{
     collections::HashMap,
@@ -557,16 +557,40 @@ fn paint_flag_twemoji(cluster: &EmojiCluster, bounds: Bounds<Pixels>, window: &m
             window.paint_quad(fill(sun, rgb(0xBC002D)).corner_radii(r * 0.5));
         }
         "DE" => {
-            paint_h_triband(flag_bounds, rgb(0x1B1B1B), rgb(0xDD0000), rgb(0xFFCE00), window);
+            paint_h_triband(
+                flag_bounds,
+                rgb(0x1B1B1B),
+                rgb(0xDD0000),
+                rgb(0xFFCE00),
+                window,
+            );
         }
         "FR" => {
-            paint_v_triband(flag_bounds, rgb(0x0055A4), rgb(0xFFFFFF), rgb(0xEF4135), window);
+            paint_v_triband(
+                flag_bounds,
+                rgb(0x0055A4),
+                rgb(0xFFFFFF),
+                rgb(0xEF4135),
+                window,
+            );
         }
         "IT" => {
-            paint_v_triband(flag_bounds, rgb(0x009246), rgb(0xFFFFFF), rgb(0xCE2B37), window);
+            paint_v_triband(
+                flag_bounds,
+                rgb(0x009246),
+                rgb(0xFFFFFF),
+                rgb(0xCE2B37),
+                window,
+            );
         }
         "RU" => {
-            paint_h_triband(flag_bounds, rgb(0xFFFFFF), rgb(0x0039A6), rgb(0xD52B1E), window);
+            paint_h_triband(
+                flag_bounds,
+                rgb(0xFFFFFF),
+                rgb(0x0039A6),
+                rgb(0xD52B1E),
+                window,
+            );
         }
         "GB" => {
             window.paint_quad(fill(flag_bounds, rgb(0x012169)).corner_radii(corner));
@@ -594,10 +618,7 @@ fn paint_flag_twemoji(cluster: &EmojiCluster, bounds: Bounds<Pixels>, window: &m
                 ),
                 size(r, r * 0.5),
             );
-            let bot_c = Bounds::new(
-                point(top_c.left(), top_c.top() + r * 0.5),
-                size(r, r * 0.5),
-            );
+            let bot_c = Bounds::new(point(top_c.left(), top_c.top() + r * 0.5), size(r, r * 0.5));
             window.paint_quad(fill(top_c, rgb(0xCD2E3A)));
             window.paint_quad(fill(bot_c, rgb(0x0047A0)));
         }
@@ -611,28 +632,58 @@ fn paint_flag_twemoji(cluster: &EmojiCluster, bounds: Bounds<Pixels>, window: &m
     }
 }
 
-fn paint_h_triband(bounds: Bounds<Pixels>, top: impl Into<Hsla>, mid: impl Into<Hsla>, bot: impl Into<Hsla>, window: &mut Window) {
+fn paint_h_triband(
+    bounds: Bounds<Pixels>,
+    top: impl Into<Hsla>,
+    mid: impl Into<Hsla>,
+    bot: impl Into<Hsla>,
+    window: &mut Window,
+) {
     let h = bounds.size.height / 3.0;
-    window.paint_quad(fill(Bounds::new(bounds.origin, size(bounds.size.width, h)), top.into()));
     window.paint_quad(fill(
-        Bounds::new(point(bounds.left(), bounds.top() + h), size(bounds.size.width, h)),
+        Bounds::new(bounds.origin, size(bounds.size.width, h)),
+        top.into(),
+    ));
+    window.paint_quad(fill(
+        Bounds::new(
+            point(bounds.left(), bounds.top() + h),
+            size(bounds.size.width, h),
+        ),
         mid.into(),
     ));
     window.paint_quad(fill(
-        Bounds::new(point(bounds.left(), bounds.top() + h * 2.0), size(bounds.size.width, h)),
+        Bounds::new(
+            point(bounds.left(), bounds.top() + h * 2.0),
+            size(bounds.size.width, h),
+        ),
         bot.into(),
     ));
 }
 
-fn paint_v_triband(bounds: Bounds<Pixels>, left: impl Into<Hsla>, mid: impl Into<Hsla>, right: impl Into<Hsla>, window: &mut Window) {
+fn paint_v_triband(
+    bounds: Bounds<Pixels>,
+    left: impl Into<Hsla>,
+    mid: impl Into<Hsla>,
+    right: impl Into<Hsla>,
+    window: &mut Window,
+) {
     let w = bounds.size.width / 3.0;
-    window.paint_quad(fill(Bounds::new(bounds.origin, size(w, bounds.size.height)), left.into()));
     window.paint_quad(fill(
-        Bounds::new(point(bounds.left() + w, bounds.top()), size(w, bounds.size.height)),
+        Bounds::new(bounds.origin, size(w, bounds.size.height)),
+        left.into(),
+    ));
+    window.paint_quad(fill(
+        Bounds::new(
+            point(bounds.left() + w, bounds.top()),
+            size(w, bounds.size.height),
+        ),
         mid.into(),
     ));
     window.paint_quad(fill(
-        Bounds::new(point(bounds.left() + w * 2.0, bounds.top()), size(w, bounds.size.height)),
+        Bounds::new(
+            point(bounds.left() + w * 2.0, bounds.top()),
+            size(w, bounds.size.height),
+        ),
         right.into(),
     ));
 }
@@ -885,9 +936,10 @@ fn paint_vector_twemoji(
         strikethrough: None,
         underline: None,
     };
-    let line = window
-        .text_system()
-        .shape_line(cluster.text.clone().into(), font_size, &[run], None);
+    let line =
+        window
+            .text_system()
+            .shape_line(cluster.text.clone().into(), font_size, &[run], None);
     let tx = bounds.left() + (bounds.size.width - line.width).max(px(0.)) * 0.5;
     let ty = bounds.top() + (bounds.size.height - (line.ascent + line.descent)).max(px(0.)) * 0.5;
     let _ = line.paint(point(tx, ty), bounds.size.height, window, cx);
@@ -968,6 +1020,9 @@ mod tests {
         assert!(cache.try_load_disk_image("1f1e8-1f1f3").is_none());
         // Cache map gracefully records misses
         cache.bitmaps.insert("1f680".into(), CachedBitmap::Missing);
-        assert!(matches!(cache.bitmaps.get("1f680"), Some(CachedBitmap::Missing)));
+        assert!(matches!(
+            cache.bitmaps.get("1f680"),
+            Some(CachedBitmap::Missing)
+        ));
     }
 }

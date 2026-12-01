@@ -49,11 +49,7 @@ impl RemoteFileEditor {
 }
 
 pub fn detect_line_ending(text: &str) -> &'static str {
-    if text.contains("\r\n") {
-        "CRLF"
-    } else {
-        "LF"
-    }
+    if text.contains("\r\n") { "CRLF" } else { "LF" }
 }
 
 pub fn editor_language_for_path(path: &str) -> &'static str {
@@ -209,7 +205,8 @@ impl Workspace {
                         editor.saved_content = text.clone();
                         editor.error = None;
                         editor.pending_confirm = None;
-                        editor.status = format!("{} {remote_path}", tr(ui_lang, "files.editor_loaded"));
+                        editor.status =
+                            format!("{} {remote_path}", tr(ui_lang, "files.editor_loaded"));
                         let content_entity = editor.content.clone();
                         content_entity.update(cx, |state, cx| {
                             state.set_value(text, window, cx);
@@ -548,12 +545,14 @@ impl Workspace {
                                         AppIcon::Pencil,
                                         tr(lang, "files.editor_keep_editing").to_owned(),
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(editor) = &mut this.files.editor {
-                                            editor.pending_confirm = None;
-                                        }
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            if let Some(editor) = &mut this.files.editor {
+                                                editor.pending_confirm = None;
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
                                     compact_danger_button(
@@ -561,16 +560,16 @@ impl Workspace {
                                         AppIcon::Trash2,
                                         confirm_text.to_owned(),
                                     )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        match pending {
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| match pending {
                                             PendingEditorAction::Close => {
                                                 this.force_close_remote_file_editor(cx);
                                             }
                                             PendingEditorAction::Reload => {
                                                 this.execute_reload_remote_file_editor(window, cx);
                                             }
-                                        }
-                                    })),
+                                        },
+                                    )),
                                 ),
                         )
                     })

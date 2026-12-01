@@ -18,10 +18,8 @@ impl TempDir {
     fn new(prefix: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "qoder-ai-it-{prefix}-{}-{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("qoder-ai-it-{prefix}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp test dir");
         Self(path)
@@ -46,9 +44,12 @@ fn copy_fixture_as(
     mode: Option<&str>,
 ) -> PathBuf {
     let source = PathBuf::from(env!("CARGO_BIN_EXE_mock_qoder_fixture"));
-    let file_name = target_name
-        .map(OsString::from)
-        .unwrap_or_else(|| source.file_name().expect("fixture file name").to_os_string());
+    let file_name = target_name.map(OsString::from).unwrap_or_else(|| {
+        source
+            .file_name()
+            .expect("fixture file name")
+            .to_os_string()
+    });
     let target = dir.join(file_name);
     fs::copy(&source, &target).expect("copy mock_qoder_fixture");
 
@@ -208,7 +209,10 @@ fn uncancelled_run_completes_and_records_nonzero_prompt_bytes() {
             .count(),
         1
     );
-    assert!(text.contains("LOCAL MOCK FIXTURE"), "unexpected text: {text}");
+    assert!(
+        text.contains("LOCAL MOCK FIXTURE"),
+        "unexpected text: {text}"
+    );
     assert!(record_file.exists(), "record file should be written");
     let recorded: usize = fs::read_to_string(&record_file)
         .expect("read record file")
@@ -241,7 +245,13 @@ fn multi_adapter_end_to_end_runs_claude_codex_gemini_and_plaintext() {
         let bin_dir = dir.path().join(mode);
         fs::create_dir_all(&bin_dir).unwrap();
         let record_file = bin_dir.join("recorded.txt");
-        let exe = copy_fixture_as(&bin_dir, Some(bin_name), None, Some(&record_file), Some(mode));
+        let exe = copy_fixture_as(
+            &bin_dir,
+            Some(bin_name),
+            None,
+            Some(&record_file),
+            Some(mode),
+        );
 
         let detected = validate_cli_executable(&exe).expect("validate_cli_executable");
         assert_eq!(detected.adapter, expected_adapter);
@@ -273,16 +283,27 @@ fn multi_adapter_end_to_end_runs_claude_codex_gemini_and_plaintext() {
             // 显式开启 allow_unisolated=true 后允许运行。
             let opted_in = client.with_allow_unisolated(true);
             let (text, finished_success, events) = drain_job(&opted_in);
-            assert_eq!(finished_success, Some(true), "mode={mode}, events={events:?}");
+            assert_eq!(
+                finished_success,
+                Some(true),
+                "mode={mode}, events={events:?}"
+            );
             assert!(
                 text.contains(&format!("({mode})")),
                 "expected mode tag in response for {mode}, got: {text}"
             );
-            assert!(record_file.exists(), "prompt bytes must be recorded for {mode}");
+            assert!(
+                record_file.exists(),
+                "prompt bytes must be recorded for {mode}"
+            );
         } else {
             // 受控只读 CLI（claude / codex）通过 --help 校验后默认允许运行。
             let (text, finished_success, events) = drain_job(&client);
-            assert_eq!(finished_success, Some(true), "mode={mode}, events={events:?}");
+            assert_eq!(
+                finished_success,
+                Some(true),
+                "mode={mode}, events={events:?}"
+            );
             assert_eq!(
                 events
                     .iter()
@@ -294,7 +315,10 @@ fn multi_adapter_end_to_end_runs_claude_codex_gemini_and_plaintext() {
                 text.contains(&format!("({mode})")),
                 "expected mode tag in response for {mode}, got: {text}"
             );
-            assert!(record_file.exists(), "prompt bytes must be recorded for {mode}");
+            assert!(
+                record_file.exists(),
+                "prompt bytes must be recorded for {mode}"
+            );
         }
     }
 
@@ -342,7 +366,11 @@ fn r04_missing_help_flags_rejected_and_sandbox_decoy_stays_unread_with_clean_env
     // 1. Missing required --help flag on Claude & Codex MUST refuse VerifiedReadOnly execution.
     for (bin_name, mode, missing_flag) in [
         (
-            if cfg!(windows) { "claude.exe" } else { "claude" },
+            if cfg!(windows) {
+                "claude.exe"
+            } else {
+                "claude"
+            },
             "claude",
             "--strict-mcp-config",
         ),
@@ -386,8 +414,22 @@ fn r04_missing_help_flags_rejected_and_sandbox_decoy_stays_unread_with_clean_env
 
     // 2. Sandbox decoy & env sanitization verification for Qoder, Claude, and Codex.
     for (bin_name, mode) in [
-        (if cfg!(windows) { "qodercli.exe" } else { "qodercli" }, "qoder"),
-        (if cfg!(windows) { "claude.exe" } else { "claude" }, "claude"),
+        (
+            if cfg!(windows) {
+                "qodercli.exe"
+            } else {
+                "qodercli"
+            },
+            "qoder",
+        ),
+        (
+            if cfg!(windows) {
+                "claude.exe"
+            } else {
+                "claude"
+            },
+            "claude",
+        ),
         (if cfg!(windows) { "codex.exe" } else { "codex" }, "codex"),
     ] {
         let sub = dir.path().join(format!("decoy-{mode}"));
@@ -427,7 +469,9 @@ fn r04_missing_help_flags_rejected_and_sandbox_decoy_stays_unread_with_clean_env
             "NODE_OPTIONS",
         ] {
             assert!(
-                !dumped_env.lines().any(|l| l.eq_ignore_ascii_case(forbidden)),
+                !dumped_env
+                    .lines()
+                    .any(|l| l.eq_ignore_ascii_case(forbidden)),
                 "{mode} leaked forbidden env var {forbidden}: {dumped_env}"
             );
         }

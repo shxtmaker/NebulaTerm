@@ -30,9 +30,12 @@ pub enum VaultError {
 }
 
 pub fn is_legacy_credential_error(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| matches!(cause.downcast_ref::<VaultError>(), Some(VaultError::LegacyFormatUnsupported)))
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<VaultError>(),
+            Some(VaultError::LegacyFormatUnsupported)
+        )
+    })
 }
 
 pub fn is_keyring_unavailable_error(error: &anyhow::Error) -> bool {
@@ -45,9 +48,12 @@ pub fn is_keyring_unavailable_error(error: &anyhow::Error) -> bool {
 }
 
 pub fn is_master_key_missing_error(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| matches!(cause.downcast_ref::<VaultError>(), Some(VaultError::MasterKeyMissing)))
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<VaultError>(),
+            Some(VaultError::MasterKeyMissing)
+        )
+    })
 }
 
 /// 32 字节 AEAD 主密钥封装，Drop 时自动清零内存，且 Debug 永不泄露密钥字节。
@@ -135,10 +141,7 @@ impl Store {
     pub fn delete_host_password(&self, host_id: &str) -> Result<()> {
         validate_host_id(host_id)?;
         self.connection
-            .execute(
-                "DELETE FROM host_credentials WHERE host_id = ?1",
-                [host_id],
-            )
+            .execute("DELETE FROM host_credentials WHERE host_id = ?1", [host_id])
             .context("Delete host password")?;
         Ok(())
     }
@@ -313,9 +316,8 @@ mod dpapi {
             blob: raw_out,
             zero_on_drop: false,
         };
-        let cipher_slice = unsafe {
-            std::slice::from_raw_parts(guard.blob.pb_data, guard.blob.cb_data as usize)
-        };
+        let cipher_slice =
+            unsafe { std::slice::from_raw_parts(guard.blob.pb_data, guard.blob.cb_data as usize) };
         let mut out = Vec::with_capacity(DPAPI_PREFIX.len() + cipher_slice.len());
         out.extend_from_slice(DPAPI_PREFIX);
         out.extend_from_slice(cipher_slice);
@@ -353,8 +355,7 @@ mod dpapi {
             )
         };
         if ok == 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("DPAPI CryptUnprotectData failed");
+            return Err(std::io::Error::last_os_error()).context("DPAPI CryptUnprotectData failed");
         }
         let guard = LocalBlob {
             blob: raw_out,
@@ -537,10 +538,14 @@ mod os_keyring {
         let bytes = trimmed.as_bytes();
         for i in 0..MASTER_KEY_LEN {
             let hi = hex_nibble(bytes[i * 2]).ok_or_else(|| {
-                VaultError::KeyringVerificationFailed("non-hex character in keyring master key".into())
+                VaultError::KeyringVerificationFailed(
+                    "non-hex character in keyring master key".into(),
+                )
             })?;
             let lo = hex_nibble(bytes[i * 2 + 1]).ok_or_else(|| {
-                VaultError::KeyringVerificationFailed("non-hex character in keyring master key".into())
+                VaultError::KeyringVerificationFailed(
+                    "non-hex character in keyring master key".into(),
+                )
             })?;
             raw[i] = (hi << 4) | lo;
         }

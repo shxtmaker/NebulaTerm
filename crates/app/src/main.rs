@@ -83,12 +83,7 @@ impl AppShellController {
     }
 
     /// 切换数据存储目录后，同步更新壳层状态与其他已打开窗口的数据目录与存储句柄。
-    pub fn update_data_dir(
-        &self,
-        new_dir: PathBuf,
-        source_handle: AnyWindowHandle,
-        cx: &mut App,
-    ) {
+    pub fn update_data_dir(&self, new_dir: PathBuf, source_handle: AnyWindowHandle, cx: &mut App) {
         let other_windows: Vec<WeakEntity<shell::Workspace>> = {
             let mut state = self.inner.borrow_mut();
             state.data_dir = new_dir.clone();
@@ -273,7 +268,12 @@ fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> a
 }
 
 fn restore_or_open_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) {
-    let targets: Vec<(AnyWindowHandle, Option<isize>, WeakEntity<shell::Workspace>, bool)> = {
+    let targets: Vec<(
+        AnyWindowHandle,
+        Option<isize>,
+        WeakEntity<shell::Workspace>,
+        bool,
+    )> = {
         let mut state = shared.borrow_mut();
         let mut items = Vec::with_capacity(state.windows.len());
         for entry in &mut state.windows {
@@ -611,10 +611,7 @@ fn migrate_legacy_data_dir_if_needed(
     Ok(true)
 }
 
-fn copy_dir_non_destructive(
-    src: &std::path::Path,
-    dst: &std::path::Path,
-) -> std::io::Result<()> {
+fn copy_dir_non_destructive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
@@ -706,11 +703,7 @@ fn run() -> anyhow::Result<()> {
                                 let workspaces: Vec<_> = {
                                     let mut state = shared_tray.borrow_mut();
                                     state.quit_requested = true;
-                                    state
-                                        .windows
-                                        .iter()
-                                        .map(|w| w.workspace.clone())
-                                        .collect()
+                                    state.windows.iter().map(|w| w.workspace.clone()).collect()
                                 };
                                 for ws in workspaces {
                                     let _ = ws.update(cx, |ws, cx| ws.shutdown_cleanup(cx));
@@ -741,17 +734,19 @@ mod tests {
 
     #[test]
     fn migrates_legacy_ai_ssh_data_dir_non_destructively_and_never_overwrites() {
-        let base = std::env::temp_dir().join(format!(
-            "nebulaterm-migrate-test-{}",
-            core_model::new_id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("nebulaterm-migrate-test-{}", core_model::new_id()));
         let legacy = base.join("AI-SSH");
         let target = base.join("NebulaTerm");
 
         std::fs::create_dir_all(legacy.join("ai")).unwrap();
         std::fs::create_dir_all(legacy.join("tools").join("qoder")).unwrap();
         std::fs::write(legacy.join("workspace.db"), b"legacy-sqlite-data").unwrap();
-        std::fs::write(legacy.join("known_hosts"), b"example.com ssh-ed25519 AAAA\n").unwrap();
+        std::fs::write(
+            legacy.join("known_hosts"),
+            b"example.com ssh-ed25519 AAAA\n",
+        )
+        .unwrap();
         std::fs::write(legacy.join("ai").join("history.json"), b"{\"ok\":true}").unwrap();
         std::fs::write(legacy.join("tools").join("qoder").join("flag.txt"), b"v1").unwrap();
 
@@ -774,7 +769,10 @@ mod tests {
             std::fs::read(target.join("tools").join("qoder").join("flag.txt")).unwrap(),
             b"v1"
         );
-        assert!(legacy.join("workspace.db").is_file(), "旧目录文件必须无损保留");
+        assert!(
+            legacy.join("workspace.db").is_file(),
+            "旧目录文件必须无损保留"
+        );
 
         // 二次启动：目标目录已存在 workspace.db，绝不覆盖新数据。
         std::fs::write(target.join("workspace.db"), b"new-nebulaterm-data").unwrap();
@@ -790,10 +788,8 @@ mod tests {
 
     #[test]
     fn data_dir_config_validation_and_auto_migration_round_trip() {
-        let base = std::env::temp_dir().join(format!(
-            "nebulaterm-datadir-test-{}",
-            core_model::new_id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("nebulaterm-datadir-test-{}", core_model::new_id()));
         let default_dir = base.join("NebulaTerm");
         let target_dir = base.join("CustomVault");
         let nested_dir = default_dir.join("child");
@@ -870,7 +866,11 @@ mod tests {
                 "started",
             ))
             .unwrap();
-        std::fs::write(default_dir.join("known_hosts"), b"10.1.2.3 ssh-ed25519 AAAA\n").unwrap();
+        std::fs::write(
+            default_dir.join("known_hosts"),
+            b"10.1.2.3 ssh-ed25519 AAAA\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(default_dir.join("logs")).unwrap();
         std::fs::write(default_dir.join("logs").join("s1.log"), b"hello log").unwrap();
 

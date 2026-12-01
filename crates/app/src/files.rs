@@ -287,7 +287,9 @@ pub(crate) fn load_host_askpass(
 }
 
 fn is_cancelled_error(error: &anyhow::Error) -> bool {
-    format!("{error:#}").to_ascii_lowercase().contains("cancelled")
+    format!("{error:#}")
+        .to_ascii_lowercase()
+        .contains("cancelled")
 }
 
 struct FileViewState<'a> {
@@ -327,13 +329,24 @@ fn apply_file_result_for_lang(
                 *view.loaded_host = Some(result.host_binding);
                 *view.selected_remote = None;
                 *view.status = match lang {
-                    Lang::Zh => format!("{} 已完成 · 共 {} 项", result.operation, view.remote_entries.len()),
-                    Lang::En => format!("{} completed · {} entries", result.operation, view.remote_entries.len()),
+                    Lang::Zh => format!(
+                        "{} 已完成 · 共 {} 项",
+                        result.operation,
+                        view.remote_entries.len()
+                    ),
+                    Lang::En => format!(
+                        "{} completed · {} entries",
+                        result.operation,
+                        view.remote_entries.len()
+                    ),
                 };
             } else {
                 *view.selected_remote = None;
                 *view.status = match lang {
-                    Lang::Zh => format!("{} 已完成，但当前主机已切换，旧目录列表已忽略", result.operation),
+                    Lang::Zh => format!(
+                        "{} 已完成，但当前主机已切换，旧目录列表已忽略",
+                        result.operation
+                    ),
                     Lang::En => format!(
                         "{} completed for an outdated host; directory listing discarded",
                         result.operation
@@ -383,13 +396,24 @@ fn apply_file_result_for_lang(
                 *view.loaded_host = Some(result.host_binding);
                 *view.selected_remote = None;
                 *view.status = match lang {
-                    Lang::Zh => format!("{} 已完成 · 共 {} 项", result.operation, view.remote_entries.len()),
-                    Lang::En => format!("{} completed · {} entries", result.operation, view.remote_entries.len()),
+                    Lang::Zh => format!(
+                        "{} 已完成 · 共 {} 项",
+                        result.operation,
+                        view.remote_entries.len()
+                    ),
+                    Lang::En => format!(
+                        "{} completed · {} entries",
+                        result.operation,
+                        view.remote_entries.len()
+                    ),
                 };
             } else {
                 *view.selected_remote = None;
                 *view.status = match lang {
-                    Lang::Zh => format!("{} 已完成 · 所选主机已切换，目录列表未覆盖", result.operation),
+                    Lang::Zh => format!(
+                        "{} 已完成 · 所选主机已切换，目录列表未覆盖",
+                        result.operation
+                    ),
                     Lang::En => format!(
                         "{} completed · remote listing discarded because selected host changed",
                         result.operation
@@ -430,7 +454,9 @@ fn apply_file_result_for_lang(
                 }
             } else {
                 match lang {
-                    Lang::Zh => format!("{} 已完成；目录刷新失败：{refresh_err:#}", result.operation),
+                    Lang::Zh => {
+                        format!("{} 已完成；目录刷新失败：{refresh_err:#}", result.operation)
+                    }
                     Lang::En => format!(
                         "{} completed; refresh failed: {refresh_err:#}",
                         result.operation
@@ -558,7 +584,10 @@ fn sync_sftp_host_state_for_lang(
     } else if invalidated {
         *status = match lang {
             Lang::Zh => "主机连接配置已变更，请重新加载远程目录后再访问文件。".into(),
-            Lang::En => "Host configuration changed. Reload the remote directory before accessing files.".into(),
+            Lang::En => {
+                "Host configuration changed. Reload the remote directory before accessing files."
+                    .into()
+            }
         };
     }
 }
@@ -1110,7 +1139,9 @@ impl Workspace {
                 };
                 let desc = match lang {
                     Lang::Zh => format!("确定从远程主机永久删除 {source}？（若是目录须为空目录）"),
-                    Lang::En => format!("Permanently remove {source} from the remote host? Directories must be empty."),
+                    Lang::En => format!(
+                        "Permanently remove {source} from the remote host? Directories must be empty."
+                    ),
                 };
                 self.confirm_transfer(
                     target,
@@ -1231,8 +1262,14 @@ impl Workspace {
             }
         }
         self.files.status = match lang {
-            Lang::Zh => format!("已将 {count} 个拖入条目加入上传队列，目标路径：{}", target.path),
-            Lang::En => format!("Queued {count} dropped item(s) for upload to {}", target.path),
+            Lang::Zh => format!(
+                "已将 {count} 个拖入条目加入上传队列，目标路径：{}",
+                target.path
+            ),
+            Lang::En => format!(
+                "Queued {count} dropped item(s) for upload to {}",
+                target.path
+            ),
         };
         cx.notify();
     }
@@ -1263,8 +1300,20 @@ impl Workspace {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::muted())
                 .child(div().flex_1().min_w_0().child(col_name.to_owned()))
-                .child(div().w(px(88.)).flex_shrink_0().text_right().child(col_size.to_owned()))
-                .child(div().w(px(84.)).flex_shrink_0().text_right().child(col_action.to_owned()))
+                .child(
+                    div()
+                        .w(px(88.))
+                        .flex_shrink_0()
+                        .text_right()
+                        .child(col_size.to_owned()),
+                )
+                .child(
+                    div()
+                        .w(px(84.))
+                        .flex_shrink_0()
+                        .text_right()
+                        .child(col_action.to_owned()),
+                )
         };
 
         div()
@@ -1890,8 +1939,7 @@ impl Workspace {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let lang = this.lang();
-                            if let Some(job) =
-                                this.files.queue.iter_mut().find(|job| job.id == id)
+                            if let Some(job) = this.files.queue.iter_mut().find(|job| job.id == id)
                             {
                                 match job.status {
                                     JobStatus::Queued => {

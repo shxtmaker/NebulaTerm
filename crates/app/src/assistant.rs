@@ -7,7 +7,9 @@ use crate::{
 use core_model::i18n::{Lang, tr};
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
-use qoder_ai::{AiClient, AiEvent, AiJob, AiRequest, CliAdapterKind, CliIsolationLevel, DetectedCli};
+use qoder_ai::{
+    AiClient, AiEvent, AiJob, AiRequest, CliAdapterKind, CliIsolationLevel, DetectedCli,
+};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -132,7 +134,9 @@ pub fn active_cli_isolation_level(
             return Some(first.isolation_level());
         }
         if !custom_exec.as_os_str().is_empty() {
-            return Some(CliAdapterKind::infer_from_executable(custom_exec).baseline_isolation_level());
+            return Some(
+                CliAdapterKind::infer_from_executable(custom_exec).baseline_isolation_level(),
+            );
         }
         return None;
     }
@@ -229,7 +233,12 @@ impl Workspace {
                 lang,
             );
             self.assistant.status = format!("{}: {label}", tr(lang, "ai.selected_cli_prefix"));
-            self.record(None, "ai.cli_select", &self.data.preferences.ai_cli_id.clone(), "saved");
+            self.record(
+                None,
+                "ai.cli_select",
+                &self.data.preferences.ai_cli_id.clone(),
+                "saved",
+            );
             cx.notify();
         } else {
             self.data.preferences = previous;
@@ -312,8 +321,7 @@ impl Workspace {
                     self.record(None, "ai.start", "approved request", "cancelled");
                 }
                 LaunchResolution::CancellationFailed(error) => {
-                    self.assistant.status =
-                        format!("{}: {error}", tr(lang, "ai.cancel_failed"));
+                    self.assistant.status = format!("{}: {error}", tr(lang, "ai.cancel_failed"));
                     self.record(None, "ai.start", "approved request", "cancelled");
                 }
                 LaunchResolution::Failed(error) => {
@@ -333,10 +341,9 @@ impl Workspace {
                 AiEvent::Text(text) => self.assistant.response.push_str(&text),
                 AiEvent::Status(status) => self.assistant.status = status,
                 AiEvent::Error(error) => {
-                    self.assistant.response.push_str(&format!(
-                        "\n\n{}: {error}\n",
-                        tr(lang, "common.error")
-                    ));
+                    self.assistant
+                        .response
+                        .push_str(&format!("\n\n{}: {error}\n", tr(lang, "common.error")));
                     self.assistant.status = format!("{}: {error}", tr(lang, "ai.error_prefix"));
                 }
                 AiEvent::Finished { success } => {
@@ -576,11 +583,12 @@ impl Workspace {
                             ),
                     )
                     .child(
-                        square_icon_button("close-ai", AppIcon::Close, 28.)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        square_icon_button("close-ai", AppIcon::Close, 28.).on_click(cx.listener(
+                            |this, _, _, cx| {
                                 this.ai_visible = false;
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     ),
             )
             .child(
@@ -662,9 +670,11 @@ impl Workspace {
                                             tr(lang, "ai.cli_auto").to_owned(),
                                             is_auto,
                                         )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.select_ai_cli("auto".into(), None, window, cx);
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.select_ai_cli("auto".into(), None, window, cx);
+                                            }),
+                                        ),
                                     )
                                     .children(self.assistant.detected_clis.iter().enumerate().map(
                                         |(idx, cli)| {
@@ -680,14 +690,16 @@ impl Workspace {
                                                 label,
                                                 selected,
                                             )
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.select_ai_cli(
-                                                    id.clone(),
-                                                    None,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.select_ai_cli(
+                                                        id.clone(),
+                                                        None,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
                                         },
                                     ))
                                     .child(
@@ -697,9 +709,11 @@ impl Workspace {
                                             tr(lang, "ai.cli_custom").to_owned(),
                                             is_custom,
                                         )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.choose_custom_ai_cli(window, cx);
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.choose_custom_ai_cli(window, cx);
+                                            }),
+                                        ),
                                     ),
                             )
                             .when(
@@ -730,7 +744,9 @@ impl Workspace {
                                             .text_xs()
                                             .text_color(theme::amber())
                                             .child(icon(AppIcon::TriangleAlert, 13.))
-                                            .child(tr(lang, "ai.unisolated_blocked_hint").to_owned()),
+                                            .child(
+                                                tr(lang, "ai.unisolated_blocked_hint").to_owned(),
+                                            ),
                                     )
                                 },
                             ),
@@ -763,12 +779,14 @@ impl Workspace {
                                     AppIcon::Activity,
                                     tr(lang, "ai.quick_health").to_owned(),
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let text = tr(this.lang(), "ai.health_prompt").to_owned();
-                                    this.assistant.question.update(cx, |input, cx| {
-                                        input.set_value(text, window, cx)
-                                    });
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        let text = tr(this.lang(), "ai.health_prompt").to_owned();
+                                        this.assistant.question.update(cx, |input, cx| {
+                                            input.set_value(text, window, cx)
+                                        });
+                                    },
+                                )),
                             )
                             .child(
                                 compact_icon_button(
@@ -776,12 +794,14 @@ impl Workspace {
                                     AppIcon::TriangleAlert,
                                     tr(lang, "ai.quick_diagnose").to_owned(),
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let text = tr(this.lang(), "ai.diagnose_prompt").to_owned();
-                                    this.assistant.question.update(cx, |input, cx| {
-                                        input.set_value(text, window, cx)
-                                    });
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        let text = tr(this.lang(), "ai.diagnose_prompt").to_owned();
+                                        this.assistant.question.update(cx, |input, cx| {
+                                            input.set_value(text, window, cx)
+                                        });
+                                    },
+                                )),
                             ),
                     )
                     .child(text_area(
@@ -797,8 +817,9 @@ impl Workspace {
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             let lang = this.lang();
-                            if let Some(tab) =
-                                this.active_session.and_then(|index| this.sessions.get(index))
+                            if let Some(tab) = this
+                                .active_session
+                                .and_then(|index| this.sessions.get(index))
                             {
                                 let text = qoder_ai::redact_context(
                                     &tab.terminal.read(cx).text_snapshot(),
@@ -812,16 +833,11 @@ impl Workspace {
                             }
                         })),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::muted())
-                            .child(format!(
-                                "{} · {} {active_cli_label}",
-                                tr(lang, "ai.redact_notice"),
-                                tr(lang, "ai.only_sent_prefix")
-                            )),
-                    )
+                    .child(div().text_xs().text_color(theme::muted()).child(format!(
+                        "{} · {} {active_cli_label}",
+                        tr(lang, "ai.redact_notice"),
+                        tr(lang, "ai.only_sent_prefix")
+                    )))
                     .when(!busy && !self.assistant.reviewing, |body| {
                         body.child(
                             primary_icon_button(
@@ -829,9 +845,9 @@ impl Workspace {
                                 AppIcon::ArrowRight,
                                 tr(lang, "ai.review_request").to_owned(),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.preview_ai(window, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.preview_ai(window, cx)),
+                            ),
                         )
                     })
                     .when(!busy && self.assistant.reviewing, |body| {
@@ -854,7 +870,10 @@ impl Workspace {
                                     primary_icon_button(
                                         "approve-ai",
                                         AppIcon::Send,
-                                        format!("{} {active_cli_label}", tr(lang, "ai.approve_ask")),
+                                        format!(
+                                            "{} {active_cli_label}",
+                                            tr(lang, "ai.approve_ask")
+                                        ),
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| this.ask_ai(cx))),
                                 ),
@@ -876,10 +895,8 @@ impl Workspace {
                                                 tr(lang, "ai.cancelled_ok").into()
                                         }
                                         Err(error) => {
-                                            this.assistant.status = format!(
-                                                "{}: {error}",
-                                                tr(lang, "ai.cancel_failed")
-                                            )
+                                            this.assistant.status =
+                                                format!("{}: {error}", tr(lang, "ai.cancel_failed"))
                                         }
                                     }
                                 }
@@ -920,10 +937,12 @@ impl Workspace {
                                                 AppIcon::Trash2,
                                                 tr(lang, "ai.clear").to_owned(),
                                             )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.assistant.response.clear();
-                                                cx.notify();
-                                            })),
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.assistant.response.clear();
+                                                    cx.notify();
+                                                }),
+                                            ),
                                         )
                                         .child(
                                             compact_icon_button(
@@ -931,11 +950,15 @@ impl Workspace {
                                                 AppIcon::Copy,
                                                 tr(lang, "common.copy").to_owned(),
                                             )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    this.assistant.response.clone(),
-                                                ))
-                                            })),
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            this.assistant.response.clone(),
+                                                        ),
+                                                    )
+                                                }),
+                                            ),
                                         ),
                                 )
                                 .child(
@@ -974,13 +997,15 @@ impl Workspace {
                                     AppIcon::Send,
                                     tr(lang, "ai.review_target_cmd").to_owned(),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.request_command(
-                                        this.assistant.command.read(cx).value().to_string(),
-                                        None,
-                                        cx,
-                                    )
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.request_command(
+                                            this.assistant.command.read(cx).value().to_string(),
+                                            None,
+                                            cx,
+                                        )
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -1021,11 +1046,10 @@ mod tests {
         let started = resolve_launch_outcome(Ok(42), false, |_| Ok(()));
         assert_eq!(started, LaunchResolution::Started(42));
 
-        let failed = resolve_launch_outcome::<u32>(
-            Err(anyhow::anyhow!("probe timed out")),
-            false,
-            |_| Ok(()),
-        );
+        let failed =
+            resolve_launch_outcome::<u32>(Err(anyhow::anyhow!("probe timed out")), false, |_| {
+                Ok(())
+            });
         assert_eq!(failed, LaunchResolution::Failed("probe timed out".into()));
     }
 
@@ -1033,12 +1057,8 @@ mod tests {
     fn active_cli_display_name_formats_auto_and_custom() {
         let auto_en = active_cli_display_name("auto", Path::new("qodercli"), &[], Lang::En);
         assert!(auto_en.contains("Auto"));
-        let custom_zh = active_cli_display_name(
-            "custom",
-            Path::new("C:\\Tools\\claude.exe"),
-            &[],
-            Lang::Zh,
-        );
+        let custom_zh =
+            active_cli_display_name("custom", Path::new("C:\\Tools\\claude.exe"), &[], Lang::Zh);
         assert!(custom_zh.contains("claude.exe"));
     }
 }

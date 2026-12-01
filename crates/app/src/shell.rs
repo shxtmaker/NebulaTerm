@@ -184,10 +184,9 @@ pub(crate) fn resolve_group_input(
     if trimmed.chars().any(char::is_control) {
         return Err(tr(lang, "group.ctrl_chars_err").to_owned());
     }
-    if let Some(found) = existing_groups
-        .iter()
-        .find(|group| group.as_str() == trimmed || display_group_name(lang, group).as_ref() == trimmed)
-    {
+    if let Some(found) = existing_groups.iter().find(|group| {
+        group.as_str() == trimmed || display_group_name(lang, group).as_ref() == trimmed
+    }) {
         return Ok(GroupInputResolution::Existing(found.clone()));
     }
     Ok(GroupInputResolution::Create(trimmed.to_owned()))
@@ -261,7 +260,11 @@ fn make_session_log_filename(label: &str) -> String {
         })
         .collect();
     let trimmed = clean.trim_matches('_');
-    let stem = if trimmed.is_empty() { "session" } else { trimmed };
+    let stem = if trimmed.is_empty() {
+        "session"
+    } else {
+        trimmed
+    };
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -438,9 +441,9 @@ fn merge_and_save_workspace_for_lang(
     {
         *conflict_pending = Some(pending);
         return MergeOutcome::MergeConflict(match lang {
-            Lang::Zh => format!(
-                "无法自动合并冲突：{error:#}。请点击“从磁盘重新加载”以放弃本地未保存更改。"
-            ),
+            Lang::Zh => {
+                format!("无法自动合并冲突：{error:#}。请点击“从磁盘重新加载”以放弃本地未保存更改。")
+            }
             Lang::En => format!(
                 "Could not automatically merge changes: {error:#}. Use \"Reload from disk\" to discard local changes."
             ),
@@ -550,7 +553,8 @@ fn validate_settings_preferences_for_lang(
             "{}",
             match lang {
                 Lang::Zh => "请填写可执行文件的绝对路径或 PATH 中的命令名，不能包含命令行参数。",
-                Lang::En => "Use an absolute executable path or a name on PATH, not a command with arguments.",
+                Lang::En =>
+                    "Use an absolute executable path or a name on PATH, not a command with arguments.",
             }
         );
         anyhow::ensure!(
@@ -571,7 +575,8 @@ fn validate_settings_preferences_for_lang(
             "{}",
             match lang {
                 Lang::Zh => "不支持使用 PowerShell 或 VBScript 脚本包装作为 CLI 可执行文件。",
-                Lang::En => "PowerShell and VBScript wrappers are not supported as CLI executables.",
+                Lang::En =>
+                    "PowerShell and VBScript wrappers are not supported as CLI executables.",
             }
         );
         path
@@ -626,13 +631,12 @@ fn validate_settings_preferences_for_lang(
         updater::parse_repo_url(update_trimmed)?;
     }
 
-    let ai_cli_id = if cli_path.as_os_str().is_empty()
-        && previous.ai_cli_id.eq_ignore_ascii_case("custom")
-    {
-        "auto".to_owned()
-    } else {
-        previous.ai_cli_id.clone()
-    };
+    let ai_cli_id =
+        if cli_path.as_os_str().is_empty() && previous.ai_cli_id.eq_ignore_ascii_case("custom") {
+            "auto".to_owned()
+        } else {
+            previous.ai_cli_id.clone()
+        };
 
     Ok(Preferences {
         qoder_executable: cli_path.clone(),
@@ -660,7 +664,13 @@ fn validate_settings_preferences(
     update_url: &str,
 ) -> anyhow::Result<Preferences> {
     validate_settings_preferences_for_lang(
-        previous, cli, font, scrollback, log_dir, update_url, Lang::En,
+        previous,
+        cli,
+        font,
+        scrollback,
+        log_dir,
+        update_url,
+        Lang::En,
     )
 }
 
@@ -690,11 +700,12 @@ impl Workspace {
         let search = input("", tr(lang, "host.search_placeholder"), window, cx);
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         let new_group_input = input("", tr(lang, "group.new_placeholder"), window, cx);
-        let new_group_sub = cx.subscribe_in(&new_group_input, window, |this, _, event, window, cx| {
-            if let InputEvent::PressEnter { secondary: false } = event {
-                this.submit_sidebar_new_group(window, cx);
-            }
-        });
+        let new_group_sub =
+            cx.subscribe_in(&new_group_input, window, |this, _, event, window, cx| {
+                if let InputEvent::PressEnter { secondary: false } = event {
+                    this.submit_sidebar_new_group(window, cx);
+                }
+            });
         let setting_cli = input(
             &data
                 .preferences
@@ -733,8 +744,7 @@ impl Workspace {
             window,
             cx,
         );
-        let terminal_cmd_input =
-            input("", tr(lang, "terminal.cmd_placeholder"), window, cx);
+        let terminal_cmd_input = input("", tr(lang, "terminal.cmd_placeholder"), window, cx);
         let cmd_sub = cx.subscribe_in(&terminal_cmd_input, window, |this, _, event, window, cx| {
             if let InputEvent::PressEnter { secondary: false } = event {
                 this.send_terminal_command_input(window, cx);
@@ -864,9 +874,11 @@ impl Workspace {
         if self.persist(cx) {
             window.set_window_title(tr(lang, "app.window_title"));
             for tab in &self.sessions {
-                tab.terminal.update(cx, |view, cx| view.set_language(lang, cx));
+                tab.terminal
+                    .update(cx, |view, cx| view.set_language(lang, cx));
             }
-            self.monitor.update(cx, |mon, cx| mon.set_language(lang, cx));
+            self.monitor
+                .update(cx, |mon, cx| mon.set_language(lang, cx));
             if let Some(ctrl) = cx.try_global::<AppShellController>() {
                 ctrl.set_tray_language(lang);
             }
@@ -944,7 +956,10 @@ impl Workspace {
                 let _ = this.update(cx, |this, cx| {
                     let lang = this.lang();
                     this.message(
-                        format!("{}: {error:#}", tr(lang, "settings.choose_wallpaper_failed")),
+                        format!(
+                            "{}: {error:#}",
+                            tr(lang, "settings.choose_wallpaper_failed")
+                        ),
                         true,
                         cx,
                     );
@@ -1096,7 +1111,9 @@ impl Workspace {
                 self.message(
                     match lang {
                         Lang::Zh => "已从磁盘重新加载工作区，待保存的冲突修改已放弃。",
-                        Lang::En => "Reloaded workspace from disk. Pending unsaved changes were discarded.",
+                        Lang::En => {
+                            "Reloaded workspace from disk. Pending unsaved changes were discarded."
+                        }
                     },
                     false,
                     cx,
@@ -1324,7 +1341,9 @@ impl Workspace {
                 self.message(
                     match lang {
                         Lang::Zh => format!("打开新目录工作区数据库失败：{error:#}"),
-                        Lang::En => format!("Could not open migrated workspace database: {error:#}"),
+                        Lang::En => {
+                            format!("Could not open migrated workspace database: {error:#}")
+                        }
                     },
                     true,
                     cx,
@@ -1403,10 +1422,9 @@ impl Workspace {
                 "已自动迁移数据并切换至新目录：{}（原目录数据已安全保留作为备份）。",
                 target_dir.display()
             ),
-            (Lang::Zh, false) => format!(
-                "已切换至目标目录中的现有工作区：{}。",
-                target_dir.display()
-            ),
+            (Lang::Zh, false) => {
+                format!("已切换至目标目录中的现有工作区：{}。", target_dir.display())
+            }
             (Lang::En, true) => format!(
                 "Workspace data migrated and switched to {} (original folder preserved as backup).",
                 target_dir.display()
@@ -1562,7 +1580,9 @@ impl Workspace {
                 self.message(
                     match lang {
                         Lang::Zh => format!("读取已保存密码用于 SFTP 上传失败：{detail}"),
-                        Lang::En => format!("Could not load saved password for SFTP upload: {detail}"),
+                        Lang::En => {
+                            format!("Could not load saved password for SFTP upload: {detail}")
+                        }
                     },
                     true,
                     cx,
@@ -1581,7 +1601,9 @@ impl Workspace {
         self.message(
             match lang {
                 Lang::Zh => format!("正在向 {host_label}:{target_dir} 上传 {count} 个拖入条目..."),
-                Lang::En => format!("Uploading {count} dropped item(s) to {host_label}:{target_dir}..."),
+                Lang::En => {
+                    format!("Uploading {count} dropped item(s) to {host_label}:{target_dir}...")
+                }
             },
             false,
             cx,
@@ -1636,11 +1658,18 @@ impl Workspace {
             match rx.try_recv() {
                 Ok(res) => {
                     if let Some(err) = res.error {
-                        self.record(Some(res.host_id), "sftp.drop_upload", &res.remote_dir, "failed");
+                        self.record(
+                            Some(res.host_id),
+                            "sftp.drop_upload",
+                            &res.remote_dir,
+                            "failed",
+                        );
                         self.message(
                             match lang {
                                 Lang::Zh => format!("拖拽上传到 {} 失败：{err}", res.host_label),
-                                Lang::En => format!("Dropped upload to {} failed: {err}", res.host_label),
+                                Lang::En => {
+                                    format!("Dropped upload to {} failed: {err}", res.host_label)
+                                }
                             },
                             true,
                             cx,
@@ -1688,7 +1717,8 @@ impl Workspace {
                 Ok(PendingConnectResult::Telnet { host, result }) => match result {
                     Ok(session) => {
                         let label = host.label.clone();
-                        let terminal = cx.new(|cx| TerminalView::from_telnet(session, font_size, cx));
+                        let terminal =
+                            cx.new(|cx| TerminalView::from_telnet(session, font_size, cx));
                         self.record(
                             Some(host.id.clone()),
                             "session.open",
@@ -1724,7 +1754,9 @@ impl Workspace {
                         self.message(
                             match lang {
                                 Lang::Zh => format!("已启动 {label} 的 RDP 远程桌面 (PID {pid})。"),
-                                Lang::En => format!("Launched RDP desktop for {label} (PID {pid})."),
+                                Lang::En => {
+                                    format!("Launched RDP desktop for {label} (PID {pid}).")
+                                }
                             },
                             false,
                             cx,
@@ -1848,7 +1880,8 @@ impl Workspace {
                 match SerialSession::open(&params, 32, 110, scrollback) {
                     Ok(session) => {
                         let label = host.label.clone();
-                        let terminal = cx.new(|cx| TerminalView::from_serial(session, font_size, cx));
+                        let terminal =
+                            cx.new(|cx| TerminalView::from_serial(session, font_size, cx));
                         self.record(
                             Some(host.id.clone()),
                             "session.open",
@@ -2064,7 +2097,9 @@ impl Workspace {
                 self.message(
                     match lang {
                         Lang::Zh => format!("已广播至 {sent} 个终端会话，{failed} 个失败。"),
-                        Lang::En => format!("Broadcast sent to {sent} session(s); {failed} failed."),
+                        Lang::En => {
+                            format!("Broadcast sent to {sent} session(s); {failed} failed.")
+                        }
                     },
                     true,
                     cx,
@@ -2170,8 +2205,12 @@ impl Workspace {
                     {
                         self.message(
                             match lang {
-                                Lang::Zh => format!("由于无法停止该主机的端口转发进程，主机已保留：{error}"),
-                                Lang::En => format!("Host retained because its tunnel could not be stopped: {error}"),
+                                Lang::Zh => {
+                                    format!("由于无法停止该主机的端口转发进程，主机已保留：{error}")
+                                }
+                                Lang::En => format!(
+                                    "Host retained because its tunnel could not be stopped: {error}"
+                                ),
                             },
                             true,
                             cx,
@@ -2333,7 +2372,11 @@ impl Workspace {
             self.updater_outcome = Some(outcome.map_err(|e| format!("{e:#}")));
             cx.notify();
         }
-        if let Some(res) = self.updater_dl_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        if let Some(res) = self
+            .updater_dl_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
             let lang = self.lang();
             self.updater_dl_rx = None;
             self.updater_downloading = false;
@@ -2433,7 +2476,8 @@ impl Workspace {
             .to_string_lossy()
             .into_owned();
         let copy_data_dir = data_dir_str.clone();
-        let is_custom_data_dir = !crate::is_same_data_dir(&self.data_dir, &crate::default_data_dir());
+        let is_custom_data_dir =
+            !crate::is_same_data_dir(&self.data_dir, &crate::default_data_dir());
         let env_data_dir_override = crate::data_dir_env_override_active();
         let latest_audit = self.audit.first().cloned();
         let audit_count = self.audit.len();
@@ -2511,7 +2555,10 @@ impl Workspace {
             // 1. 外观与主题 + 背景图 + 界面语言
             .child(
                 card()
-                    .child(card_header(AppIcon::Palette, tr(lang, "theme.title").to_owned()))
+                    .child(card_header(
+                        AppIcon::Palette,
+                        tr(lang, "theme.title").to_owned(),
+                    ))
                     .child(
                         div()
                             .flex()
@@ -2521,24 +2568,36 @@ impl Workspace {
                             .child(row_label(tr(lang, "theme.mode").to_owned()))
                             .children(
                                 [
-                                    (ThemePreference::System, AppIcon::Monitor, tr(lang, "theme.system")),
+                                    (
+                                        ThemePreference::System,
+                                        AppIcon::Monitor,
+                                        tr(lang, "theme.system"),
+                                    ),
                                     (ThemePreference::Dark, AppIcon::Moon, tr(lang, "theme.dark")),
-                                    (ThemePreference::Light, AppIcon::Sun, tr(lang, "theme.light")),
+                                    (
+                                        ThemePreference::Light,
+                                        AppIcon::Sun,
+                                        tr(lang, "theme.light"),
+                                    ),
                                 ]
                                 .into_iter()
                                 .enumerate()
-                                .map(|(idx, (mode, icon_kind, label))| {
-                                    let selected = prefs.theme_mode == mode;
-                                    select_chip_with_icon(
-                                        ("theme-mode", idx),
-                                        Some(icon_kind),
-                                        label.to_owned(),
-                                        selected,
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.set_theme_preference(mode, window, cx);
-                                    }))
-                                }),
+                                .map(
+                                    |(idx, (mode, icon_kind, label))| {
+                                        let selected = prefs.theme_mode == mode;
+                                        select_chip_with_icon(
+                                            ("theme-mode", idx),
+                                            Some(icon_kind),
+                                            label.to_owned(),
+                                            selected,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.set_theme_preference(mode, window, cx);
+                                            }),
+                                        )
+                                    },
+                                ),
                             ),
                     )
                     .child(
@@ -2555,9 +2614,11 @@ impl Workspace {
                                     "简体中文",
                                     lang == Lang::Zh,
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.set_language(Lang::Zh, window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.set_language(Lang::Zh, window, cx);
+                                    },
+                                )),
                             )
                             .child(
                                 select_chip_with_icon(
@@ -2566,9 +2627,11 @@ impl Workspace {
                                     "English",
                                     lang == Lang::En,
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.set_language(Lang::En, window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.set_language(Lang::En, window, cx);
+                                    },
+                                )),
                             ),
                     )
                     .child(
@@ -2584,9 +2647,11 @@ impl Workspace {
                                     AppIcon::Image,
                                     tr(lang, "theme.choose_wallpaper").to_owned(),
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.choose_wallpaper(window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.choose_wallpaper(window, cx);
+                                    },
+                                )),
                             )
                             .when(prefs.wallpaper.path.is_some(), |row| {
                                 row.child(
@@ -2595,9 +2660,11 @@ impl Workspace {
                                         AppIcon::Trash2,
                                         tr(lang, "theme.clear_wallpaper").to_owned(),
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clear_wallpaper(cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.clear_wallpaper(cx);
+                                        },
+                                    )),
                                 )
                             })
                             .child(
@@ -2620,20 +2687,25 @@ impl Workspace {
                                 tr(lang, "theme.opacity"),
                                 (prefs.wallpaper.opacity * 100.0).round() as i32
                             )))
-                            .children([0.10f32, 0.18, 0.28, 0.45, 0.65].into_iter().enumerate().map(
-                                |(idx, val)| {
-                                    let active = (prefs.wallpaper.opacity - val).abs() < 0.03;
-                                    select_chip_with_icon(
-                                        ("wp-opacity", idx),
-                                        None,
-                                        format!("{}%", (val * 100.0).round() as i32),
-                                        active,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_wallpaper_opacity(val, cx);
-                                    }))
-                                },
-                            )),
+                            .children(
+                                [0.10f32, 0.18, 0.28, 0.45, 0.65]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(idx, val)| {
+                                        let active = (prefs.wallpaper.opacity - val).abs() < 0.03;
+                                        select_chip_with_icon(
+                                            ("wp-opacity", idx),
+                                            None,
+                                            format!("{}%", (val * 100.0).round() as i32),
+                                            active,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_wallpaper_opacity(val, cx);
+                                            }),
+                                        )
+                                    }),
+                            ),
                     ),
             )
             // 2. 终端与会话录制
@@ -2667,18 +2739,22 @@ impl Workspace {
                                     tr(lang, "terminal.twemoji").to_owned(),
                                     prefs.terminal_twemoji,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_bool_pref(
-                                        |p| p.terminal_twemoji = !p.terminal_twemoji,
-                                        |ws, cx| {
-                                            let en = ws.data.preferences.terminal_twemoji;
-                                            for tab in &ws.sessions {
-                                                tab.terminal.update(cx, |v, cx| v.set_twemoji_enabled(en, cx));
-                                            }
-                                        },
-                                        cx,
-                                    );
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.toggle_bool_pref(
+                                            |p| p.terminal_twemoji = !p.terminal_twemoji,
+                                            |ws, cx| {
+                                                let en = ws.data.preferences.terminal_twemoji;
+                                                for tab in &ws.sessions {
+                                                    tab.terminal.update(cx, |v, cx| {
+                                                        v.set_twemoji_enabled(en, cx)
+                                                    });
+                                                }
+                                            },
+                                            cx,
+                                        );
+                                    },
+                                )),
                             )
                             .child(
                                 checkbox_button(
@@ -2686,20 +2762,26 @@ impl Workspace {
                                     tr(lang, "terminal.syntax_highlight").to_owned(),
                                     prefs.terminal_syntax_highlight,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_bool_pref(
-                                        |p| p.terminal_syntax_highlight = !p.terminal_syntax_highlight,
-                                        |ws, cx| {
-                                            let en = ws.data.preferences.terminal_syntax_highlight;
-                                            for tab in &ws.sessions {
-                                                tab.terminal.update(cx, |v, cx| {
-                                                    v.set_syntax_highlight_enabled(en, cx)
-                                                });
-                                            }
-                                        },
-                                        cx,
-                                    );
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.toggle_bool_pref(
+                                            |p| {
+                                                p.terminal_syntax_highlight =
+                                                    !p.terminal_syntax_highlight
+                                            },
+                                            |ws, cx| {
+                                                let en =
+                                                    ws.data.preferences.terminal_syntax_highlight;
+                                                for tab in &ws.sessions {
+                                                    tab.terminal.update(cx, |v, cx| {
+                                                        v.set_syntax_highlight_enabled(en, cx)
+                                                    });
+                                                }
+                                            },
+                                            cx,
+                                        );
+                                    },
+                                )),
                             )
                             .child(
                                 checkbox_button(
@@ -2707,13 +2789,15 @@ impl Workspace {
                                     tr(lang, "terminal.auto_record").to_owned(),
                                     prefs.auto_record_logs,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_bool_pref(
-                                        |p| p.auto_record_logs = !p.auto_record_logs,
-                                        |_, _| {},
-                                        cx,
-                                    );
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.toggle_bool_pref(
+                                            |p| p.auto_record_logs = !p.auto_record_logs,
+                                            |_, _| {},
+                                            cx,
+                                        );
+                                    },
+                                )),
                             ),
                     )
                     .child(
@@ -2721,31 +2805,36 @@ impl Workspace {
                             .flex()
                             .items_end()
                             .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(field(tr(lang, "terminal.log_dir").to_owned(), &self.setting_log_dir)),
-                            )
+                            .child(div().flex_1().min_w_0().child(field(
+                                tr(lang, "terminal.log_dir").to_owned(),
+                                &self.setting_log_dir,
+                            )))
                             .child(
                                 icon_button(
                                     "choose-log-dir",
                                     AppIcon::FolderOpen,
                                     tr(lang, "common.browse").to_owned(),
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let prompt = tr(this.lang(), "settings.choose_log_dir").to_owned();
-                                    let field_ref = this.setting_log_dir.downgrade();
-                                    let selected = pick_path(cx, &prompt, true);
-                                    cx.spawn_in(window, async move |_, cx| {
-                                        if let Ok(Some(path)) = selected.await {
-                                            let _ = field_ref.update_in(cx, |s, w, cx| {
-                                                s.set_value(path.to_string_lossy().into_owned(), w, cx);
-                                            });
-                                        }
-                                    })
-                                    .detach();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        let prompt =
+                                            tr(this.lang(), "settings.choose_log_dir").to_owned();
+                                        let field_ref = this.setting_log_dir.downgrade();
+                                        let selected = pick_path(cx, &prompt, true);
+                                        cx.spawn_in(window, async move |_, cx| {
+                                            if let Ok(Some(path)) = selected.await {
+                                                let _ = field_ref.update_in(cx, |s, w, cx| {
+                                                    s.set_value(
+                                                        path.to_string_lossy().into_owned(),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -2768,13 +2857,15 @@ impl Workspace {
                                     tr(lang, "window.tray_keep_alive").to_owned(),
                                     prefs.tray_keep_alive,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_bool_pref(
-                                        |p| p.tray_keep_alive = !p.tray_keep_alive,
-                                        |_, _| {},
-                                        cx,
-                                    );
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.toggle_bool_pref(
+                                            |p| p.tray_keep_alive = !p.tray_keep_alive,
+                                            |_, _| {},
+                                            cx,
+                                        );
+                                    },
+                                )),
                             )
                             .child(
                                 icon_button(
@@ -2857,27 +2948,33 @@ impl Workspace {
                                     tr(lang, "ai.cli_auto").to_owned(),
                                     is_auto,
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.select_ai_cli("auto".into(), None, window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.select_ai_cli("auto".into(), None, window, cx);
+                                    },
+                                )),
                             )
-                            .children(self.assistant.detected_clis.iter().enumerate().map(|(idx, cli)| {
-                                let id = cli.id.clone();
-                                let selected = prefs.ai_cli_id.eq_ignore_ascii_case(&id);
-                                let text = match &cli.version {
-                                    Some(v) => format!("{} ({v})", cli.display_name),
-                                    None => cli.display_name.clone(),
-                                };
-                                select_chip_with_icon(
-                                    ("settings-cli-item", idx),
-                                    Some(AppIcon::Bot),
-                                    text,
-                                    selected,
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_ai_cli(id.clone(), None, window, cx);
-                                }))
-                            }))
+                            .children(self.assistant.detected_clis.iter().enumerate().map(
+                                |(idx, cli)| {
+                                    let id = cli.id.clone();
+                                    let selected = prefs.ai_cli_id.eq_ignore_ascii_case(&id);
+                                    let text = match &cli.version {
+                                        Some(v) => format!("{} ({v})", cli.display_name),
+                                        None => cli.display_name.clone(),
+                                    };
+                                    select_chip_with_icon(
+                                        ("settings-cli-item", idx),
+                                        Some(AppIcon::Bot),
+                                        text,
+                                        selected,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.select_ai_cli(id.clone(), None, window, cx);
+                                        },
+                                    ))
+                                },
+                            ))
                             .child(
                                 select_chip_with_icon(
                                     "settings-cli-custom",
@@ -2885,9 +2982,11 @@ impl Workspace {
                                     tr(lang, "ai.cli_custom").to_owned(),
                                     is_custom,
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.choose_custom_ai_cli(window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.choose_custom_ai_cli(window, cx);
+                                    },
+                                )),
                             ),
                     )
                     .child(
@@ -2895,21 +2994,19 @@ impl Workspace {
                             .flex()
                             .items_end()
                             .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(field(tr(lang, "ai.cli_executable").to_owned(), &self.setting_cli)),
-                            )
+                            .child(div().flex_1().min_w_0().child(field(
+                                tr(lang, "ai.cli_executable").to_owned(),
+                                &self.setting_cli,
+                            )))
                             .child(
                                 icon_button(
                                     "choose-custom-cli-path",
                                     AppIcon::FolderOpen,
                                     tr(lang, "common.browse").to_owned(),
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.choose_custom_ai_cli(window, cx)
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| this.choose_custom_ai_cli(window, cx),
+                                )),
                             ),
                     )
                     .child(
@@ -2932,13 +3029,18 @@ impl Workspace {
                                     tr(lang, "ai.allow_unisolated_label").to_owned(),
                                     prefs.allow_unisolated_ai_cli,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_bool_pref(
-                                        |p| p.allow_unisolated_ai_cli = !p.allow_unisolated_ai_cli,
-                                        |_, _| {},
-                                        cx,
-                                    );
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.toggle_bool_pref(
+                                            |p| {
+                                                p.allow_unisolated_ai_cli =
+                                                    !p.allow_unisolated_ai_cli
+                                            },
+                                            |_, _| {},
+                                            cx,
+                                        );
+                                    },
+                                )),
                             )
                             .child(
                                 div()
@@ -2978,12 +3080,10 @@ impl Workspace {
                             .flex()
                             .items_end()
                             .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(field(tr(lang, "updater.repo_url").to_owned(), &self.setting_update_url)),
-                            )
+                            .child(div().flex_1().min_w_0().child(field(
+                                tr(lang, "updater.repo_url").to_owned(),
+                                &self.setting_update_url,
+                            )))
                             .child(
                                 primary_icon_button(
                                     "check-updates-btn",
@@ -2997,162 +3097,185 @@ impl Workspace {
                                 .on_click(cx.listener(|this, _, _, cx| this.check_updates(cx))),
                             ),
                     )
-                    .when_some(self.updater_outcome.as_ref(), |box_div, outcome| match outcome {
-                        Ok(UpdateCheckOutcome::UpToDate { latest, .. }) => box_div.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_3()
-                                .p_3()
-                                .rounded_md()
-                                .bg(theme::background())
-                                .border_1()
-                                .border_color(theme::subtle_border())
-                                .child(icon_badge(
-                                    AppIcon::CircleCheck,
-                                    tr(lang, "updater.up_to_date").to_owned(),
-                                    theme::green(),
-                                ))
-                                .child(hint(format!(
-                                    "{}: {}",
-                                    tr(lang, "updater.latest_version"),
-                                    latest.tag_name
-                                )))
-                                .child(div().flex_1())
-                                .child(
-                                    compact_icon_button(
-                                        "open-latest-page",
-                                        AppIcon::ExternalLink,
-                                        tr(lang, "updater.open_release").to_owned(),
-                                    )
-                                    .on_click({
-                                        let url = latest.html_url.clone();
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Err(err) = updater::open_url_in_browser(&url) {
-                                                this.message(format!("{err:#}"), true, cx);
-                                            }
-                                        })
-                                    }),
-                                ),
-                        ),
-                        Ok(UpdateCheckOutcome::UpdateAvailable { latest, .. }) => {
-                            let release_url = latest.html_url.clone();
-                            box_div.child(
+                    .when_some(
+                        self.updater_outcome.as_ref(),
+                        |box_div, outcome| match outcome {
+                            Ok(UpdateCheckOutcome::UpToDate { latest, .. }) => box_div.child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap_2p5()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_3()
                                     .p_3()
                                     .rounded_md()
                                     .bg(theme::background())
                                     .border_1()
-                                    .border_color(theme::accent())
+                                    .border_color(theme::subtle_border())
+                                    .child(icon_badge(
+                                        AppIcon::CircleCheck,
+                                        tr(lang, "updater.up_to_date").to_owned(),
+                                        theme::green(),
+                                    ))
+                                    .child(hint(format!(
+                                        "{}: {}",
+                                        tr(lang, "updater.latest_version"),
+                                        latest.tag_name
+                                    )))
+                                    .child(div().flex_1())
                                     .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(icon_badge(
-                                                AppIcon::CloudDownload,
-                                                tr(lang, "updater.available").to_owned(),
-                                                theme::amber(),
-                                            ))
-                                            .child(
-                                                div()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(format!("{} ({})", latest.name, latest.tag_name)),
-                                            )
-                                            .child(div().flex_1())
-                                            .child(
-                                                compact_icon_button(
-                                                    "open-update-release",
-                                                    AppIcon::ExternalLink,
-                                                    tr(lang, "updater.open_release").to_owned(),
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Err(err) = updater::open_url_in_browser(&release_url) {
-                                                        this.message(format!("{err:#}"), true, cx);
-                                                    }
-                                                })),
-                                            ),
-                                    )
-                                    .when(!latest.body.trim().is_empty(), |inner| {
-                                        inner.child(
-                                            div()
-                                                .id("update-release-body")
-                                                .text_xs()
-                                                .text_color(theme::muted())
-                                                .max_h(px(140.))
-                                                .overflow_y_scroll()
-                                                .child(latest.body.clone()),
+                                        compact_icon_button(
+                                            "open-latest-page",
+                                            AppIcon::ExternalLink,
+                                            tr(lang, "updater.open_release").to_owned(),
                                         )
-                                    })
-                                    .when(!latest.assets.is_empty(), |inner| {
-                                        let has_valid_sig_assets =
-                                            updater::find_verification_assets(latest).is_ok();
-                                        let package_assets: Vec<_> = latest
-                                            .assets
-                                            .iter()
-                                            .filter(|asset| {
-                                                !updater::is_verification_metadata_asset(&asset.name)
+                                        .on_click({
+                                            let url = latest.html_url.clone();
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Err(err) = updater::open_url_in_browser(&url)
+                                                {
+                                                    this.message(format!("{err:#}"), true, cx);
+                                                }
                                             })
-                                            .cloned()
-                                            .collect();
-                                        let release_for_dl = latest.clone();
-                                        if !has_valid_sig_assets {
-                                            inner.child(
-                                                div()
-                                                    .flex()
-                                                    .items_start()
-                                                    .gap_1p5()
-                                                    .text_xs()
-                                                    .text_color(theme::amber())
-                                                    .child(icon(AppIcon::TriangleAlert, 13.))
-                                                    .child(
-                                                        tr(lang, "updater.unsigned_release_blocked")
-                                                            .to_owned(),
+                                        }),
+                                    ),
+                            ),
+                            Ok(UpdateCheckOutcome::UpdateAvailable { latest, .. }) => {
+                                let release_url = latest.html_url.clone();
+                                box_div.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2p5()
+                                        .p_3()
+                                        .rounded_md()
+                                        .bg(theme::background())
+                                        .border_1()
+                                        .border_color(theme::accent())
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(icon_badge(
+                                                    AppIcon::CloudDownload,
+                                                    tr(lang, "updater.available").to_owned(),
+                                                    theme::amber(),
+                                                ))
+                                                .child(
+                                                    div().font_weight(FontWeight::SEMIBOLD).child(
+                                                        format!(
+                                                            "{} ({})",
+                                                            latest.name, latest.tag_name
+                                                        ),
                                                     ),
-                                            )
-                                        } else {
+                                                )
+                                                .child(div().flex_1())
+                                                .child(
+                                                    compact_icon_button(
+                                                        "open-update-release",
+                                                        AppIcon::ExternalLink,
+                                                        tr(lang, "updater.open_release").to_owned(),
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Err(err) =
+                                                            updater::open_url_in_browser(
+                                                                &release_url,
+                                                            )
+                                                        {
+                                                            this.message(
+                                                                format!("{err:#}"),
+                                                                true,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    })),
+                                                ),
+                                        )
+                                        .when(!latest.body.trim().is_empty(), |inner| {
                                             inner.child(
                                                 div()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .gap_2()
-                                                    .children(package_assets.into_iter().enumerate().map(
-                                                        |(idx, asset)| {
-                                                            let rel = release_for_dl.clone();
-                                                            let name = asset.name;
-                                                            compact_primary_button(
-                                                                ("dl-asset", idx),
-                                                                AppIcon::Download,
-                                                                format!(
-                                                                    "{} · {name}",
-                                                                    tr(lang, "updater.download")
-                                                                ),
-                                                            )
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.download_update_asset(
-                                                                    rel.clone(),
-                                                                    name.clone(),
-                                                                    cx,
-                                                                );
-                                                            }))
-                                                        },
-                                                    )),
+                                                    .id("update-release-body")
+                                                    .text_xs()
+                                                    .text_color(theme::muted())
+                                                    .max_h(px(140.))
+                                                    .overflow_y_scroll()
+                                                    .child(latest.body.clone()),
                                             )
-                                        }
-                                    }),
-                            )
-                        }
-                        Err(err) => box_div.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::red())
-                                .child(format!("{}: {err}", tr(lang, "updater.error"))),
-                        ),
-                    })
+                                        })
+                                        .when(!latest.assets.is_empty(), |inner| {
+                                            let has_valid_sig_assets =
+                                                updater::find_verification_assets(latest).is_ok();
+                                            let package_assets: Vec<_> = latest
+                                                .assets
+                                                .iter()
+                                                .filter(|asset| {
+                                                    !updater::is_verification_metadata_asset(
+                                                        &asset.name,
+                                                    )
+                                                })
+                                                .cloned()
+                                                .collect();
+                                            let release_for_dl = latest.clone();
+                                            if !has_valid_sig_assets {
+                                                inner.child(
+                                                    div()
+                                                        .flex()
+                                                        .items_start()
+                                                        .gap_1p5()
+                                                        .text_xs()
+                                                        .text_color(theme::amber())
+                                                        .child(icon(AppIcon::TriangleAlert, 13.))
+                                                        .child(
+                                                            tr(
+                                                                lang,
+                                                                "updater.unsigned_release_blocked",
+                                                            )
+                                                            .to_owned(),
+                                                        ),
+                                                )
+                                            } else {
+                                                inner.child(
+                                                    div().flex().flex_wrap().gap_2().children(
+                                                        package_assets.into_iter().enumerate().map(
+                                                            |(idx, asset)| {
+                                                                let rel = release_for_dl.clone();
+                                                                let name = asset.name;
+                                                                compact_primary_button(
+                                                                    ("dl-asset", idx),
+                                                                    AppIcon::Download,
+                                                                    format!(
+                                                                        "{} · {name}",
+                                                                        tr(
+                                                                            lang,
+                                                                            "updater.download"
+                                                                        )
+                                                                    ),
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.download_update_asset(
+                                                                            rel.clone(),
+                                                                            name.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                            },
+                                                        ),
+                                                    ),
+                                                )
+                                            }
+                                        }),
+                                )
+                            }
+                            Err(err) => box_div.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::red())
+                                    .child(format!("{}: {err}", tr(lang, "updater.error"))),
+                            ),
+                        },
+                    )
                     .when_some(self.updater_download_path.as_ref(), |box_div, verified| {
                         let verified_dl = verified.clone();
                         let can_install = updater::is_direct_installer_file(&verified.path);
@@ -3174,24 +3297,28 @@ impl Workspace {
                                             AppIcon::Download,
                                             tr(lang, "updater.install").to_owned(),
                                         )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            match updater::launch_verified_installer(&verified_dl) {
-                                                Ok(()) => {
-                                                    let controller = cx
-                                                        .global::<crate::AppShellController>()
-                                                        .clone();
-                                                    cx.spawn(async move |_, cx| {
-                                                        let _ = cx.update(|cx| {
-                                                            controller.quit_app(cx);
-                                                        });
-                                                    })
-                                                    .detach();
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                match updater::launch_verified_installer(
+                                                    &verified_dl,
+                                                ) {
+                                                    Ok(()) => {
+                                                        let controller = cx
+                                                            .global::<crate::AppShellController>()
+                                                            .clone();
+                                                        cx.spawn(async move |_, cx| {
+                                                            let _ = cx.update(|cx| {
+                                                                controller.quit_app(cx);
+                                                            });
+                                                        })
+                                                        .detach();
+                                                    }
+                                                    Err(err) => {
+                                                        this.message(format!("{err:#}"), true, cx);
+                                                    }
                                                 }
-                                                Err(err) => {
-                                                    this.message(format!("{err:#}"), true, cx);
-                                                }
-                                            }
-                                        })),
+                                            }),
+                                        ),
                                     )
                                 }),
                         )
@@ -3229,9 +3356,11 @@ impl Workspace {
                                     AppIcon::FolderOpen,
                                     tr(lang, "settings.change_data_dir").to_owned(),
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.choose_data_dir_for_migration(window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.choose_data_dir_for_migration(window, cx);
+                                    },
+                                )),
                             )
                             .child(
                                 icon_button(
@@ -3239,14 +3368,16 @@ impl Workspace {
                                     AppIcon::Copy,
                                     tr(lang, "settings.copy_dir_path").to_owned(),
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let msg =
-                                        tr(this.lang(), "settings.data_dir_copied").to_owned();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_data_dir.clone(),
-                                    ));
-                                    this.message(msg, false, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let msg =
+                                            tr(this.lang(), "settings.data_dir_copied").to_owned();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_data_dir.clone(),
+                                        ));
+                                        this.message(msg, false, cx);
+                                    },
+                                )),
                             )
                             .when(is_custom_data_dir, |row| {
                                 row.child(
@@ -3255,10 +3386,12 @@ impl Workspace {
                                         AppIcon::RefreshCw,
                                         tr(lang, "settings.reset_data_dir").to_owned(),
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let default_dir = crate::default_data_dir();
-                                        this.request_data_dir_migration(default_dir, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            let default_dir = crate::default_data_dir();
+                                            this.request_data_dir_migration(default_dir, cx);
+                                        },
+                                    )),
                                 )
                             }),
                     )
@@ -3315,23 +3448,25 @@ impl Workspace {
                                             AppIcon::RefreshCw,
                                             tr(lang, "common.refresh").to_owned(),
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let lang = this.lang();
-                                            match this.store.audit_events(200) {
-                                                Ok(events) => {
-                                                    this.audit = events;
-                                                    cx.notify();
-                                                }
-                                                Err(error) => this.message(
-                                                    format!(
-                                                        "{}: {error:#}",
-                                                        tr(lang, "audit.load_failed")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                let lang = this.lang();
+                                                match this.store.audit_events(200) {
+                                                    Ok(events) => {
+                                                        this.audit = events;
+                                                        cx.notify();
+                                                    }
+                                                    Err(error) => this.message(
+                                                        format!(
+                                                            "{}: {error:#}",
+                                                            tr(lang, "audit.load_failed")
+                                                        ),
+                                                        true,
+                                                        cx,
                                                     ),
-                                                    true,
-                                                    cx,
-                                                ),
-                                            }
-                                        })),
+                                                }
+                                            }),
+                                        ),
                                     )
                                     .child(
                                         compact_primary_button(
@@ -3339,63 +3474,69 @@ impl Workspace {
                                             AppIcon::ArrowRight,
                                             tr(lang, "audit.show_details").to_owned(),
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Ok(events) = this.store.audit_events(200) {
-                                                this.audit = events;
-                                            }
-                                            this.page = Page::Activity;
-                                            this.host_editor = None;
-                                            this.library_editor = None;
-                                            this.sync_terminal_visibility(cx);
-                                            this.sync_monitor_visibility(cx);
-                                            cx.notify();
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Ok(events) = this.store.audit_events(200) {
+                                                    this.audit = events;
+                                                }
+                                                this.page = Page::Activity;
+                                                this.host_editor = None;
+                                                this.library_editor = None;
+                                                this.sync_terminal_visibility(cx);
+                                                this.sync_monitor_visibility(cx);
+                                                cx.notify();
+                                            }),
+                                        ),
                                     ),
                             ),
                     )
                     .child(hint(tr(lang, "audit.latest_label").to_owned()))
-                    .when_some(latest_audit.zip(latest_audit_host), |box_div, (event, host)| {
-                        let action_text = audit_action_label(lang, &event.action).into_owned();
-                        let outcome_text = audit_outcome_label(lang, &event.outcome).into_owned();
-                        box_div.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .p_3p5()
-                                .rounded_lg()
-                                .bg(theme::background())
-                                .border_1()
-                                .border_color(theme::subtle_border())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(icon_badge(
-                                            AppIcon::ShieldCheck,
-                                            action_text,
-                                            theme::accent(),
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_sm()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child(host),
-                                        )
-                                        .child(hint(event.timestamp)),
-                                )
-                                .child(div().text_sm().child(event.detail))
-                                .child(hint(format!(
-                                    "{}: {outcome_text}",
-                                    tr(lang, "audit.outcome_prefix")
-                                ))),
-                        )
-                    })
+                    .when_some(
+                        latest_audit.zip(latest_audit_host),
+                        |box_div, (event, host)| {
+                            let action_text = audit_action_label(lang, &event.action).into_owned();
+                            let outcome_text =
+                                audit_outcome_label(lang, &event.outcome).into_owned();
+                            box_div.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_3p5()
+                                    .rounded_lg()
+                                    .bg(theme::background())
+                                    .border_1()
+                                    .border_color(theme::subtle_border())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(icon_badge(
+                                                AppIcon::ShieldCheck,
+                                                action_text,
+                                                theme::accent(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(host),
+                                            )
+                                            .child(hint(event.timestamp)),
+                                    )
+                                    .child(div().text_sm().child(event.detail))
+                                    .child(hint(format!(
+                                        "{}: {outcome_text}",
+                                        tr(lang, "audit.outcome_prefix")
+                                    ))),
+                            )
+                        },
+                    )
                     .when(self.audit.is_empty(), |box_div| {
                         box_div.child(
                             div()
@@ -3433,9 +3574,9 @@ impl Workspace {
                             AppIcon::Save,
                             tr(lang, "common.save").to_owned(),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.save_all_settings(window, cx)
-                        })),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.save_all_settings(window, cx)),
+                        ),
                     ),
             );
 
@@ -3526,17 +3667,11 @@ impl Workspace {
                     })
                     .text_color(theme::text())
             })
-            .child(
-                div()
-                    .w(px(3.))
-                    .h(px(15.))
-                    .rounded_full()
-                    .bg(if selected {
-                        theme::accent()
-                    } else {
-                        rgba(0x00000000).into()
-                    }),
-            )
+            .child(div().w(px(3.)).h(px(15.)).rounded_full().bg(if selected {
+                theme::accent()
+            } else {
+                rgba(0x00000000).into()
+            }))
             .child(
                 div()
                     .w_4()
@@ -3593,10 +3728,34 @@ impl Workspace {
                     .text_color(theme::muted())
                     .child(tr(lang, "nav.workspace").to_owned()),
             )
-            .child(self.nav("nav-hosts", tr(lang, "nav.hosts").to_owned(), AppIcon::Server, Page::Hosts, cx))
-            .child(self.nav("nav-keys", tr(lang, "nav.keys").to_owned(), AppIcon::KeyRound, Page::Keys, cx))
-            .child(self.nav("nav-snippets", tr(lang, "nav.snippets").to_owned(), AppIcon::Zap, Page::Snippets, cx))
-            .child(self.nav("nav-forwards", tr(lang, "nav.tunnels").to_owned(), AppIcon::Network, Page::Forwards, cx))
+            .child(self.nav(
+                "nav-hosts",
+                tr(lang, "nav.hosts").to_owned(),
+                AppIcon::Server,
+                Page::Hosts,
+                cx,
+            ))
+            .child(self.nav(
+                "nav-keys",
+                tr(lang, "nav.keys").to_owned(),
+                AppIcon::KeyRound,
+                Page::Keys,
+                cx,
+            ))
+            .child(self.nav(
+                "nav-snippets",
+                tr(lang, "nav.snippets").to_owned(),
+                AppIcon::Zap,
+                Page::Snippets,
+                cx,
+            ))
+            .child(self.nav(
+                "nav-forwards",
+                tr(lang, "nav.tunnels").to_owned(),
+                AppIcon::Network,
+                Page::Forwards,
+                cx,
+            ))
             .child(div().h(px(1.)).mx_2().my_2().bg(theme::subtle_border()))
             .child(
                 div()
@@ -3684,13 +3843,15 @@ impl Workspace {
                                         tr(lang, "common.cancel").to_owned(),
                                     )
                                     .h(px(24.))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.new_group_open = false;
-                                        this.new_group_error.clear();
-                                        this.new_group_input
-                                            .update(cx, |s, cx| s.set_value("", window, cx));
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.new_group_open = false;
+                                            this.new_group_error.clear();
+                                            this.new_group_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
                                     compact_primary_button(
@@ -3699,9 +3860,11 @@ impl Workspace {
                                         tr(lang, "group.create").to_owned(),
                                     )
                                     .h(px(24.))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_sidebar_new_group(window, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.submit_sidebar_new_group(window, cx);
+                                        },
+                                    )),
                                 ),
                         ),
                 )
@@ -3719,8 +3882,8 @@ impl Workspace {
                         let group_value = group.clone();
                         let display = display_group_name(lang, group).into_owned();
                         let count = self.data.hosts.iter().filter(|h| h.group == *group).count();
-                        let active = self.page == Page::Hosts
-                            && self.group_filter.as_ref() == Some(group);
+                        let active =
+                            self.page == Page::Hosts && self.group_filter.as_ref() == Some(group);
                         div()
                             .id(("group", index))
                             .h(px(32.))
@@ -3754,17 +3917,11 @@ impl Workspace {
                                 })
                                 .text_color(theme::text())
                             })
-                            .child(
-                                div()
-                                    .w(px(3.))
-                                    .h(px(14.))
-                                    .rounded_full()
-                                    .bg(if active {
-                                        theme::accent()
-                                    } else {
-                                        rgba(0x00000000).into()
-                                    }),
-                            )
+                            .child(div().w(px(3.)).h(px(14.)).rounded_full().bg(if active {
+                                theme::accent()
+                            } else {
+                                rgba(0x00000000).into()
+                            }))
                             .child(
                                 div()
                                     .text_color(if active {
@@ -4081,7 +4238,13 @@ impl Workspace {
                     .pl_3()
                     .pr_2()
                     .child(workspace_switcher)
-                    .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(theme::border()))
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h(px(16.))
+                            .flex_shrink_0()
+                            .bg(theme::border()),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -4273,36 +4436,42 @@ impl Workspace {
             .border_color(theme::border())
             .child(interactive_bar)
             .when(show_window_controls, |bar| {
-                bar.child(div().w(px(1.)).h(px(18.)).flex_shrink_0().bg(theme::border()))
-                    .child(
-                        div()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(window_control_btn(
-                                "win-minimize",
-                                AppIcon::WindowMinimize,
-                                WindowControlArea::Min,
-                                false,
-                            ))
-                            .child(window_control_btn(
-                                "win-maximize",
-                                if is_maximized {
-                                    AppIcon::WindowRestore
-                                } else {
-                                    AppIcon::WindowMaximize
-                                },
-                                WindowControlArea::Max,
-                                false,
-                            ))
-                            .child(window_control_btn(
-                                "win-close",
-                                AppIcon::WindowClose,
-                                WindowControlArea::Close,
-                                true,
-                            )),
-                    )
+                bar.child(
+                    div()
+                        .w(px(1.))
+                        .h(px(18.))
+                        .flex_shrink_0()
+                        .bg(theme::border()),
+                )
+                .child(
+                    div()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(window_control_btn(
+                            "win-minimize",
+                            AppIcon::WindowMinimize,
+                            WindowControlArea::Min,
+                            false,
+                        ))
+                        .child(window_control_btn(
+                            "win-maximize",
+                            if is_maximized {
+                                AppIcon::WindowRestore
+                            } else {
+                                AppIcon::WindowMaximize
+                            },
+                            WindowControlArea::Max,
+                            false,
+                        ))
+                        .child(window_control_btn(
+                            "win-close",
+                            AppIcon::WindowClose,
+                            WindowControlArea::Close,
+                            true,
+                        )),
+                )
             })
     }
 
@@ -4358,35 +4527,37 @@ impl Workspace {
                                     .border_color(theme::red())
                                     .text_color(theme::red())
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let lang = this.lang();
-                                let log_dir = this.default_log_dir();
-                                if let Some(active) =
-                                    this.active_session.and_then(|i| this.sessions.get(i))
-                                {
-                                    let res = active.terminal.update(cx, |view, _| {
-                                        if view.is_recording() {
-                                            view.stop_recording()
-                                        } else {
-                                            let _ = std::fs::create_dir_all(&log_dir);
-                                            let path = log_dir
-                                                .join(make_session_log_filename(&tab_label));
-                                            view.start_recording(path)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    let lang = this.lang();
+                                    let log_dir = this.default_log_dir();
+                                    if let Some(active) =
+                                        this.active_session.and_then(|i| this.sessions.get(i))
+                                    {
+                                        let res = active.terminal.update(cx, |view, _| {
+                                            if view.is_recording() {
+                                                view.stop_recording()
+                                            } else {
+                                                let _ = std::fs::create_dir_all(&log_dir);
+                                                let path = log_dir
+                                                    .join(make_session_log_filename(&tab_label));
+                                                view.start_recording(path)
+                                            }
+                                        });
+                                        if let Err(err) = res {
+                                            this.message(
+                                                format!(
+                                                    "{}: {err:#}",
+                                                    tr(lang, "terminal.recording_error")
+                                                ),
+                                                true,
+                                                cx,
+                                            );
                                         }
-                                    });
-                                    if let Err(err) = res {
-                                        this.message(
-                                            format!(
-                                                "{}: {err:#}",
-                                                tr(lang, "terminal.recording_error")
-                                            ),
-                                            true,
-                                            cx,
-                                        );
+                                        cx.notify();
                                     }
-                                    cx.notify();
-                                }
-                            })),
+                                },
+                            )),
                         )
                         .child(
                             compact_icon_button(
@@ -4473,11 +4644,7 @@ impl Workspace {
                                         .find(|i| Some(*i) != this.active_session)
                                 };
                                 if this.split_session.is_none() && this.sessions.len() < 2 {
-                                    this.message(
-                                        tr(lang, "terminal.split_need_two"),
-                                        false,
-                                        cx,
-                                    );
+                                    this.message(tr(lang, "terminal.split_need_two"), false, cx);
                                 }
                                 this.sync_terminal_visibility(cx);
                                 cx.notify();
@@ -4504,7 +4671,11 @@ impl Workspace {
                                     .gap_1()
                                     .text_xs()
                                     .text_color(theme::muted())
-                                    .child(div().text_color(theme::accent()).child(icon(AppIcon::Zap, 12.)))
+                                    .child(
+                                        div()
+                                            .text_color(theme::accent())
+                                            .child(icon(AppIcon::Zap, 12.)),
+                                    )
                                     .child(format!("{}:", tr(lang, "snippet.title"))),
                             )
                             .children(self.data.snippets.iter().enumerate().map(|(idx, snip)| {
@@ -4585,16 +4756,23 @@ impl Workspace {
                                 cx.notify();
                             })),
                         )
-                        .child(div().flex_1().min_w_0().child(Input::new(&self.terminal_cmd_input)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.terminal_cmd_input)),
+                        )
                         .child(
                             primary_icon_button(
                                 "send-bottom-cmd",
                                 AppIcon::Send,
                                 tr(lang, "ai.send").to_owned(),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.send_terminal_command_input(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.send_terminal_command_input(window, cx);
+                                },
+                            )),
                         ),
                 );
         }
@@ -4715,10 +4893,12 @@ impl Workspace {
                                     AppIcon::Close,
                                     tr(lang, "common.cancel").to_owned(),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirmation = None;
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.confirmation = None;
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
                                 primary_icon_button(
@@ -4727,9 +4907,9 @@ impl Workspace {
                                     tr(lang, "common.confirm").to_owned(),
                                 )
                                 .when(dangerous, |b| b.bg(theme::red()).border_color(theme::red()))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.confirm_action(window, cx)
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| this.confirm_action(window, cx),
+                                )),
                             ),
                     ),
             )
@@ -4819,9 +4999,11 @@ impl Render for Workspace {
                                         AppIcon::RefreshCw,
                                         tr(lang, "conflict.reload").to_owned(),
                                     )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reload_from_disk(window, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.reload_from_disk(window, cx);
+                                        },
+                                    )),
                                 )
                                 .child(
                                     compact_primary_button(
@@ -4829,19 +5011,22 @@ impl Render for Workspace {
                                         AppIcon::Check,
                                         tr(lang, "conflict.merge").to_owned(),
                                     )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.merge_and_save(window, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.merge_and_save(window, cx);
+                                        },
+                                    )),
                                 )
                         })
                         .child(
-                            square_icon_button("dismiss-notice", AppIcon::Close, 26.)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                            square_icon_button("dismiss-notice", AppIcon::Close, 26.).on_click(
+                                cx.listener(|this, _, _, cx| {
                                     this.notice.clear();
                                     this.notice_error = false;
                                     this.notice_expires_at = None;
                                     cx.notify();
-                                })),
+                                }),
+                            ),
                         ),
                 )
             })
@@ -5195,10 +5380,7 @@ mod tests {
             &mut stale_b,
         );
         assert!(matches!(merge_result, MergeOutcome::MergeConflict(_)));
-        assert_eq!(
-            pending_b.as_ref().unwrap().hosts[0].address,
-            "10.0.0.30"
-        );
+        assert_eq!(pending_b.as_ref().unwrap().hosts[0].address, "10.0.0.30");
         assert!(matches!(
             persist_workspace(&mut store_b, &data_b, &mut base_b, &mut pending_b, stale_b),
             PersistOutcome::Conflict(_)
