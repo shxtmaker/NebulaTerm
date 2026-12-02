@@ -115,7 +115,9 @@ fn drain_job(client: &AiClient) -> (String, Option<bool>, Vec<AiEvent>) {
 fn cancelling_during_delayed_probe_aborts_startup_with_zero_prompt_bytes() {
     let dir = TempDir::new("probe-cancel");
     let record_file = dir.path().join("recorded_bytes.txt");
-    let fixture = copy_fixture_with_cfg(dir.path(), Some(500), Some(&record_file));
+    // 探测延迟设为 4000ms，断言取消耗时 < 3000ms：既严格证明提前中断了慢探测，
+    // 又为 Windows CI 虚拟机首次启动临时副本 .exe（Defender 扫描）预留充足余量。
+    let fixture = copy_fixture_with_cfg(dir.path(), Some(4_000), Some(&record_file));
     let client = QoderClient::new(fixture, dir.path().join("isolation"));
     let cancel = Arc::new(AtomicBool::new(false));
     let trigger = cancel.clone();
@@ -138,7 +140,7 @@ fn cancelling_during_delayed_probe_aborts_startup_with_zero_prompt_bytes() {
         "unexpected error: {error}"
     );
     assert!(
-        start.elapsed() < Duration::from_millis(850),
+        start.elapsed() < Duration::from_millis(3_000),
         "cancellation took too long: {:?}",
         start.elapsed()
     );

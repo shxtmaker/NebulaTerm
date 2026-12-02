@@ -260,6 +260,19 @@ impl JumpProxySetup {
             let resolved = resolve_identity_file(identity)?;
             env_vars.push((OsString::from(ENV_JUMP_IDENTITY), resolved.into_os_string()));
         }
+        #[cfg(unix)]
+        {
+            // OpenSSH 通过本地 SHELL 执行 ProxyCommand（`shell -c ...`）。
+            // 在系统服务账号（如 `/usr/sbin/nologin`）或非 POSIX 登录 Shell（如 fish/csh）环境下，
+            // 显式指定 POSIX `/bin/sh` 防止跳板 ProxyCommand 因 nologin 退出或语法不兼容而中断；
+            // 该变量仅作用于本地 ssh 客户端，不影响远端登录 Shell。
+            let posix_sh = if Path::new("/bin/sh").is_file() {
+                "/bin/sh"
+            } else {
+                "/usr/bin/sh"
+            };
+            env_vars.push((OsString::from("SHELL"), OsString::from(posix_sh)));
+        }
         Ok(Some(Self {
             proxy_command_option,
             env_vars,
@@ -365,5 +378,32 @@ mod tests {
         assert!(validate_jump_target("127.0.0.1:0").is_err());
         assert!(validate_jump_target("-oProxyCommand=evil:22").is_err());
         assert!(validate_jump_target("host;id:22").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jump_proxy_setup_pins_posix_shell_for_openssh_proxy_command() {
+        askpass::enable_self_helper();
+        let host = Host {
+            id: "h-jump".into(),
+            label: "Jump Target".into(),
+            address: "127.0.0.1".into(),
+            port: 2222,
+            username: "ops".into(),
+            jump_host: Some("bastion@127.0.0.1:2200".into()),
+            ..Host::default()
+        };
+        let setup = JumpProxySetup::prepare(&host, Mode::Terminal, &SshOptions::default(), true)
+            .unwrap()
+            .expect("askpass + jump_host must prepare JumpProxySetup");
+        let shell_env = setup
+            .env_vars
+            .iter()
+            .find(|(k, _)| k == "SHELL")
+            .map(|(_, v)| v.to_string_lossy().into_owned());
+        assert!(
+            matches!(shell_env.as_deref(), Some("/bin/sh") | Some("/usr/bin/sh")),
+            "expected POSIX sh for OpenSSH ProxyCommand, got {shell_env:?}"
+        );
     }
 }
