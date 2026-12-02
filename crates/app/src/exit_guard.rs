@@ -85,16 +85,35 @@ enum CoordinatorState {
     Proceeding,
 }
 
+/// 退出保护流程期间分配给各个受管窗口的遮罩/交互状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitWindowOverlay {
+    /// 主确认/保存窗口（展示退出确认弹窗或保存进度）。
+    PrimaryPrompt {
+        is_single_window: bool,
+        is_update_install: bool,
+        saving: bool,
+    },
+    /// 其余待关闭窗口：只读冻结遮罩，拦截输入并可跳转聚焦主提示窗口。
+    FrozenWaiting {
+        primary_window_id: u64,
+        is_update_install: bool,
+        saving: bool,
+    },
+}
+
 /// 跨窗口/托盘/更新安装前统一退出协调状态机。
 #[derive(Debug, Clone)]
 pub struct ExitCoordinator {
     state: CoordinatorState,
+    discard_confirmed: bool,
 }
 
 impl Default for ExitCoordinator {
     fn default() -> Self {
         Self {
             state: CoordinatorState::Idle,
+            discard_confirmed: false,
         }
     }
 }
@@ -125,14 +144,6 @@ impl ExitCoordinator {
         !matches!(self.state, CoordinatorState::Idle)
     }
 
-    pub fn prompt_target(&self) -> Option<ExitTarget> {
-        match &self.state {
-            CoordinatorState::AwaitingChoice { target, .. } => Some(*target),
-            CoordinatorState::Saving { target, .. } => Some(*target),
-            _ => None,
-        }
-    }
-
     pub fn prompt_window_id(&self) -> Option<u64> {
         match &self.state {
             CoordinatorState::AwaitingChoice {
@@ -147,6 +158,95 @@ impl ExitCoordinator {
 
     pub fn reset(&mut self) {
         self.state = CoordinatorState::Idle;
+        self.discard_confirmed = false;
+    }
+
+    /// 返回给定受管窗口在当前退出保护周期内应当展示的遮罩状态：
+    /// - `AllWindows` 进入 `AwaitingChoice`/`Saving` 后，主提示/保存窗口展示操作弹窗，其余所有窗口显示只读冻结遮罩；
+    /// - `SingleWindow` 仅锁定目标窗口自身；
+    /// - `Idle`/`Proceeding` 解除全部遮罩。
+    pub fn window_overlay(&self, window_id: u64) -> Option<ExitWindowOverlay> {
+        let (target, primary_window_id, saving) = match &self.state {
+            CoordinatorState::AwaitingChoice {
+                target,
+                prompt_window_id,
+                ..
+            } => (*target, *prompt_window_id, false),
+            CoordinatorState::Saving {
+                target,
+                current_window_id,
+                ..
+            } => (*target, *current_window_id, true),
+            CoordinatorState::Idle | CoordinatorState::Proceeding => return None,
+        };
+        match target {
+            ExitTarget::SingleWindow {
+                window_id: target_id,
+            } => (window_id == target_id).then_some(ExitWindowOverlay::PrimaryPrompt {
+                is_single_window: true,
+                is_update_install: false,
+                saving,
+            }),
+            ExitTarget::AllWindows { trigger } => {
+                let is_update_install = trigger == ExitTrigger::UpdateInstall;
+                if window_id == primary_window_id {
+                    Some(ExitWindowOverlay::PrimaryPrompt {
+                        is_single_window: false,
+                        is_update_install,
+                        saving,
+                    })
+                } else {
+                    Some(ExitWindowOverlay::FrozenWaiting {
+                        primary_window_id,
+                        is_update_install,
+                        saving,
+                    })
+                }
+            }
+        }
+    }
+
+    /// 队列清空准备放行前的全窗口脏态终检：
+    /// - 若用户显式选择了 `DiscardAndProceed`，直接放行；
+    /// - 否则重扫目标范围内的全部脏/保存中编辑器；一旦发现新增未保存修改，立即中止本次放行并回退至 `AwaitingChoice`。
+    pub fn try_finalize(
+        &mut self,
+        target: ExitTarget,
+        fresh_dirty: Vec<DirtyEditorRef>,
+    ) -> ExitDecision {
+        if self.discard_confirmed {
+            self.discard_confirmed = false;
+            return ExitDecision::Proceed;
+        }
+        let scoped_dirty: Vec<DirtyEditorRef> = match target {
+            ExitTarget::SingleWindow { window_id } => fresh_dirty
+                .into_iter()
+                .filter(|d| d.window_id == window_id)
+                .collect(),
+            ExitTarget::AllWindows { .. } => fresh_dirty,
+        };
+        if scoped_dirty.is_empty() {
+            return ExitDecision::Proceed;
+        }
+        let primary = scoped_dirty
+            .iter()
+            .find(|editor| !editor.was_hidden)
+            .cloned()
+            .unwrap_or_else(|| scoped_dirty[0].clone());
+        let prompt_window_id = primary.window_id;
+        let restore_hidden = primary.was_hidden;
+        let dirty_count = scoped_dirty.len();
+        self.state = CoordinatorState::AwaitingChoice {
+            target,
+            prompt_window_id,
+            dirty_windows: scoped_dirty,
+        };
+        ExitDecision::PromptUser {
+            prompt_window_id,
+            restore_hidden,
+            dirty_count,
+            primary_editor: primary,
+        }
     }
 
     pub fn begin_single_window_close(
@@ -184,6 +284,7 @@ impl ExitCoordinator {
         };
         let restore_hidden = editor.was_hidden;
         let primary = editor.clone();
+        self.discard_confirmed = false;
         self.state = CoordinatorState::AwaitingChoice {
             target: ExitTarget::SingleWindow { window_id },
             prompt_window_id: window_id,
@@ -228,6 +329,7 @@ impl ExitCoordinator {
             return ExitDecision::Busy;
         }
         if dirty_editors.is_empty() {
+            self.discard_confirmed = false;
             self.state = CoordinatorState::Proceeding;
             return ExitDecision::Proceed;
         }
@@ -240,6 +342,7 @@ impl ExitCoordinator {
         let prompt_window_id = primary.window_id;
         let restore_hidden = primary.was_hidden;
         let dirty_count = dirty_editors.len();
+        self.discard_confirmed = false;
         self.state = CoordinatorState::AwaitingChoice {
             target: ExitTarget::AllWindows { trigger },
             prompt_window_id,
@@ -266,6 +369,7 @@ impl ExitCoordinator {
         };
         match choice {
             ExitChoice::Cancel => {
+                self.discard_confirmed = false;
                 self.state = CoordinatorState::Idle;
                 Some(ExitStep::Aborted {
                     focus_window_id: None,
@@ -273,6 +377,7 @@ impl ExitCoordinator {
                 })
             }
             ExitChoice::DiscardAndProceed => {
+                self.discard_confirmed = true;
                 self.state = match target {
                     ExitTarget::AllWindows { .. } => CoordinatorState::Proceeding,
                     ExitTarget::SingleWindow { .. } => CoordinatorState::Idle,
@@ -280,6 +385,7 @@ impl ExitCoordinator {
                 Some(ExitStep::Proceed(target))
             }
             ExitChoice::SaveAndProceed => {
+                self.discard_confirmed = false;
                 if dirty_windows.is_empty() {
                     self.state = match target {
                         ExitTarget::AllWindows { .. } => CoordinatorState::Proceeding,
@@ -551,6 +657,154 @@ mod tests {
             Some(ExitStep::Proceed(ExitTarget::AllWindows {
                 trigger: ExitTrigger::UpdateInstall
             }))
+        );
+        assert!(coord.is_proceeding());
+    }
+
+    #[test]
+    fn m07_global_exit_freezes_secondary_windows_and_cancel_releases_all() {
+        let mut coord = ExitCoordinator::default();
+
+        // 单窗口关闭仅锁定目标窗口，不冻结其他窗口
+        let _ = coord.begin_single_window_close(1, Some(dirty(1, false, "a.conf")));
+        assert_eq!(
+            coord.window_overlay(1),
+            Some(ExitWindowOverlay::PrimaryPrompt {
+                is_single_window: true,
+                is_update_install: false,
+                saving: false,
+            })
+        );
+        assert_eq!(coord.window_overlay(2), None);
+        let _ = coord.handle_choice(ExitChoice::Cancel);
+        assert_eq!(coord.window_overlay(1), None);
+
+        // 全局退出（AllWindows）：主确认窗口展示弹窗，其余窗口全部收到只读冻结遮罩
+        let _ = coord.begin_app_exit(ExitTrigger::TrayQuit, vec![dirty(1, false, "a.conf")]);
+        assert_eq!(
+            coord.window_overlay(1),
+            Some(ExitWindowOverlay::PrimaryPrompt {
+                is_single_window: false,
+                is_update_install: false,
+                saving: false,
+            })
+        );
+        assert_eq!(
+            coord.window_overlay(2),
+            Some(ExitWindowOverlay::FrozenWaiting {
+                primary_window_id: 1,
+                is_update_install: false,
+                saving: false,
+            })
+        );
+
+        // 进入 Saving 阶段，窗口 2 依然保持只读冻结遮罩且标记 saving = true
+        let _ = coord.handle_choice(ExitChoice::SaveAndProceed);
+        assert_eq!(
+            coord.window_overlay(1),
+            Some(ExitWindowOverlay::PrimaryPrompt {
+                is_single_window: false,
+                is_update_install: false,
+                saving: true,
+            })
+        );
+        assert_eq!(
+            coord.window_overlay(2),
+            Some(ExitWindowOverlay::FrozenWaiting {
+                primary_window_id: 1,
+                is_update_install: false,
+                saving: true,
+            })
+        );
+
+        // 保存失败中止后，全窗口遮罩统一解除
+        let _ = coord.on_save_finished(1, Err("disk full".into()));
+        assert_eq!(coord.window_overlay(1), None);
+        assert_eq!(coord.window_overlay(2), None);
+    }
+
+    #[test]
+    fn m07_final_rescan_intercepts_new_dirty_edits_and_allows_exit_after_second_save() {
+        let mut coord = ExitCoordinator::default();
+        let target = ExitTarget::AllWindows {
+            trigger: ExitTrigger::TrayQuit,
+        };
+
+        // 窗口 1 有未保存改动，触发“保存并退出”
+        let _ = coord.begin_app_exit(ExitTrigger::TrayQuit, vec![dirty(1, false, "a.conf")]);
+        assert_eq!(
+            coord.handle_choice(ExitChoice::SaveAndProceed),
+            Some(ExitStep::SaveWindow {
+                window_id: 1,
+                restore_hidden: false,
+            })
+        );
+        assert_eq!(
+            coord.on_save_finished(1, Ok(())),
+            Some(ExitStep::Proceed(target))
+        );
+
+        // 终检重扫发现窗口 2 在期间新增了脏改动（或窗口 1 在保存途中继续输入）：必须拦截退出并回退至 AwaitingChoice
+        let intercepted = coord.try_finalize(target, vec![dirty(2, false, "late-edit.conf")]);
+        assert_eq!(
+            intercepted,
+            ExitDecision::PromptUser {
+                prompt_window_id: 2,
+                restore_hidden: false,
+                dirty_count: 1,
+                primary_editor: dirty(2, false, "late-edit.conf"),
+            }
+        );
+        assert!(!coord.is_proceeding());
+        assert_eq!(
+            coord.window_overlay(1),
+            Some(ExitWindowOverlay::FrozenWaiting {
+                primary_window_id: 2,
+                is_update_install: false,
+                saving: false,
+            })
+        );
+
+        // 再次选择“保存并退出”，保存窗口 2 后终检重扫无脏编辑 -> 正常放行退出
+        assert_eq!(
+            coord.handle_choice(ExitChoice::SaveAndProceed),
+            Some(ExitStep::SaveWindow {
+                window_id: 2,
+                restore_hidden: false,
+            })
+        );
+        assert_eq!(
+            coord.on_save_finished(2, Ok(())),
+            Some(ExitStep::Proceed(target))
+        );
+        assert_eq!(
+            coord.try_finalize(target, Vec::new()),
+            ExitDecision::Proceed
+        );
+        assert!(coord.is_proceeding());
+    }
+
+    #[test]
+    fn m07_discard_and_proceed_skips_final_rescan_cleanly() {
+        let mut coord = ExitCoordinator::default();
+        let target = ExitTarget::AllWindows {
+            trigger: ExitTrigger::UpdateInstall,
+        };
+        let _ = coord.begin_app_exit(
+            ExitTrigger::UpdateInstall,
+            vec![dirty(1, false, "a.conf"), dirty(2, false, "b.conf")],
+        );
+        assert_eq!(
+            coord.handle_choice(ExitChoice::DiscardAndProceed),
+            Some(ExitStep::Proceed(target))
+        );
+        // 放弃更改并退出必须跳过终检直接放行
+        assert_eq!(
+            coord.try_finalize(
+                target,
+                vec![dirty(1, false, "a.conf"), dirty(2, false, "b.conf")]
+            ),
+            ExitDecision::Proceed
         );
         assert!(coord.is_proceeding());
     }

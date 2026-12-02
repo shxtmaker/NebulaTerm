@@ -854,7 +854,7 @@ fn real_sftp_cancelled_overwrite_upload_preserves_target_and_cleans_temp() -> Re
 
 #[test]
 #[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
-fn real_sftp_write_text_file_failure_and_rollback_preserve_remote_target() -> Result<()> {
+fn real_sftp_write_text_file_stall_preserves_remote_target() -> Result<()> {
     run_case(|context| {
         context.trust("server_key.pub")?;
         let stall_dir = context.root.join("sftp/stall-upload");
@@ -862,17 +862,19 @@ fn real_sftp_write_text_file_failure_and_rollback_preserve_remote_target() -> Re
         let remote_cfg = stall_dir.join("app.conf");
         let original = "port=8080\nmode=production\n";
         fs::write(&remote_cfg, original)?;
-        let large_update = "new_line=1\n".repeat(16_384);
-
-        context.phase("stalled write_text_file preserves original remote file and cleans temp");
         let client = context.client().with_timeouts(
             Duration::from_secs(5),
             Duration::from_millis(1200),
             Duration::from_secs(15),
         );
+
+        // 1) 超大载荷（>1 MiB）：在 OpenSSH 10.2 默认 256 KiB 写缓冲下依然稳定触发多包停滞。
+        context
+            .phase("stalled multi-chunk write_text_file preserves remote target and cleans temp");
+        let large_update = "new_line=1\n".repeat(131_072);
         let err = client
             .write_text_file("/stall-upload/app.conf", &large_update)
-            .expect_err("stalled remote editor save must fail");
+            .expect_err("stalled multi-chunk remote editor save must fail");
         ensure!(
             format!("{err:#}").contains("stalled"),
             "expected stall error, got: {err:#}"
@@ -880,6 +882,27 @@ fn real_sftp_write_text_file_failure_and_rollback_preserve_remote_target() -> Re
         ensure!(fs::read_to_string(&remote_cfg)? == original);
         ensure!(temp_transfer_files(&stall_dir)?.is_empty());
 
+        // 2) 小载荷（单包即可写完）：验证 fixture close() 停滞兜底，彻底与客户端写缓冲区解耦。
+        context.phase("stalled single-packet write_text_file also fails via close stall");
+        let err = client
+            .write_text_file("/stall-upload/app.conf", "small_update=1\n")
+            .expect_err("stalled single-packet remote editor save must fail");
+        ensure!(
+            format!("{err:#}").contains("stalled"),
+            "expected stall error on single-packet write, got: {err:#}"
+        );
+        ensure!(fs::read_to_string(&remote_cfg)? == original);
+        ensure!(temp_transfer_files(&stall_dir)?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_sftp_write_text_file_commit_failure_rolls_back_remote_target() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+        let original = "port=8080\nmode=production\n";
         context.phase("backup-swap commit failure rolls back original remote file cleanly");
         let fail_dir = context.root.join("sftp/fail-commit");
         fs::create_dir_all(&fail_dir)?;
@@ -899,7 +922,16 @@ fn real_sftp_write_text_file_failure_and_rollback_preserve_remote_target() -> Re
             "leftover temp/bak files after rollback: {:?}",
             temp_transfer_files(&fail_dir)?
         );
+        Ok(())
+    })
+}
 
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_sftp_write_text_file_updates_existing_remote_target() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+        let original = "port=8080\nmode=production\n";
         context.phase("normal write_text_file updates existing remote file cleanly");
         let normal_cfg = context.root.join("sftp/editor-save.txt");
         fs::write(&normal_cfg, original)?;
@@ -908,6 +940,99 @@ fn real_sftp_write_text_file_failure_and_rollback_preserve_remote_target() -> Re
             .write_text_file("/editor-save.txt", "saved=ok\n")?;
         ensure!(fs::read_to_string(&normal_cfg)? == "saved=ok\n");
         ensure!(temp_transfer_files(&context.root.join("sftp"))?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_sftp_recursive_upload_mid_batch_commit_failure_rolls_back_earlier_files() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+
+        // 场景 1：可列举父目录路径（all_listed == true），混合既有文件、新文件、失败文件、未触达既有文件
+        context.phase("all_listed mid-batch commit failure rolls back promoted and new files");
+        let remote_batch = context.root.join("sftp/batch-rollback");
+        fs::create_dir_all(&remote_batch)?;
+        fs::write(remote_batch.join("a.txt"), b"OLD-A")?;
+        fs::write(remote_batch.join("fail-commit-c.txt"), b"OLD-C")?;
+        fs::write(remote_batch.join("z-untouched.txt"), b"OLD-Z")?;
+
+        let local_batch = context.root.join("batch-rollback");
+        fs::create_dir_all(&local_batch)?;
+        fs::write(local_batch.join("a.txt"), b"NEW-A")?;
+        fs::write(local_batch.join("b-new.txt"), b"NEW-ONLY")?;
+        fs::write(local_batch.join("fail-commit-c.txt"), b"NEW-C")?;
+        fs::write(local_batch.join("z-untouched.txt"), b"NEW-Z")?;
+
+        let err = context
+            .client()
+            .upload_dir_into(&local_batch, "/")
+            .expect_err("mid-batch commit failure must fail upload_dir_into");
+        ensure!(!format!("{err:#}").is_empty());
+        ensure!(
+            fs::read(remote_batch.join("a.txt"))? == b"OLD-A",
+            "earlier promoted existing file a.txt must be rolled back to OLD-A"
+        );
+        ensure!(
+            !remote_batch.join("b-new.txt").exists(),
+            "earlier promoted new file b-new.txt must be removed on rollback"
+        );
+        ensure!(
+            fs::read(remote_batch.join("fail-commit-c.txt"))? == b"OLD-C",
+            "failed commit target fail-commit-c.txt must be restored to OLD-C"
+        );
+        ensure!(
+            fs::read(remote_batch.join("z-untouched.txt"))? == b"OLD-Z",
+            "untouched existing file z-untouched.txt must remain OLD-Z"
+        );
+        ensure!(
+            temp_transfer_files(&remote_batch)?.is_empty(),
+            "leftover temp/bak files after batch rollback: {:?}",
+            temp_transfer_files(&remote_batch)?
+        );
+
+        // 场景 2：不可列举父目录兜底路径（!all_listed，使用 fixture 的 denied-directory）
+        context.phase("non-listable directory fallback path also rolls back cleanly");
+        let remote_denied = context.root.join("sftp/denied-directory");
+        fs::create_dir_all(&remote_denied)?;
+        fs::write(remote_denied.join("a.txt"), b"OLD-DENIED-A")?;
+        fs::write(remote_denied.join("fail-commit-c.txt"), b"OLD-DENIED-C")?;
+        fs::write(remote_denied.join("z-untouched.txt"), b"OLD-DENIED-Z")?;
+
+        let local_denied = context.root.join("denied-directory");
+        fs::create_dir_all(&local_denied)?;
+        fs::write(local_denied.join("a.txt"), b"NEW-DENIED-A")?;
+        fs::write(local_denied.join("b-new.txt"), b"NEW-DENIED-ONLY")?;
+        fs::write(local_denied.join("fail-commit-c.txt"), b"NEW-DENIED-C")?;
+        fs::write(local_denied.join("z-untouched.txt"), b"NEW-DENIED-Z")?;
+
+        let err = context
+            .client()
+            .upload_dir_into(&local_denied, "/")
+            .expect_err("mid-batch commit failure in non-listable dir must fail");
+        ensure!(!format!("{err:#}").is_empty());
+        ensure!(
+            fs::read(remote_denied.join("a.txt"))? == b"OLD-DENIED-A",
+            "fallback path must roll back earlier promoted a.txt"
+        );
+        ensure!(
+            !remote_denied.join("b-new.txt").exists(),
+            "fallback path must delete earlier promoted new file b-new.txt"
+        );
+        ensure!(
+            fs::read(remote_denied.join("fail-commit-c.txt"))? == b"OLD-DENIED-C",
+            "fallback path must restore fail-commit-c.txt"
+        );
+        ensure!(
+            fs::read(remote_denied.join("z-untouched.txt"))? == b"OLD-DENIED-Z",
+            "fallback path must preserve z-untouched.txt"
+        );
+        ensure!(
+            temp_transfer_files(&remote_denied)?.is_empty(),
+            "leftover temp/bak files in denied-directory: {:?}",
+            temp_transfer_files(&remote_denied)?
+        );
         Ok(())
     })
 }

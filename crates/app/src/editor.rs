@@ -24,6 +24,7 @@ pub struct RemoteFileEditor {
     pub saved_content: String,
     pub byte_size: usize,
     pub line_ending: &'static str,
+    pub loaded_ok: bool,
     pub loading: bool,
     pub saving: bool,
     pub pending_confirm: Option<PendingEditorAction>,
@@ -35,7 +36,22 @@ pub struct RemoteFileEditor {
 
 impl RemoteFileEditor {
     pub fn is_dirty(&self, cx: &App) -> bool {
-        !self.loading && self.content.read(cx).value().as_ref() != self.saved_content
+        editor_is_dirty(
+            self.loaded_ok,
+            self.loading,
+            self.content.read(cx).value().as_ref(),
+            &self.saved_content,
+        )
+    }
+
+    pub fn can_save(&self, cx: &App) -> bool {
+        editor_can_save(
+            self.loaded_ok,
+            self.loading,
+            self.saving,
+            self.content.read(cx).value().as_ref(),
+            &self.saved_content,
+        )
     }
 
     pub fn has_unsaved_or_saving(&self, cx: &App) -> bool {
@@ -43,12 +59,65 @@ impl RemoteFileEditor {
     }
 
     pub fn line_count(&self, cx: &App) -> usize {
+        if !self.loaded_ok {
+            return 0;
+        }
         let text = self.content.read(cx).value();
         if text.is_empty() {
             1
         } else {
             text.as_ref().lines().count().max(1)
         }
+    }
+}
+
+pub(crate) fn editor_is_dirty(
+    loaded_ok: bool,
+    loading: bool,
+    current_text: &str,
+    saved_content: &str,
+) -> bool {
+    loaded_ok && !loading && current_text != saved_content
+}
+
+pub(crate) fn editor_can_save(
+    loaded_ok: bool,
+    loading: bool,
+    saving: bool,
+    current_text: &str,
+    saved_content: &str,
+) -> bool {
+    loaded_ok
+        && !loading
+        && !saving
+        && editor_is_dirty(loaded_ok, loading, current_text, saved_content)
+}
+
+pub(crate) fn editor_shows_load_error(loaded_ok: bool, loading: bool) -> bool {
+    !loaded_ok && !loading
+}
+
+/// 远程文件读取完成后的纯状态迁移：
+/// - 成功时置 `loaded_ok = true`、更新已保存快照并返回 `true`（调用方应刷新编辑器文本缓冲）；
+/// - 失败时保持既有 `loaded_ok` 与快照不变并返回 `false`（首次失败维持禁用保存，已载入后二次刷新失败不丢稿）。
+pub(crate) fn apply_editor_load_result(
+    loaded_ok: &mut bool,
+    loading: &mut bool,
+    saved_content: &mut String,
+    byte_size: &mut usize,
+    line_ending: &mut &'static str,
+    result: Result<&str, ()>,
+) -> bool {
+    *loading = false;
+    if let Ok(text) = result {
+        *loaded_ok = true;
+        *byte_size = text.len();
+        *line_ending = detect_line_ending(text);
+        saved_content.clear();
+        saved_content.push_str(text);
+        true
+    } else {
+        false
     }
 }
 
@@ -140,6 +209,7 @@ impl Workspace {
             saved_content: String::new(),
             byte_size: 0,
             line_ending: "LF",
+            loaded_ok: false,
             loading: true,
             saving: false,
             pending_confirm: None,
@@ -199,14 +269,18 @@ impl Workspace {
                 if editor.request_id != request_id {
                     return;
                 }
-                editor.loading = false;
                 editor.cancel = None;
                 let remote_path = editor.remote_path.clone();
                 match result {
                     Ok(text) => {
-                        editor.byte_size = text.len();
-                        editor.line_ending = detect_line_ending(&text);
-                        editor.saved_content = text.clone();
+                        let _ = apply_editor_load_result(
+                            &mut editor.loaded_ok,
+                            &mut editor.loading,
+                            &mut editor.saved_content,
+                            &mut editor.byte_size,
+                            &mut editor.line_ending,
+                            Ok(&text),
+                        );
                         editor.error = None;
                         editor.pending_confirm = None;
                         editor.status =
@@ -218,6 +292,14 @@ impl Workspace {
                         this.record(Some(host_id), "sftp.edit_open", &remote_path, "loaded");
                     }
                     Err(error) => {
+                        let _ = apply_editor_load_result(
+                            &mut editor.loaded_ok,
+                            &mut editor.loading,
+                            &mut editor.saved_content,
+                            &mut editor.byte_size,
+                            &mut editor.line_ending,
+                            Err(()),
+                        );
                         let msg = format!("{error:#}");
                         editor.error = Some(msg.clone());
                         editor.status =
@@ -277,14 +359,19 @@ impl Workspace {
     }
 
     pub fn save_remote_file_editor(&mut self, cx: &mut Context<Self>) {
+        if !self
+            .files
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.can_save(cx))
+        {
+            return;
+        }
         let ui_lang = self.lang();
         let (host, remote_path, text, request_id) = {
             let Some(editor) = &mut self.files.editor else {
                 return;
             };
-            if editor.loading || editor.saving {
-                return;
-            }
             let text = editor.content.read(cx).value().to_string();
             editor.saving = true;
             editor.pending_confirm = None;
@@ -431,7 +518,7 @@ impl Workspace {
         if editor.saving {
             return true;
         }
-        if !editor.is_dirty(cx) {
+        if !editor.can_save(cx) {
             return false;
         }
         self.save_remote_file_editor(cx);
@@ -479,6 +566,8 @@ impl Workspace {
     ) -> Stateful<Div> {
         let lang = self.lang();
         let dirty = editor.is_dirty(cx);
+        let can_save = editor.can_save(cx);
+        let show_load_error = editor_shows_load_error(editor.loaded_ok, editor.loading);
         let line_count = editor.line_count(cx);
         let title = if dirty {
             format!("{} *", editor.file_name)
@@ -567,19 +656,26 @@ impl Workspace {
                             )
                             .child(
                                 icon_button("editor-reload", AppIcon::RefreshCw, reload_label)
-                                    .when(busy, |b| b.text_color(theme::muted()))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reload_remote_file_editor(window, cx);
-                                    })),
+                                    .when(busy, |b| b.text_color(theme::muted()).cursor_default())
+                                    .when(!busy, |b| {
+                                        b.on_click(cx.listener(|this, _, window, cx| {
+                                            this.reload_remote_file_editor(window, cx);
+                                        }))
+                                    }),
                             )
                             .child(
                                 primary_icon_button("editor-save", AppIcon::Save, save_label)
-                                    .when(busy, |b| {
-                                        b.bg(theme::elevated()).border_color(theme::border())
+                                    .when(!can_save, |b| {
+                                        b.bg(theme::elevated())
+                                            .border_color(theme::border())
+                                            .text_color(theme::muted())
+                                            .cursor_default()
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_remote_file_editor(cx);
-                                    })),
+                                    .when(can_save, |b| {
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_remote_file_editor(cx);
+                                        }))
+                                    }),
                             )
                             .child(
                                 icon_button("editor-close", AppIcon::Close, close_label).on_click(
@@ -654,27 +750,111 @@ impl Workspace {
                                 ),
                         )
                     })
-                    .when_some(editor.error.as_ref(), |body, err| {
-                        body.child(
-                            div()
-                                .px_5()
-                                .py_2()
-                                .bg(theme::red_soft())
-                                .border_b_1()
-                                .border_color(theme::red())
-                                .text_xs()
-                                .text_color(theme::red())
-                                .child(err.clone()),
-                        )
+                    .when(!show_load_error, |body| {
+                        body.when_some(editor.error.as_ref(), |body, err| {
+                            body.child(
+                                div()
+                                    .px_5()
+                                    .py_2()
+                                    .bg(theme::red_soft())
+                                    .border_b_1()
+                                    .border_color(theme::red())
+                                    .text_xs()
+                                    .text_color(theme::red())
+                                    .child(err.clone()),
+                            )
+                        })
                     })
-                    .child(
+                    .child(if show_load_error {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .p_6()
+                            .bg(theme::background())
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .max_w(px(560.))
+                                    .w_full()
+                                    .p_5()
+                                    .rounded_xl()
+                                    .bg(theme::panel())
+                                    .border_1()
+                                    .border_color(theme::red().opacity(0.5))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_color(theme::red())
+                                            .child(crate::icons::icon(AppIcon::TriangleAlert, 28.)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text())
+                                            .child(
+                                                tr(lang, "files.editor_load_failed_title")
+                                                    .to_owned(),
+                                            ),
+                                    )
+                                    .child(div().text_xs().text_color(theme::muted()).child(
+                                        tr(lang, "files.editor_load_failed_hint").to_owned(),
+                                    ))
+                                    .when_some(editor.error.as_ref(), |card, err| {
+                                        card.child(
+                                            div()
+                                                .w_full()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded_md()
+                                                .bg(theme::red_soft())
+                                                .border_1()
+                                                .border_color(theme::red().opacity(0.4))
+                                                .text_xs()
+                                                .text_color(theme::red())
+                                                .child(err.clone()),
+                                        )
+                                    })
+                                    .child(
+                                        primary_icon_button(
+                                            "editor-retry-load",
+                                            AppIcon::RefreshCw,
+                                            tr(lang, "files.editor_retry_load").to_owned(),
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.reload_remote_file_editor(window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                    } else if !editor.loaded_ok {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .p_6()
+                            .bg(theme::background())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(theme::muted())
+                            .child(tr(lang, "files.editor_loading").to_owned())
+                    } else {
                         div()
                             .flex_1()
                             .min_h_0()
                             .p_3()
                             .bg(theme::background())
-                            .child(Input::new(&editor.content).h_full()),
-                    )
+                            .child(Input::new(&editor.content).h_full())
+                    })
                     .child(
                         div()
                             .h(px(28.))
@@ -702,7 +882,10 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_line_ending, editor_language_for_path, format_byte_size};
+    use super::{
+        apply_editor_load_result, detect_line_ending, editor_can_save, editor_is_dirty,
+        editor_language_for_path, editor_shows_load_error, format_byte_size,
+    };
     use std::prelude::v1::test;
 
     #[test]
@@ -718,5 +901,166 @@ mod tests {
         assert_eq!(format_byte_size(512), "512 B");
         assert_eq!(format_byte_size(2048), "2.0 KiB");
         assert_eq!(format_byte_size(1_572_864), "1.50 MiB");
+    }
+
+    #[test]
+    fn remote_editor_save_gate_blocks_until_loaded_and_dirty() {
+        let mut loaded_ok = false;
+        let mut loading = true;
+        let mut saved_content = String::new();
+        let mut byte_size = 0usize;
+        let mut line_ending = "LF";
+        let mut current_buffer = String::new();
+
+        // 1. 初始 loading 态：不可保存、不视为 dirty、不显示失败占位
+        assert!(!editor_is_dirty(
+            loaded_ok,
+            loading,
+            &current_buffer,
+            &saved_content
+        ));
+        assert!(!editor_can_save(
+            loaded_ok,
+            loading,
+            false,
+            &current_buffer,
+            &saved_content
+        ));
+        assert!(!editor_shows_load_error(loaded_ok, loading));
+
+        // 2. 首次读取失败（例如超过 2 MiB 或非 UTF-8）：loaded_ok 仍为 false，禁止保存且不视为 dirty
+        let replace = apply_editor_load_result(
+            &mut loaded_ok,
+            &mut loading,
+            &mut saved_content,
+            &mut byte_size,
+            &mut line_ending,
+            Err(()),
+        );
+        assert!(!replace);
+        assert!(!loaded_ok);
+        assert!(!loading);
+        assert!(!editor_is_dirty(loaded_ok, loading, "", &saved_content));
+        assert!(!editor_is_dirty(
+            loaded_ok,
+            loading,
+            "typed-before-load",
+            &saved_content
+        ));
+        assert!(!editor_can_save(
+            loaded_ok,
+            loading,
+            false,
+            "",
+            &saved_content
+        ));
+        assert!(!editor_can_save(
+            loaded_ok,
+            loading,
+            false,
+            "typed-before-load",
+            &saved_content
+        ));
+        assert!(editor_shows_load_error(loaded_ok, loading));
+
+        // 3. 重试读取成功：loaded_ok 变为 true，未修改前 can_save 仍为 false
+        loading = true;
+        let replace = apply_editor_load_result(
+            &mut loaded_ok,
+            &mut loading,
+            &mut saved_content,
+            &mut byte_size,
+            &mut line_ending,
+            Ok("server=1\r\n"),
+        );
+        assert!(replace);
+        current_buffer = "server=1\r\n".to_owned();
+        assert!(loaded_ok);
+        assert!(!loading);
+        assert_eq!(line_ending, "CRLF");
+        assert_eq!(byte_size, 10);
+        assert!(!editor_is_dirty(
+            loaded_ok,
+            loading,
+            &current_buffer,
+            &saved_content
+        ));
+        assert!(!editor_can_save(
+            loaded_ok,
+            loading,
+            false,
+            &current_buffer,
+            &saved_content
+        ));
+        assert!(!editor_shows_load_error(loaded_ok, loading));
+
+        // 4. 修改后：is_dirty 与 can_save 均为 true；保存中禁用 can_save
+        current_buffer = "server=2\r\n".to_owned();
+        assert!(editor_is_dirty(
+            loaded_ok,
+            loading,
+            &current_buffer,
+            &saved_content
+        ));
+        assert!(editor_can_save(
+            loaded_ok,
+            loading,
+            false,
+            &current_buffer,
+            &saved_content
+        ));
+        assert!(!editor_can_save(
+            loaded_ok,
+            loading,
+            true,
+            &current_buffer,
+            &saved_content
+        ));
+
+        // 5. 保存成功后快照一致：回归 can_save == false
+        saved_content = current_buffer.clone();
+        assert!(!editor_is_dirty(
+            loaded_ok,
+            loading,
+            &current_buffer,
+            &saved_content
+        ));
+        assert!(!editor_can_save(
+            loaded_ok,
+            loading,
+            false,
+            &current_buffer,
+            &saved_content
+        ));
+
+        // 6. 已载入后有本地改动，手动刷新失败：保持 loaded_ok=true、原快照与未保存改动不丢失
+        current_buffer = "local-draft\r\n".to_owned();
+        loading = true;
+        let replace = apply_editor_load_result(
+            &mut loaded_ok,
+            &mut loading,
+            &mut saved_content,
+            &mut byte_size,
+            &mut line_ending,
+            Err(()),
+        );
+        assert!(!replace);
+        assert!(loaded_ok);
+        assert!(!loading);
+        assert_eq!(saved_content, "server=2\r\n");
+        assert!(!editor_shows_load_error(loaded_ok, loading));
+        assert!(editor_is_dirty(
+            loaded_ok,
+            loading,
+            &current_buffer,
+            &saved_content
+        ));
+        assert!(editor_can_save(
+            loaded_ok,
+            loading,
+            false,
+            &current_buffer,
+            &saved_content
+        ));
     }
 }

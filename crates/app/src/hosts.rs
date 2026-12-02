@@ -14,6 +14,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 const SERIAL_BAUD_RATES: &[u32] = &[9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
 
 pub struct HostEditor {
+    workspace_dir: std::path::PathBuf,
     original: Host,
     protocol: HostProtocol,
     label: Entity<InputState>,
@@ -63,26 +64,52 @@ fn resolve_password_action_for_lang(
     if clear_requested {
         return Ok(PasswordAction::Delete);
     }
-    if !entered.is_empty() {
-        if save_checked {
-            return Ok(PasswordAction::Save(entered.to_owned()));
-        }
-        return Ok(if had_saved {
-            PasswordAction::KeepExisting
-        } else {
-            PasswordAction::None
-        });
-    }
     if save_checked {
-        if had_saved {
+        if !entered.is_empty() {
+            Ok(PasswordAction::Save(entered.to_owned()))
+        } else if had_saved {
             Ok(PasswordAction::KeepExisting)
         } else {
             anyhow::bail!("{}", tr(lang, "host.password_required_err"))
         }
     } else if had_saved {
+        // 取消勾选“记住密码”时：无论输入框是否有残留文本，保存后一律清除已保存密码。
         Ok(PasswordAction::Delete)
     } else {
         Ok(PasswordAction::None)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasswordUiStatus {
+    KeepExisting,
+    WillSave { entered_chars: usize },
+    WillClear { had_saved: bool },
+    RequiredMissing,
+    None,
+}
+
+/// 单一事实源：直接根据 `resolve_password_action_for_lang` 推导密码区徽章与底部说明，彻底消除 UI 提示与实际保存行为的矛盾。
+fn password_ui_status(
+    had_saved: bool,
+    save_checked: bool,
+    clear_requested: bool,
+    entered: &str,
+) -> PasswordUiStatus {
+    match resolve_password_action_for_lang(
+        had_saved,
+        save_checked,
+        clear_requested,
+        entered,
+        Lang::En,
+    ) {
+        Ok(PasswordAction::KeepExisting) => PasswordUiStatus::KeepExisting,
+        Ok(PasswordAction::Save(_)) => PasswordUiStatus::WillSave {
+            entered_chars: entered.chars().count(),
+        },
+        Ok(PasswordAction::Delete) => PasswordUiStatus::WillClear { had_saved },
+        Ok(PasswordAction::None) => PasswordUiStatus::None,
+        Err(_) => PasswordUiStatus::RequiredMissing,
     }
 }
 
@@ -116,6 +143,7 @@ fn saved_password_mask_placeholder(saved_len: Option<usize>) -> String {
 
 impl HostEditor {
     fn new(
+        workspace_dir: std::path::PathBuf,
         host: Host,
         saved_password_len: Option<usize>,
         lang: Lang,
@@ -173,6 +201,7 @@ impl HostEditor {
         };
 
         Self {
+            workspace_dir,
             protocol: host.protocol,
             label: input(&host.label, tr(lang, "host.label_placeholder"), window, cx),
             address: input(
@@ -475,7 +504,14 @@ impl Workspace {
         } else {
             None
         };
-        let mut editor = HostEditor::new(host, saved_password_len, lang, window, cx);
+        let mut editor = HostEditor::new(
+            self.data_dir.clone(),
+            host,
+            saved_password_len,
+            lang,
+            window,
+            cx,
+        );
         if let Some(warning) = vault_warning {
             editor.error = warning;
         }
@@ -490,10 +526,23 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let lang = self.lang();
-        let raw = match &self.host_editor {
-            Some(editor) => editor.new_group_input.read(cx).value().to_string(),
+        let (workspace_dir, raw) = match &self.host_editor {
+            Some(editor) => (
+                editor.workspace_dir.clone(),
+                editor.new_group_input.read(cx).value().to_string(),
+            ),
             None => return,
         };
+        if let Err(err) =
+            crate::migration::ensure_draft_workspace_matches(&workspace_dir, &self.data_dir, lang)
+        {
+            let msg = err.to_string();
+            if let Some(editor) = &mut self.host_editor {
+                editor.new_group_error = msg.clone();
+            }
+            self.message(msg, true, cx);
+            return;
+        }
         match crate::shell::resolve_group_input(&raw, &self.available_groups(), lang) {
             Ok(crate::shell::GroupInputResolution::Existing(existing)) => {
                 if let Some(editor) = &mut self.host_editor {
@@ -535,6 +584,18 @@ impl Workspace {
         let Some(editor) = &self.host_editor else {
             return;
         };
+        if let Err(err) = crate::migration::ensure_draft_workspace_matches(
+            &editor.workspace_dir,
+            &self.data_dir,
+            lang,
+        ) {
+            let msg = err.to_string();
+            if let Some(editor) = &mut self.host_editor {
+                editor.error = msg.clone();
+            }
+            self.message(msg, true, cx);
+            return;
+        }
         match editor.build_host_and_password_action(lang, cx) {
             Ok((mut host, password_action)) => {
                 host.has_saved_password = matches!(
@@ -1191,8 +1252,13 @@ impl Workspace {
 
     fn render_password_section(&self, editor: &HostEditor, cx: &mut Context<Self>) -> Div {
         let lang = self.lang();
-        let has_existing_saved = editor.original.has_saved_password && !editor.clear_saved_password;
-        let entered_chars = editor.password.read(cx).value().chars().count();
+        let entered_value = editor.password.read(cx).value().to_string();
+        let ui_status = password_ui_status(
+            editor.original.has_saved_password,
+            editor.save_password,
+            editor.clear_saved_password,
+            &entered_value,
+        );
         let saved_badge_label = match editor.saved_password_len.filter(|&n| n > 0) {
             Some(len) => format!(
                 "{} · {len} {}",
@@ -1254,29 +1320,33 @@ impl Workspace {
                             .text_color(theme::muted())
                             .child(tr(lang, "password.label").to_owned()),
                     )
-                    .child(
-                        div()
+                    .child(match ui_status {
+                        PasswordUiStatus::WillSave { entered_chars } => {
+                            div().flex().items_center().gap_1p5().child(badge(
+                                format!(
+                                    "{} {entered_chars} {}",
+                                    tr(lang, "password.entered_prefix"),
+                                    tr(lang, "password.chars_unit")
+                                ),
+                                theme::accent(),
+                            ))
+                        }
+                        PasswordUiStatus::KeepExisting => div()
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .when(entered_chars > 0, |row| {
-                                row.child(badge(
-                                    format!(
-                                        "{} {entered_chars} {}",
-                                        tr(lang, "password.entered_prefix"),
-                                        tr(lang, "password.chars_unit")
-                                    ),
-                                    theme::accent(),
-                                ))
-                            })
-                            .when(entered_chars == 0 && has_existing_saved, |row| {
-                                row.child(icon_badge(
-                                    AppIcon::Lock,
-                                    saved_badge_label,
-                                    theme::green(),
-                                ))
-                            }),
-                    ),
+                            .child(icon_badge(AppIcon::Lock, saved_badge_label, theme::green())),
+                        PasswordUiStatus::WillClear { had_saved: true } => {
+                            div().flex().items_center().gap_1p5().child(icon_badge(
+                                AppIcon::TriangleAlert,
+                                tr(lang, "password.pending_clear_badge").to_owned(),
+                                theme::amber(),
+                            ))
+                        }
+                        PasswordUiStatus::WillClear { had_saved: false }
+                        | PasswordUiStatus::RequiredMissing
+                        | PasswordUiStatus::None => div(),
+                    }),
             )
             .child(
                 div().w_full().child(
@@ -1312,10 +1382,12 @@ impl Workspace {
                                             state.set_placeholder(mask, window, cx);
                                         });
                                     }
-                                } else if editor.original.has_saved_password {
+                                } else {
+                                    // 取消勾选“记住密码”时清空密码输入并同步占位符，杜绝“未勾选但输入框残留文本”的歧义。
                                     let ph =
                                         tr(lang, "host.password_optional_placeholder").to_owned();
                                     editor.password.update(cx, |state, cx| {
+                                        state.set_value("", window, cx);
                                         state.set_placeholder(ph, window, cx);
                                     });
                                 }
@@ -1352,13 +1424,27 @@ impl Workspace {
                         },
                     ),
             )
-            .child(div().text_xs().text_color(theme::muted()).child(
-                if has_existing_saved && entered_chars == 0 {
-                    tr(lang, "password.saved_keep_hint").to_owned()
-                } else {
-                    tr(lang, "host.password_hint").to_owned()
-                },
-            ))
+            .child(match ui_status {
+                PasswordUiStatus::KeepExisting => div()
+                    .text_xs()
+                    .text_color(theme::muted())
+                    .child(tr(lang, "password.saved_keep_hint").to_owned()),
+                PasswordUiStatus::WillClear { had_saved: true } => div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::amber())
+                    .child(tr(lang, "password.will_clear_hint").to_owned()),
+                PasswordUiStatus::RequiredMissing => div()
+                    .text_xs()
+                    .text_color(theme::amber())
+                    .child(tr(lang, "host.password_required_err").to_owned()),
+                PasswordUiStatus::WillSave { .. }
+                | PasswordUiStatus::WillClear { had_saved: false }
+                | PasswordUiStatus::None => div()
+                    .text_xs()
+                    .text_color(theme::muted())
+                    .child(tr(lang, "host.password_hint").to_owned()),
+            })
     }
 
     fn render_serial_fields(&self, editor: &HostEditor, cx: &mut Context<Self>) -> Div {
@@ -2392,9 +2478,10 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        PasswordAction, default_port_for_protocol, host_footer_summary,
+        PasswordAction, PasswordUiStatus, default_port_for_protocol, host_footer_summary,
         host_footer_summary_for_lang, host_subtitle, host_subtitle_for_lang,
-        is_standard_protocol_port, resolve_password_action, saved_password_mask_placeholder,
+        is_standard_protocol_port, password_ui_status, resolve_password_action,
+        resolve_password_action_for_lang, saved_password_mask_placeholder,
     };
     use core_model::{Host, HostProtocol, SerialConfig, i18n::Lang};
     use std::prelude::v1::test;
@@ -2478,5 +2565,68 @@ mod tests {
         assert_eq!(saved_password_mask_placeholder(Some(12)), "************");
         assert_eq!(saved_password_mask_placeholder(Some(0)), "********");
         assert_eq!(saved_password_mask_placeholder(None), "********");
+    }
+
+    #[test]
+    fn m13_password_action_and_ui_status_are_consistent_across_all_16_states() {
+        for had_saved in [false, true] {
+            for save_checked in [false, true] {
+                for clear_requested in [false, true] {
+                    for entered in ["", "secret123"] {
+                        let action = resolve_password_action_for_lang(
+                            had_saved,
+                            save_checked,
+                            clear_requested,
+                            entered,
+                            Lang::Zh,
+                        );
+                        let ui =
+                            password_ui_status(had_saved, save_checked, clear_requested, entered);
+
+                        // 1. 核验决策语义：取消勾选“记住密码”且原本有保存密码时，无论是否输入均必须清除
+                        if clear_requested {
+                            assert_eq!(action.as_ref().ok(), Some(&PasswordAction::Delete));
+                        } else if !save_checked && had_saved {
+                            assert_eq!(
+                                action.as_ref().ok(),
+                                Some(&PasswordAction::Delete),
+                                "unchecking remember with saved password must delete (entered={entered:?})"
+                            );
+                        } else if !save_checked && !had_saved {
+                            assert_eq!(action.as_ref().ok(), Some(&PasswordAction::None));
+                        } else if !entered.is_empty() {
+                            assert_eq!(
+                                action.as_ref().ok(),
+                                Some(&PasswordAction::Save(entered.to_owned()))
+                            );
+                        } else if had_saved {
+                            assert_eq!(action.as_ref().ok(), Some(&PasswordAction::KeepExisting));
+                        } else {
+                            assert!(action.is_err());
+                        }
+
+                        // 2. 核验 UI 状态与实际保存行为 100% 一致，零矛盾组合
+                        match (&action, ui) {
+                            (Ok(PasswordAction::KeepExisting), PasswordUiStatus::KeepExisting) => {}
+                            (
+                                Ok(PasswordAction::Save(s)),
+                                PasswordUiStatus::WillSave { entered_chars },
+                            ) => assert_eq!(entered_chars, s.chars().count()),
+                            (
+                                Ok(PasswordAction::Delete),
+                                PasswordUiStatus::WillClear {
+                                    had_saved: ui_had_saved,
+                                },
+                            ) => assert_eq!(ui_had_saved, had_saved),
+                            (Ok(PasswordAction::None), PasswordUiStatus::None) => {}
+                            (Err(_), PasswordUiStatus::RequiredMissing) => {}
+                            other => panic!(
+                                "contradiction for (had_saved={had_saved}, save_checked={save_checked}, clear={clear_requested}, entered={entered:?}): {other:?}"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -433,6 +433,16 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
         "Saved password is shown as asterisks. Leave blank to keep it, or type a new password to replace it.",
         "已保存密码按位数以 * 显示；留空保持不变，直接输入新密码将覆盖原密码。",
     ),
+    (
+        "password.pending_clear_badge",
+        "Will Clear on Save",
+        "保存后将清除",
+    ),
+    (
+        "password.will_clear_hint",
+        "Saved password will be cleared when you save. Future connections will use keys or interactive authentication.",
+        "保存后将清除已保存密码，后续连接将改用密钥或交互验证。",
+    ),
     // Terminal
     ("terminal.new_tab", "New Tab", "新建标签页"),
     ("terminal.close_tab", "Close Tab", "关闭标签页"),
@@ -735,6 +745,11 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     ("process.col_action", "Action", "操作"),
     ("process.sigterm", "SIGTERM", "普通终止 (SIGTERM)"),
     ("process.pid_copied", "Copied PID", "已复制 PID"),
+    (
+        "process.target_changed_aborted",
+        "Target host changed; process termination was aborted.",
+        "目标主机已切换，已中止进程终止操作。",
+    ),
     // Tunnels
     ("tunnel.title", "Port Forwarding", "端口转发"),
     (
@@ -1044,6 +1059,17 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     ),
     ("files.editor_loaded", "Loaded", "已加载"),
     ("files.editor_load_failed", "Load failed", "加载失败"),
+    (
+        "files.editor_load_failed_title",
+        "Unable to load remote file",
+        "无法加载远程文件",
+    ),
+    (
+        "files.editor_load_failed_hint",
+        "Saving is disabled until the file loads successfully to prevent overwriting remote data.",
+        "在文件成功加载前已禁用保存，避免用空内容覆盖远端文件。",
+    ),
+    ("files.editor_retry_load", "Retry Load", "重试加载"),
     ("files.editor_reloading", "Reloading", "正在重新加载"),
     ("files.editor_saving", "Saving", "正在保存"),
     ("files.editor_saved", "Saved", "已保存"),
@@ -1184,6 +1210,12 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     ),
     ("audit.total_records_prefix", "Total", "共"),
     ("audit.records_unit", "records", "条记录"),
+    ("audit.load_more", "Load More (+200)", "加载更多（+200）"),
+    (
+        "audit.all_loaded",
+        "All history loaded",
+        "已加载全部历史记录",
+    ),
     ("library.editor_create", "Create Item", "新建条目"),
     ("library.editor_edit", "Edit Item", "编辑条目"),
     ("library.editor_delete", "Remove Item?", "确认移除条目？"),
@@ -1492,7 +1524,17 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
         "Note: NEBULATERM_DATA_DIR / AI_SSH_DATA_DIR environment variable is set and will take precedence on next launch.",
         "提示：检测到已设置环境变量 NEBULATERM_DATA_DIR / AI_SSH_DATA_DIR，下次启动时将优先使用环境变量指定的目录。",
     ),
+    (
+        "settings.data_dir_env_locked",
+        "Isolated workspace active via NEBULATERM_DATA_DIR / AI_SSH_DATA_DIR: directory migration and reset are disabled so the default startup configuration is not altered. Adjust or clear the environment variable to change directories.",
+        "当前处于环境变量 NEBULATERM_DATA_DIR / AI_SSH_DATA_DIR 指定的隔离工作区，已禁用目录迁移与恢复默认以免改写普通启动配置；如需更改目录请调整或移除环境变量。",
+    ),
     ("settings.saved_notice", "Settings saved.", "设置已保存。"),
+    (
+        "workspace.draft_workspace_changed",
+        "Workspace directory changed since this form was opened; saving was rejected to protect the new workspace. Close and reopen the editor.",
+        "该表单打开后所属工作区目录已切换，已拒绝保存以保护新工作区数据。请关闭后在当前工作区重新编辑。",
+    ),
     (
         "settings.choose_log_dir",
         "Select session log directory",

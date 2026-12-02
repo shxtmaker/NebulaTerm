@@ -70,9 +70,9 @@ class FixtureSFTP(asyncssh.SFTPServer):
             chunk = min(4096, max(1, size // 2)) if size > 0 else 0
             self._file_modes[id(file_obj)] = ("stall", chunk, size)
         if b"slow-upload" in parts:
-            self._write_modes[id(file_obj)] = ["slow", 0]
+            self._write_modes[id(file_obj)] = ["slow", 0, False]
         elif b"stall-upload" in parts:
-            self._write_modes[id(file_obj)] = ["stall", 0]
+            self._write_modes[id(file_obj)] = ["stall", 0, False]
 
     def open(self, path, pflags, attrs):
         file_obj = super().open(path, pflags, attrs)
@@ -84,15 +84,26 @@ class FixtureSFTP(asyncssh.SFTPServer):
         self._register_file(path, file_obj)
         return file_obj
 
-    def close(self, file_obj):
+    async def close(self, file_obj):
         self._file_modes.pop(id(file_obj), None)
-        self._write_modes.pop(id(file_obj), None)
+        mode = self._write_modes.pop(id(file_obj), None)
+        if mode is not None and mode[0] == "stall" and mode[1] > 0 and not mode[2]:
+            # 与客户端写分包大小解耦（例如 OpenSSH 10.2 默认 256 KiB 单包写完场景）：
+            # 只要首包已写入但尚未进入后续 write 停滞，则在 close 阶段挂起等待通道关闭。
+            mode[2] = True
+            try:
+                await asyncio.wait_for(self.channel.wait_closed(), timeout=60.0)
+            except asyncio.TimeoutError:
+                pass
+            finally:
+                super().close(file_obj)
+            raise asyncssh.SFTPFailure("Fixture stalled close timed out")
         return super().close(file_obj)
 
     async def write(self, file_obj, offset, data):
         mode = self._write_modes.get(id(file_obj))
         if mode is not None:
-            kind, count = mode
+            kind, count, _stalled = mode
             mode[1] = count + 1
             if kind == "slow":
                 written = super().write(file_obj, offset, data)
@@ -104,6 +115,7 @@ class FixtureSFTP(asyncssh.SFTPServer):
                     written = super().write(file_obj, offset, data)
                     file_obj.flush()
                     return written
+                mode[2] = True
                 try:
                     await asyncio.wait_for(self.channel.wait_closed(), timeout=60.0)
                 except asyncio.TimeoutError:
@@ -111,16 +123,25 @@ class FixtureSFTP(asyncssh.SFTPServer):
                 raise asyncssh.SFTPFailure("Fixture stalled write timed out")
         return super().write(file_obj, offset, data)
 
-    def rename(self, oldpath, newpath):
+    def _should_fail_commit_rename(self, oldpath, newpath):
         old_parts = [p for p in oldpath.replace(b"\\", b"/").split(b"/") if p]
-        if b"fail-commit" in old_parts and old_parts[-1].endswith(b".part"):
+        new_parts = [p for p in newpath.replace(b"\\", b"/").split(b"/") if p]
+        if not old_parts or not old_parts[-1].endswith(b".part"):
+            return False
+        if b"fail-commit" in old_parts:
+            return True
+        if new_parts and new_parts[-1].startswith(b"fail-commit-"):
+            return True
+        return False
+
+    def rename(self, oldpath, newpath):
+        if self._should_fail_commit_rename(oldpath, newpath):
             raise asyncssh.SFTPFailure("Fixture simulated commit rename failure")
         return super().rename(oldpath, newpath)
 
     def posix_rename(self, oldpath, newpath):
-        old_parts = [p for p in oldpath.replace(b"\\", b"/").split(b"/") if p]
         new_parts = [p for p in newpath.replace(b"\\", b"/").split(b"/") if p]
-        if b"fail-commit" in old_parts and old_parts[-1].endswith(b".part"):
+        if self._should_fail_commit_rename(oldpath, newpath):
             raise asyncssh.SFTPFailure("Fixture simulated commit rename failure")
         if b"v3-only" in new_parts:
             return self.rename(oldpath, newpath)

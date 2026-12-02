@@ -446,11 +446,14 @@ impl SftpClient {
             self.run_metadata(chunk)?;
         }
 
+        let mut all_staged: Vec<(String, String, String)> = Vec::with_capacity(rel_files.len());
         for batch in rel_files.chunks(TRANSFER_BATCH_SIZE) {
             if self.is_cancelled() {
+                let all_tmps: Vec<String> =
+                    all_staged.iter().map(|(_, tmp, _)| tmp.clone()).collect();
+                self.best_effort_remove_remotes(&all_tmps);
                 bail!("SFTP operation cancelled");
             }
-            let mut staged = Vec::with_capacity(batch.len());
             let mut put_commands = Vec::with_capacity(batch.len());
             for (local_file, rel_posix) in batch {
                 let remote_target = join_remote_path(remote_root, rel_posix);
@@ -458,21 +461,24 @@ impl SftpClient {
                 let local_op = local_operand(local_file, true)?;
                 let tmp_op = remote_operand(&remote_tmp, false)?;
                 put_commands.push(format!("put {local_op} {tmp_op}"));
-                staged.push((remote_target, remote_tmp, remote_bak));
+                all_staged.push((remote_target, remote_tmp, remote_bak));
             }
 
-            let all_tmps: Vec<String> = staged.iter().map(|(_, tmp, _)| tmp.clone()).collect();
             if let Err(error) = self.run_transfer(&put_commands, None) {
+                let all_tmps: Vec<String> =
+                    all_staged.iter().map(|(_, tmp, _)| tmp.clone()).collect();
                 self.best_effort_remove_remotes(&all_tmps);
                 return Err(error);
             }
             if self.is_cancelled() {
+                let all_tmps: Vec<String> =
+                    all_staged.iter().map(|(_, tmp, _)| tmp.clone()).collect();
                 self.best_effort_remove_remotes(&all_tmps);
                 bail!("SFTP operation cancelled");
             }
-
-            self.commit_upload_batch(&staged)?;
         }
+
+        self.commit_upload_batch(&all_staged)?;
         Ok(())
     }
 
@@ -550,12 +556,195 @@ impl SftpClient {
         Ok(())
     }
 
+    fn promote_single_keep_backup(
+        &self,
+        commit_client: &Self,
+        remote_tmp: &str,
+        remote_target: &str,
+        remote_bak: &str,
+    ) -> Result<bool> {
+        let tmp_op = remote_operand(remote_tmp, false)?;
+        let target_op = remote_operand(remote_target, false)?;
+        let bak_op = remote_operand(remote_bak, false)?;
+        let tmp_rm_op = remote_operand(remote_tmp, true)?;
+
+        // 严禁把既有远端目录重命名为备份文件。
+        if commit_client
+            .run_metadata(&[format!("cd {target_op}")])
+            .is_ok()
+        {
+            let _ = commit_client.run_metadata(&[format!("-rm {tmp_rm_op}")]);
+            bail!("Cannot overwrite remote directory with file: {remote_target}");
+        }
+
+        // 先尝试将可能存在的原目标移至 .bak（保留备份直至整批 Phase 1 全部成功）。
+        if commit_client
+            .run_metadata(&[format!("rename {target_op} {bak_op}")])
+            .is_ok()
+        {
+            if let Err(promote_err) =
+                commit_client.run_metadata(&[format!("rename {tmp_op} {target_op}")])
+            {
+                let mut restore_errors = Vec::new();
+                if let Err(err) =
+                    commit_client.run_metadata(&[format!("rename {bak_op} {target_op}")])
+                {
+                    restore_errors.push(format!("restore {remote_target} from backup: {err:#}"));
+                }
+                if let Err(err) = commit_client.run_metadata(&[format!("rm {tmp_rm_op}")]) {
+                    restore_errors.push(format!("remove temp {remote_tmp}: {err:#}"));
+                }
+                if restore_errors.is_empty() {
+                    return Err(promote_err).with_context(|| {
+                        format!("Promote staged SFTP file {remote_target} (original restored)")
+                    });
+                }
+                return Err(promote_err).with_context(|| {
+                    format!(
+                        "Promote staged SFTP file {remote_target} failed AND rollback errors occurred: {}",
+                        restore_errors.join("; ")
+                    )
+                });
+            }
+            return Ok(true);
+        }
+
+        // 原目标不存在时直接晋升 .part，失败则清理当前 .part。
+        if let Err(promote_err) =
+            commit_client.run_metadata(&[format!("rename {tmp_op} {target_op}")])
+        {
+            let mut cleanup_errors = Vec::new();
+            if let Err(err) = commit_client.run_metadata(&[format!("rm {tmp_rm_op}")]) {
+                cleanup_errors.push(format!("remove temp {remote_tmp}: {err:#}"));
+            }
+            if cleanup_errors.is_empty() {
+                return Err(promote_err)
+                    .with_context(|| format!("Promote new SFTP file {remote_target}"));
+            }
+            return Err(promote_err).with_context(|| {
+                format!(
+                    "Promote new SFTP file {remote_target} failed AND temp cleanup failed: {}",
+                    cleanup_errors.join("; ")
+                )
+            });
+        }
+        Ok(false)
+    }
+
+    fn rollback_fallback_steps(
+        &self,
+        commit_client: &Self,
+        committed: &[CommittedStep],
+    ) -> Vec<String> {
+        let mut errors = Vec::new();
+        for step in committed.iter().rev() {
+            let target_rm = match remote_operand(&step.target, true) {
+                Ok(op) => op,
+                Err(err) => {
+                    errors.push(format!("encode rollback target {}: {err:#}", step.target));
+                    continue;
+                }
+            };
+            if step.swapped_existing {
+                let bak_op = match remote_operand(&step.bak, false) {
+                    Ok(op) => op,
+                    Err(err) => {
+                        errors.push(format!("encode rollback backup {}: {err:#}", step.bak));
+                        continue;
+                    }
+                };
+                let target_op = match remote_operand(&step.target, false) {
+                    Ok(op) => op,
+                    Err(err) => {
+                        errors.push(format!("encode rollback target {}: {err:#}", step.target));
+                        continue;
+                    }
+                };
+                if let Err(err) = commit_client.run_metadata(&[
+                    format!("rm {target_rm}"),
+                    format!("rename {bak_op} {target_op}"),
+                ]) {
+                    errors.push(format!(
+                        "restore {} from {}: {err:#}",
+                        step.target, step.bak
+                    ));
+                }
+            } else if let Err(err) = commit_client.run_metadata(&[format!("rm {target_rm}")]) {
+                errors.push(format!("remove newly promoted {}: {err:#}", step.target));
+            }
+        }
+        errors
+    }
+
+    fn commit_upload_batch_fallback(&self, staged: &[(String, String, String)]) -> Result<()> {
+        let commit_client = self.cleanup_client();
+        let mut committed: Vec<CommittedStep> = Vec::with_capacity(staged.len());
+
+        // Phase 1：逐文件备份原件（若有）并晋升 .part，暂不删除任何 .bak。
+        for (index, (target, tmp, bak)) in staged.iter().enumerate() {
+            if self.is_cancelled() {
+                let remaining: Vec<String> =
+                    staged[index..].iter().map(|(_, t, _)| t.clone()).collect();
+                self.best_effort_remove_remotes(&remaining);
+                let rb_errors = self.rollback_fallback_steps(&commit_client, &committed);
+                if rb_errors.is_empty() {
+                    bail!("SFTP operation cancelled (earlier committed files rolled back)");
+                }
+                bail!(
+                    "SFTP operation cancelled; rollback errors: {}",
+                    rb_errors.join("; ")
+                );
+            }
+            match self.promote_single_keep_backup(&commit_client, tmp, target, bak) {
+                Ok(swapped_existing) => {
+                    committed.push(CommittedStep {
+                        target: target.clone(),
+                        bak: bak.clone(),
+                        swapped_existing,
+                    });
+                }
+                Err(err) => {
+                    let remaining: Vec<String> = staged[index + 1..]
+                        .iter()
+                        .map(|(_, t, _)| t.clone())
+                        .collect();
+                    self.best_effort_remove_remotes(&remaining);
+                    let rb_errors = self.rollback_fallback_steps(&commit_client, &committed);
+                    if rb_errors.is_empty() {
+                        return Err(err);
+                    }
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Fallback batch rollback encountered errors: {}",
+                            rb_errors.join("; ")
+                        )
+                    });
+                }
+            }
+        }
+
+        // Phase 2：整批全部晋升成功后统一清理所有 .bak。
+        let mut cleanup_bak_cmds = Vec::new();
+        for step in &committed {
+            if step.swapped_existing {
+                cleanup_bak_cmds.push(format!("rm {}", remote_operand(&step.bak, true)?));
+            }
+        }
+        for chunk in cleanup_bak_cmds.chunks(DIR_BATCH_SIZE) {
+            commit_client.run_metadata(chunk).context(
+                "SFTP upload batch committed, but failed to clean up temporary backup files",
+            )?;
+        }
+        Ok(())
+    }
+
     fn commit_upload_batch(&self, staged: &[(String, String, String)]) -> Result<()> {
         if staged.is_empty() {
             return Ok(());
         }
         // 预先检查各父目录现有条目，避免把远端目录误当作文件做 backup-swap，同时可单会话批量提交。
         let mut dir_entries: HashMap<String, HashMap<String, bool>> = HashMap::new();
+        let mut parent_dirs: Vec<String> = Vec::new();
         let mut all_listed = true;
         for (target, _, _) in staged {
             let (parent, _) = split_remote_parent_and_name(target)?;
@@ -568,7 +757,8 @@ impl SftpClient {
                         .into_iter()
                         .map(|item| (item.entry.name, item.entry.is_dir))
                         .collect();
-                    dir_entries.insert(parent, map);
+                    dir_entries.insert(parent.clone(), map);
+                    parent_dirs.push(parent);
                 }
                 Err(_) => {
                     all_listed = false;
@@ -578,29 +768,11 @@ impl SftpClient {
         }
 
         if !all_listed {
-            for (index, (target, tmp, bak)) in staged.iter().enumerate() {
-                if self.is_cancelled() {
-                    let remaining: Vec<String> =
-                        staged[index..].iter().map(|(_, t, _)| t.clone()).collect();
-                    self.best_effort_remove_remotes(&remaining);
-                    bail!("SFTP operation cancelled");
-                }
-                if let Err(err) = self.commit_single_upload(tmp, target, bak) {
-                    let remaining: Vec<String> = staged[index + 1..]
-                        .iter()
-                        .map(|(_, t, _)| t.clone())
-                        .collect();
-                    self.best_effort_remove_remotes(&remaining);
-                    return Err(err);
-                }
-            }
-            return Ok(());
+            return self.commit_upload_batch_fallback(staged);
         }
 
         let all_tmps: Vec<String> = staged.iter().map(|(_, tmp, _)| tmp.clone()).collect();
-        let mut commit_cmds = Vec::with_capacity(staged.len() * 3);
-        let mut rollback_cmds = Vec::with_capacity(staged.len() * 2);
-
+        let mut items: Vec<StagedCommitItem> = Vec::with_capacity(staged.len());
         for (target, tmp, bak) in staged {
             let (parent, name) = split_remote_parent_and_name(target)?;
             let existing_is_dir = dir_entries
@@ -611,32 +783,108 @@ impl SftpClient {
                 self.best_effort_remove_remotes(&all_tmps);
                 bail!("Cannot overwrite remote directory with file: {target}");
             }
-            let tmp_op = remote_operand(tmp, false)?;
-            let target_op = remote_operand(target, false)?;
-            let tmp_rm_op = remote_operand(tmp, true)?;
-            if existing_is_dir == Some(false) {
-                let bak_op = remote_operand(bak, false)?;
-                let bak_rm_op = remote_operand(bak, true)?;
-                commit_cmds.push(format!("rename {target_op} {bak_op}"));
-                commit_cmds.push(format!("rename {tmp_op} {target_op}"));
-                commit_cmds.push(format!("-rm {bak_rm_op}"));
-                rollback_cmds.push(format!("-rename {bak_op} {target_op}"));
-            } else {
-                commit_cmds.push(format!("rename {tmp_op} {target_op}"));
-            }
-            rollback_cmds.push(format!("-rm {tmp_rm_op}"));
+            items.push(StagedCommitItem {
+                target: target.clone(),
+                tmp: tmp.clone(),
+                bak: bak.clone(),
+                had_existing_file: existing_is_dir == Some(false),
+            });
         }
 
         if self.is_cancelled() {
             self.best_effort_remove_remotes(&all_tmps);
             bail!("SFTP operation cancelled");
         }
+
+        // Phase 1：全量晋升并保留所有 .bak（绝不在 Phase 1 夹杂删除 .bak）。
+        let (promote_chunks, cleanup_bak_cmds) =
+            build_phase1_promote_and_cleanup_cmds(&items, DIR_BATCH_SIZE)?;
         let commit_client = self.cleanup_client();
-        if let Err(err) = commit_client.run_metadata(&commit_cmds) {
-            let _ = commit_client.run_metadata(&rollback_cmds);
-            return Err(err).context("Commit staged SFTP upload batch safely");
+        for chunk in &promote_chunks {
+            if let Err(err) = commit_client.run_metadata(chunk) {
+                let rollback_errors =
+                    self.rollback_listed_batch(&commit_client, &items, &parent_dirs);
+                if rollback_errors.is_empty() {
+                    return Err(err).context("Commit staged SFTP upload batch safely");
+                }
+                return Err(err).with_context(|| {
+                    format!(
+                        "Commit staged SFTP upload batch failed AND rollback errors occurred: {}",
+                        rollback_errors.join("; ")
+                    )
+                });
+            }
+        }
+
+        // Phase 2：仅当 Phase 1 整批全部成功后统一清理全部 .bak。
+        for chunk in cleanup_bak_cmds.chunks(DIR_BATCH_SIZE) {
+            commit_client.run_metadata(chunk).context(
+                "SFTP upload batch committed, but failed to clean up temporary backup files",
+            )?;
         }
         Ok(())
+    }
+
+    fn rollback_listed_batch(
+        &self,
+        commit_client: &Self,
+        items: &[StagedCommitItem],
+        parent_dirs: &[String],
+    ) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut current_names: HashMap<String, HashSet<String>> = HashMap::new();
+        for parent in parent_dirs {
+            match commit_client.list_detailed(parent) {
+                Ok(entries) => {
+                    let set = entries.into_iter().map(|e| e.entry.name).collect();
+                    current_names.insert(parent.clone(), set);
+                }
+                Err(err) => {
+                    errors.push(format!(
+                        "inspect directory {parent} during rollback: {err:#}"
+                    ));
+                }
+            }
+        }
+
+        if !errors.is_empty() {
+            // 无法可靠盘点部分父目录时，不对未知目录盲目删目标文件，仅尽量清理残余 .part 并向上汇报。
+            let all_tmps: Vec<String> = items.iter().map(|i| i.tmp.clone()).collect();
+            self.best_effort_remove_remotes(&all_tmps);
+            return errors;
+        }
+
+        let plan = match build_verified_rollback_plan(items, &current_names) {
+            Ok(plan) => plan,
+            Err(err) => {
+                errors.push(format!("build rollback plan: {err:#}"));
+                return errors;
+            }
+        };
+
+        let flat_cmds: Vec<String> = plan.iter().flat_map(|(_, cmds)| cmds.clone()).collect();
+        if flat_cmds.is_empty() {
+            return errors;
+        }
+
+        let mut fast_ok = true;
+        for chunk in flat_cmds.chunks(DIR_BATCH_SIZE) {
+            if commit_client.run_metadata(chunk).is_err() {
+                fast_ok = false;
+                break;
+            }
+        }
+        if fast_ok {
+            return errors;
+        }
+
+        // 批量回滚若发生单文件错误，回退到逐项回滚，尽量恢复其余文件并汇总全部受影响路径错误。
+        for (target, cmds) in &plan {
+            if let Err(err) = commit_client.run_metadata(cmds) {
+                errors.push(format!("rollback {target}: {err:#}"));
+            }
+        }
+        errors
     }
 
     /// Creates one directory, not missing parents.
@@ -1162,6 +1410,104 @@ fn remote_temp_and_backup_paths(remote: &str) -> Result<(String, String)> {
     Ok((tmp, bak))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StagedCommitItem {
+    target: String,
+    tmp: String,
+    bak: String,
+    had_existing_file: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommittedStep {
+    target: String,
+    bak: String,
+    swapped_existing: bool,
+}
+
+/// 构造两阶段提交的 Phase 1 晋升批次与 Phase 2 备份清理命令：
+/// - Phase 1 仅包含 `rename target bak`（若原文件存在）与 `rename tmp target`，严禁夹杂删除 `.bak`；
+/// - Phase 2 仅在整批 Phase 1 全部成功后统一删除全部 `.bak`。
+fn build_phase1_promote_and_cleanup_cmds(
+    items: &[StagedCommitItem],
+    max_chunk_cmds: usize,
+) -> Result<(Vec<Vec<String>>, Vec<String>)> {
+    let chunk_limit = max_chunk_cmds.max(2);
+    let mut promote_chunks: Vec<Vec<String>> = Vec::new();
+    let mut current_chunk: Vec<String> = Vec::new();
+    let mut cleanup_bak_cmds: Vec<String> = Vec::new();
+
+    for item in items {
+        let tmp_op = remote_operand(&item.tmp, false)?;
+        let target_op = remote_operand(&item.target, false)?;
+        let needed = if item.had_existing_file { 2 } else { 1 };
+        if !current_chunk.is_empty() && current_chunk.len() + needed > chunk_limit {
+            promote_chunks.push(std::mem::take(&mut current_chunk));
+        }
+        if item.had_existing_file {
+            let bak_op = remote_operand(&item.bak, false)?;
+            let bak_rm_op = remote_operand(&item.bak, true)?;
+            current_chunk.push(format!("rename {target_op} {bak_op}"));
+            current_chunk.push(format!("rename {tmp_op} {target_op}"));
+            cleanup_bak_cmds.push(format!("rm {bak_rm_op}"));
+        } else {
+            current_chunk.push(format!("rename {tmp_op} {target_op}"));
+        }
+    }
+    if !current_chunk.is_empty() {
+        promote_chunks.push(current_chunk);
+    }
+    Ok((promote_chunks, cleanup_bak_cmds))
+}
+
+/// 基于失败后远端各父目录的真实文件集合，按逆序构造精准回滚计划：
+/// - 原文件已移至 `.bak` 时：若新 `target` 已落位则先 `rm target`，再 `rename bak target`；
+/// - 原文件从未动过（无 `.bak`）时：绝不触碰原 `target`，仅清理残余 `.tmp`；
+/// - 原本不存在的新文件若已晋升（`target` 存在且 `.tmp` 已消失）：`rm target` 回滚删除。
+fn build_verified_rollback_plan(
+    items: &[StagedCommitItem],
+    current_names: &HashMap<String, HashSet<String>>,
+) -> Result<Vec<(String, Vec<String>)>> {
+    let mut plan = Vec::new();
+    for item in items.iter().rev() {
+        let (parent, target_name) = split_remote_parent_and_name(&item.target)?;
+        let (_, tmp_name) = split_remote_parent_and_name(&item.tmp)?;
+        let (_, bak_name) = split_remote_parent_and_name(&item.bak)?;
+        let names = current_names.get(&parent);
+        let target_exists = names.is_some_and(|set| set.contains(&target_name));
+        let tmp_exists = names.is_some_and(|set| set.contains(&tmp_name));
+        let bak_exists = names.is_some_and(|set| set.contains(&bak_name));
+
+        let mut cmds = Vec::new();
+        if item.had_existing_file {
+            if bak_exists {
+                if target_exists {
+                    cmds.push(format!("rm {}", remote_operand(&item.target, true)?));
+                }
+                cmds.push(format!(
+                    "rename {} {}",
+                    remote_operand(&item.bak, false)?,
+                    remote_operand(&item.target, false)?
+                ));
+            }
+            if tmp_exists {
+                cmds.push(format!("rm {}", remote_operand(&item.tmp, true)?));
+            }
+        } else {
+            if target_exists && !tmp_exists {
+                cmds.push(format!("rm {}", remote_operand(&item.target, true)?));
+            }
+            if tmp_exists {
+                cmds.push(format!("rm {}", remote_operand(&item.tmp, true)?));
+            }
+        }
+        if !cmds.is_empty() {
+            plan.push((item.target.clone(), cmds));
+        }
+    }
+    Ok(plan)
+}
+
 #[derive(Debug)]
 struct LocalTree {
     dirs: Vec<String>,
@@ -1605,5 +1951,90 @@ mod tests {
             collect_local_tree(&src).expect_err("symlink/reparse inside tree must be rejected");
         let msg = format!("{err:#}").to_lowercase();
         assert!(msg.contains("symlink") || msg.contains("reparse"), "{msg}");
+    }
+
+    #[test]
+    fn phase1_commit_never_deletes_backups_and_verified_rollback_preserves_untouched_files() {
+        let items = vec![
+            StagedCommitItem {
+                target: "/dir/a.txt".into(),
+                tmp: "/dir/.tmp-a.part".into(),
+                bak: "/dir/a.txt.bak".into(),
+                had_existing_file: true,
+            },
+            StagedCommitItem {
+                target: "/dir/b-new.txt".into(),
+                tmp: "/dir/.tmp-b.part".into(),
+                bak: "/dir/b-new.txt.bak".into(),
+                had_existing_file: false,
+            },
+            StagedCommitItem {
+                target: "/dir/c-fail.txt".into(),
+                tmp: "/dir/.tmp-c.part".into(),
+                bak: "/dir/c-fail.txt.bak".into(),
+                had_existing_file: true,
+            },
+            StagedCommitItem {
+                target: "/dir/d-untouched.txt".into(),
+                tmp: "/dir/.tmp-d.part".into(),
+                bak: "/dir/d-untouched.txt.bak".into(),
+                had_existing_file: true,
+            },
+        ];
+
+        let (promote_chunks, cleanup_bak_cmds) =
+            build_phase1_promote_and_cleanup_cmds(&items, 64).unwrap();
+        assert_eq!(promote_chunks.len(), 1);
+        let phase1 = &promote_chunks[0];
+        assert!(
+            phase1.iter().all(|cmd| !cmd.contains("rm ")),
+            "Phase 1 must never delete any backup file: {phase1:?}"
+        );
+        assert_eq!(cleanup_bak_cmds.len(), 3);
+        assert!(cleanup_bak_cmds.iter().all(|cmd| cmd.starts_with("rm ")));
+
+        // 模拟 c-fail.txt 在 rename target->bak 后、rename tmp->target 时失败的远端现场
+        let mut dir_names = HashMap::new();
+        dir_names.insert(
+            "/dir".to_owned(),
+            HashSet::from([
+                "a.txt".to_owned(),
+                "a.txt.bak".to_owned(),
+                "b-new.txt".to_owned(),
+                "c-fail.txt.bak".to_owned(),
+                ".tmp-c.part".to_owned(),
+                "d-untouched.txt".to_owned(),
+                ".tmp-d.part".to_owned(),
+            ]),
+        );
+
+        let plan = build_verified_rollback_plan(&items, &dir_names).unwrap();
+        assert_eq!(
+            plan.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
+            vec![
+                "/dir/d-untouched.txt",
+                "/dir/c-fail.txt",
+                "/dir/b-new.txt",
+                "/dir/a.txt",
+            ]
+        );
+        // d-untouched.txt 绝不能被删除，仅清理 .tmp-d.part
+        assert_eq!(plan[0].1.len(), 1);
+        assert!(plan[0].1[0].contains(".tmp-d.part"));
+        assert!(!plan[0].1[0].contains("d-untouched.txt"));
+
+        // c-fail.txt：从 .bak 恢复原件并清理 .tmp-c.part
+        assert_eq!(plan[1].1.len(), 2);
+        assert!(plan[1].1[0].starts_with("rename ") && plan[1].1[0].contains("c-fail.txt.bak"));
+        assert!(plan[1].1[1].starts_with("rm ") && plan[1].1[1].contains(".tmp-c.part"));
+
+        // b-new.txt：新文件回滚删除
+        assert_eq!(plan[2].1.len(), 1);
+        assert!(plan[2].1[0].starts_with("rm ") && plan[2].1[0].contains("b-new.txt"));
+
+        // a.txt：先删新落位的 a.txt，再从 a.txt.bak 恢复原件
+        assert_eq!(plan[3].1.len(), 2);
+        assert!(plan[3].1[0].starts_with("rm ") && plan[3].1[0].contains("a.txt"));
+        assert!(plan[3].1[1].starts_with("rename ") && plan[3].1[1].contains("a.txt.bak"));
     }
 }

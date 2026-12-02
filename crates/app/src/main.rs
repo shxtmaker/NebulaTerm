@@ -42,6 +42,96 @@ struct AppShellState {
     migration: migration::MigrationCoordinator,
 }
 
+/// 可参与跨窗口数据目录迁移协调的窗口实体接口（用于生产 `Workspace` 与无头 GPUI 测试共用同一套无重入调度）。
+pub(crate) trait MigrationWindowParticipant: Sized + 'static {
+    fn migration_lang(&self) -> Lang;
+    fn migration_activity(&self, cx: &App) -> migration::WindowActivitySnapshot;
+    fn set_migration_busy(&mut self, active: bool, cx: &mut Context<Self>);
+    fn notify_migration_already_busy(&mut self, cx: &mut Context<Self>);
+    fn apply_migration_request(
+        &mut self,
+        target_dir: PathBuf,
+        activity: migration::MigrationActivityReport,
+        cx: &mut Context<Self>,
+    );
+    fn notify_migration_begin_error(&mut self, msg: String, cx: &mut Context<Self>);
+}
+
+fn collect_migration_activity_for<T: MigrationWindowParticipant>(
+    windows: &[WeakEntity<T>],
+    cx: &App,
+) -> migration::MigrationActivityReport {
+    let mut report = migration::MigrationActivityReport::default();
+    for ws in windows {
+        if let Ok(snapshot) = ws.read_with(cx, |ws, cx| ws.migration_activity(cx)) {
+            report.record_window(snapshot);
+        }
+    }
+    report
+}
+
+fn request_migration_for<T: MigrationWindowParticipant>(
+    coordinator: &migration::MigrationCoordinator,
+    windows: &[WeakEntity<T>],
+    source_ws: EntityId,
+    target_dir: PathBuf,
+    cx: &mut App,
+) {
+    let Some(target_ws) = windows
+        .iter()
+        .find(|ws| ws.entity_id() == source_ws)
+        .cloned()
+    else {
+        return;
+    };
+    if coordinator.is_locked() {
+        let _ = target_ws.update(cx, |ws, cx| ws.notify_migration_already_busy(cx));
+        return;
+    }
+    let activity = collect_migration_activity_for(windows, cx);
+    let _ = target_ws.update(cx, |ws, cx| {
+        ws.apply_migration_request(target_dir, activity, cx);
+    });
+}
+
+fn try_begin_migration_for<T: MigrationWindowParticipant>(
+    coordinator: &migration::MigrationCoordinator,
+    windows: &[WeakEntity<T>],
+    source_ws: EntityId,
+    cx: &mut App,
+) -> Option<(WeakEntity<T>, migration::MigrationWriteGuard)> {
+    let target_ws = windows
+        .iter()
+        .find(|ws| ws.entity_id() == source_ws)
+        .cloned()?;
+    let lang = target_ws
+        .read_with(cx, |ws, _| ws.migration_lang())
+        .unwrap_or_default();
+    let activity = collect_migration_activity_for(windows, cx);
+    let guard = match coordinator.try_begin(&activity, lang) {
+        Ok(guard) => guard,
+        Err(msg) => {
+            let _ = target_ws.update(cx, |ws, cx| ws.notify_migration_begin_error(msg, cx));
+            return None;
+        }
+    };
+    for ws in windows {
+        let _ = ws.update(cx, |ws, cx| ws.set_migration_busy(true, cx));
+    }
+    Some((target_ws, guard))
+}
+
+fn finish_migration_unlock_for<T: MigrationWindowParticipant>(
+    windows: &[WeakEntity<T>],
+    guard: migration::MigrationWriteGuard,
+    cx: &mut App,
+) {
+    for ws in windows {
+        let _ = ws.update(cx, |ws, cx| ws.set_migration_busy(false, cx));
+    }
+    drop(guard);
+}
+
 /// 跨窗口共享的桌面壳层控制器（注册为 GPUI Global）。
 #[derive(Clone)]
 pub struct AppShellController {
@@ -88,50 +178,64 @@ impl AppShellController {
         }
     }
 
-    /// 汇总全部受管窗口当前的活跃录制/SFTP/AI/未保存编辑状态，用于迁移前置校验。
-    pub fn collect_migration_activity(&self, cx: &App) -> migration::MigrationActivityReport {
-        let workspaces: Vec<_> = self
-            .inner
-            .borrow()
-            .windows
-            .iter()
-            .map(|w| w.workspace.clone())
-            .collect();
-        let mut report = migration::MigrationActivityReport::default();
-        for ws in workspaces {
-            if let Ok(snapshot) = ws.read_with(cx, |ws, cx| ws.migration_activity_snapshot(cx)) {
-                report.record_window(snapshot);
-            }
-        }
-        report
-    }
-
     pub fn is_migration_in_progress(&self) -> bool {
         self.inner.borrow().migration.is_locked()
     }
 
-    /// 检测全部窗口空闲后加跨窗口迁移写锁，并通知全部窗口禁用写入与显示迁移中状态。
-    pub fn try_begin_migration(
+    /// 在顶层 `App` 上下文（无任何 `Workspace` 活跃借用）检查跨窗口活跃状态并向发起窗口弹出迁移确认。
+    pub fn request_data_dir_migration_from(
         &self,
-        lang: Lang,
+        source_ws: EntityId,
+        target_dir: PathBuf,
         cx: &mut App,
-    ) -> Result<migration::MigrationWriteGuard, String> {
-        let activity = self.collect_migration_activity(cx);
-        let guard = {
+    ) {
+        let (coordinator, workspaces) = {
             let state = self.inner.borrow();
-            state.migration.try_begin(&activity, lang)?
+            (
+                state.migration.clone(),
+                state
+                    .windows
+                    .iter()
+                    .map(|w| w.workspace.clone())
+                    .collect::<Vec<_>>(),
+            )
         };
-        let workspaces: Vec<_> = self
-            .inner
-            .borrow()
-            .windows
-            .iter()
-            .map(|w| w.workspace.clone())
-            .collect();
-        for ws in workspaces {
-            let _ = ws.update(cx, |ws, cx| ws.set_migration_in_progress(true, cx));
+        request_migration_for(&coordinator, &workspaces, source_ws, target_dir, cx);
+    }
+
+    /// 在顶层 `App` 上下文（无任何 `Workspace` 活跃借用）校验空闲、获取跨窗口写锁并启动后台迁移任务。
+    pub fn begin_data_dir_migration_from(
+        &self,
+        source_ws: EntityId,
+        source_handle: AnyWindowHandle,
+        target_dir: PathBuf,
+        cx: &mut App,
+    ) {
+        let (coordinator, workspaces) = {
+            let state = self.inner.borrow();
+            (
+                state.migration.clone(),
+                state
+                    .windows
+                    .iter()
+                    .map(|w| w.workspace.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        if let Some((target_ws, guard)) =
+            try_begin_migration_for(&coordinator, &workspaces, source_ws, cx)
+        {
+            let ctrl = self.clone();
+            let _ = target_ws.update(cx, |ws, cx| {
+                ws.start_background_data_dir_migration(
+                    target_dir,
+                    source_handle,
+                    Some(ctrl),
+                    Some(guard),
+                    cx,
+                );
+            });
         }
-        Ok(guard)
     }
 
     /// 结束跨窗口迁移：若切换目录则通知其余窗口热切换，并释放写锁与恢复可写状态。
@@ -151,29 +255,37 @@ impl AppShellController {
             .iter()
             .map(|w| w.workspace.clone())
             .collect();
-        for ws in workspaces {
-            let _ = ws.update(cx, |ws, cx| ws.set_migration_in_progress(false, cx));
-        }
-        drop(guard);
+        finish_migration_unlock_for(&workspaces, guard, cx);
     }
 
     /// 切换数据存储目录后，同步更新壳层状态与其他已打开窗口的数据目录与存储句柄。
     pub fn update_data_dir(&self, new_dir: PathBuf, source_handle: AnyWindowHandle, cx: &mut App) {
-        let other_windows: Vec<WeakEntity<shell::Workspace>> = {
+        let other_windows: Vec<(AnyWindowHandle, WeakEntity<shell::Workspace>)> = {
             let mut state = self.inner.borrow_mut();
             state.data_dir = new_dir.clone();
             state
                 .windows
                 .iter()
                 .filter(|w| w.handle != source_handle)
-                .map(|w| w.workspace.clone())
+                .map(|w| (w.handle, w.workspace.clone()))
                 .collect()
         };
-        for ws in other_windows {
-            let dir = new_dir.clone();
-            let _ = ws.update(cx, |ws, cx| {
-                ws.adopt_migrated_data_dir(dir, cx);
-            });
+        for (handle, ws) in other_windows {
+            let dir_for_win = new_dir.clone();
+            let ws_for_win = ws.clone();
+            let updated_with_window = handle
+                .update(cx, |_, window, cx| {
+                    let _ = ws_for_win.update(cx, |ws, cx| {
+                        ws.adopt_migrated_data_dir(dir_for_win, Some(window), cx);
+                    });
+                })
+                .is_ok();
+            if !updated_with_window {
+                let dir_fallback = new_dir.clone();
+                let _ = ws.update(cx, |ws, cx| {
+                    ws.adopt_migrated_data_dir(dir_fallback, None, cx);
+                });
+            }
         }
     }
 
@@ -197,16 +309,30 @@ impl AppShellController {
     }
 
     fn clear_exit_prompts(&self, cx: &mut App) {
-        let workspaces: Vec<_> = self
+        let windows: Vec<_> = self
             .inner
             .borrow()
             .windows
             .iter()
-            .map(|w| w.workspace.clone())
+            .map(|w| (w.handle, w.workspace.clone()))
             .collect();
-        for ws in workspaces {
-            let _ = ws.update(cx, |ws, cx| ws.set_exit_prompt(None, cx));
+        for (handle, ws) in windows {
+            let ws_for_win = ws.clone();
+            let updated = handle
+                .update(cx, |_, window, cx| {
+                    let _ = ws_for_win.update(cx, |ws, cx| {
+                        ws.set_exit_overlay(None, Some(window), cx);
+                    });
+                })
+                .is_ok();
+            if !updated {
+                let _ = ws.update(cx, |ws, cx| ws.set_exit_overlay(None, None, cx));
+            }
         }
+    }
+
+    pub fn focus_window_by_id(&self, window_id: u64, cx: &mut App) {
+        self.restore_and_focus_window(window_id, cx);
     }
 
     fn restore_and_focus_window(&self, window_id: u64, cx: &mut App) {
@@ -237,23 +363,13 @@ impl AppShellController {
     }
 
     fn sync_exit_prompt_ui(&self, cx: &mut App) {
-        let (prompt_window_id, prompt_state) = {
+        let prompt_window_id = {
             let state = self.inner.borrow();
-            let Some(window_id) = state.exit_guard.prompt_window_id() else {
-                drop(state);
-                self.clear_exit_prompts(cx);
-                return;
-            };
-            let target = state.exit_guard.prompt_target();
-            let is_single_window =
-                matches!(target, Some(exit_guard::ExitTarget::SingleWindow { .. }));
-            let is_update_install = matches!(
-                target,
-                Some(exit_guard::ExitTarget::AllWindows {
-                    trigger: exit_guard::ExitTrigger::UpdateInstall
-                })
-            );
-            (window_id, (is_single_window, is_update_install))
+            state.exit_guard.prompt_window_id()
+        };
+        let Some(prompt_window_id) = prompt_window_id else {
+            self.clear_exit_prompts(cx);
+            return;
         };
         let dirty = self.collect_dirty_editors(cx);
         let primary = dirty
@@ -261,33 +377,63 @@ impl AppShellController {
             .find(|d| d.window_id == prompt_window_id)
             .cloned()
             .or_else(|| dirty.first().cloned());
-        let Some(primary) = primary else {
-            return;
-        };
-        let prompt = shell::ExitPromptState {
-            dirty_count: dirty.len().max(1),
-            file_name: primary.file_name,
-            host_label: primary.host_label,
-            remote_path: primary.remote_path,
-            is_single_window: prompt_state.0,
-            is_update_install: prompt_state.1,
-            saving: false,
-        };
         self.restore_and_focus_window(prompt_window_id, cx);
-        let windows: Vec<_> = self
-            .inner
-            .borrow()
-            .windows
-            .iter()
-            .map(|w| (w.id, w.workspace.clone()))
-            .collect();
-        for (id, ws) in windows {
-            let value = if id == prompt_window_id {
-                Some(prompt.clone())
-            } else {
-                None
-            };
-            let _ = ws.update(cx, |ws, cx| ws.set_exit_prompt(value, cx));
+        let window_overlays: Vec<_> = {
+            let state = self.inner.borrow();
+            state
+                .windows
+                .iter()
+                .map(|w| {
+                    let overlay = state.exit_guard.window_overlay(w.id).map(|ov| match ov {
+                        exit_guard::ExitWindowOverlay::PrimaryPrompt {
+                            is_single_window,
+                            is_update_install,
+                            saving,
+                        } => shell::ExitOverlayState::PrimaryPrompt(shell::ExitPromptState {
+                            dirty_count: dirty.len().max(1),
+                            file_name: primary
+                                .as_ref()
+                                .map(|p| p.file_name.clone())
+                                .unwrap_or_default(),
+                            host_label: primary
+                                .as_ref()
+                                .map(|p| p.host_label.clone())
+                                .unwrap_or_default(),
+                            remote_path: primary
+                                .as_ref()
+                                .map(|p| p.remote_path.clone())
+                                .unwrap_or_default(),
+                            is_single_window,
+                            is_update_install,
+                            saving,
+                        }),
+                        exit_guard::ExitWindowOverlay::FrozenWaiting {
+                            primary_window_id,
+                            is_update_install,
+                            saving,
+                        } => shell::ExitOverlayState::FrozenWaiting {
+                            primary_window_id,
+                            is_update_install,
+                            saving,
+                        },
+                    });
+                    (w.handle, w.workspace.clone(), overlay)
+                })
+                .collect()
+        };
+        for (handle, ws, overlay) in window_overlays {
+            let ws_for_win = ws.clone();
+            let overlay_for_win = overlay.clone();
+            let updated = handle
+                .update(cx, |_, window, cx| {
+                    let _ = ws_for_win.update(cx, |ws, cx| {
+                        ws.set_exit_overlay(overlay_for_win, Some(window), cx);
+                    });
+                })
+                .is_ok();
+            if !updated {
+                let _ = ws.update(cx, |ws, cx| ws.set_exit_overlay(overlay, None, cx));
+            }
         }
     }
 
@@ -500,45 +646,39 @@ impl AppShellController {
     fn apply_exit_step(&self, step: exit_guard::ExitStep, cx: &mut App) {
         match step {
             exit_guard::ExitStep::Proceed(target) => {
-                self.clear_exit_prompts(cx);
-                self.execute_exit_target(target, cx);
+                // 放行前再次全量重扫目标范围内全部窗口的脏态/保存态（DiscardAndProceed 在 try_finalize 内放行）。
+                let fresh_dirty = self.collect_dirty_editors(cx);
+                let final_decision = self
+                    .inner
+                    .borrow_mut()
+                    .exit_guard
+                    .try_finalize(target, fresh_dirty);
+                match final_decision {
+                    exit_guard::ExitDecision::Proceed => {
+                        self.clear_exit_prompts(cx);
+                        self.execute_exit_target(target, cx);
+                    }
+                    exit_guard::ExitDecision::PromptUser { .. } => {
+                        self.sync_exit_prompt_ui(cx);
+                    }
+                    exit_guard::ExitDecision::Busy => {
+                        self.focus_active_exit_window(cx);
+                    }
+                }
             }
             exit_guard::ExitStep::SaveWindow {
                 window_id,
                 restore_hidden: _,
             } => {
-                self.restore_and_focus_window(window_id, cx);
-                let windows: Vec<_> = self
+                // 同步全窗口遮罩：主保存窗口展示保存中状态，其余窗口继续保持只读冻结遮罩。
+                self.sync_exit_prompt_ui(cx);
+                let target_ws = self
                     .inner
                     .borrow()
                     .windows
                     .iter()
-                    .map(|w| (w.id, w.workspace.clone()))
-                    .collect();
-                let mut target_ws = None;
-                for (id, ws) in windows {
-                    if id == window_id {
-                        target_ws = Some(ws.clone());
-                        let _ = ws.update(cx, |ws, cx| {
-                            if let Some(prompt) = &mut ws.exit_prompt {
-                                prompt.saving = true;
-                            } else {
-                                ws.exit_prompt = Some(shell::ExitPromptState {
-                                    dirty_count: 1,
-                                    file_name: String::new(),
-                                    host_label: String::new(),
-                                    remote_path: String::new(),
-                                    is_single_window: false,
-                                    is_update_install: false,
-                                    saving: true,
-                                });
-                            }
-                            cx.notify();
-                        });
-                    } else {
-                        let _ = ws.update(cx, |ws, cx| ws.set_exit_prompt(None, cx));
-                    }
-                }
+                    .find(|w| w.id == window_id)
+                    .map(|w| w.workspace.clone());
                 if let Some(ws) = target_ws {
                     let started = ws
                         .update(cx, |ws, cx| ws.trigger_exit_editor_save(cx))
@@ -984,9 +1124,26 @@ fn save_configured_data_dir_in(
     Ok(())
 }
 
+fn save_configured_data_dir_with_env_guard(
+    base_dir: &std::path::Path,
+    target_dir: &std::path::Path,
+    env_override_active: bool,
+) -> anyhow::Result<()> {
+    if env_override_active {
+        anyhow::bail!(
+            "Refusing to modify default data-dir.json while NEBULATERM_DATA_DIR / AI_SSH_DATA_DIR override is active"
+        );
+    }
+    save_configured_data_dir_in(base_dir, target_dir)
+}
+
 /// 将用户选择的数据存储目录持久化到默认配置引导文件，供下次启动自动加载。
 pub fn save_configured_data_dir(target_dir: &std::path::Path) -> anyhow::Result<()> {
-    save_configured_data_dir_in(&default_data_dir(), target_dir)
+    save_configured_data_dir_with_env_guard(
+        &default_data_dir(),
+        target_dir,
+        data_dir_env_override_active(),
+    )
 }
 
 /// 将当前工作区数据无损迁移至新目录；若目标目录已存在完整的既有 `workspace.db`（非上次失败残留），则校验并复用而不覆盖。
@@ -1033,45 +1190,12 @@ fn resolve_and_migrate_data_dir() -> anyhow::Result<PathBuf> {
     Ok(target_dir)
 }
 
-/// 当新数据目录尚无 `workspace.db` 且旧版 `AI-SSH` 目录存在数据时，执行无损复制迁移。
+/// 当新数据目录尚无完整工作区且旧版 `AI-SSH` 目录存在数据时，执行暂存化无损复制迁移（支持中断后续迁）。
 fn migrate_legacy_data_dir_if_needed(
     legacy_dir: &std::path::Path,
     target_dir: &std::path::Path,
-) -> std::io::Result<bool> {
-    if target_dir.join("workspace.db").exists() || !legacy_dir.join("workspace.db").is_file() {
-        return Ok(false);
-    }
-
-    std::fs::create_dir_all(target_dir)?;
-    for file_name in [
-        "workspace.db",
-        "workspace.db-wal",
-        "workspace.db-shm",
-        "known_hosts",
-    ] {
-        let src = legacy_dir.join(file_name);
-        let dst = target_dir.join(file_name);
-        if !dst.exists()
-            && std::fs::symlink_metadata(&src)
-                .map(|m| m.file_type().is_file())
-                .unwrap_or(false)
-        {
-            std::fs::copy(&src, &dst)?;
-        }
-    }
-
-    for dir_name in ["ai", "logs", "tools", "twemoji", "wallpapers"] {
-        let src = legacy_dir.join(dir_name);
-        let dst = target_dir.join(dir_name);
-        if std::fs::symlink_metadata(&src)
-            .map(|m| m.file_type().is_dir())
-            .unwrap_or(false)
-        {
-            migration::copy_dir_non_destructive(&src, &dst)?;
-        }
-    }
-
-    Ok(true)
+) -> anyhow::Result<bool> {
+    migration::migrate_legacy_ai_ssh_dir_staged(legacy_dir, target_dir)
 }
 
 fn run() -> anyhow::Result<()> {
@@ -1418,6 +1542,326 @@ mod tests {
         );
 
         drop(store);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m04_settings_migration_entrypoints_never_double_lease_in_single_or_dual_windows() {
+        use super::{
+            MigrationWindowParticipant, finish_migration_unlock_for, request_migration_for,
+            try_begin_migration_for,
+        };
+        use core_model::i18n::Lang;
+        use gpui::{App, AppContext, Context, EntityId, Global, WeakEntity};
+        use std::cell::{Cell, RefCell};
+        use std::path::PathBuf;
+        use std::rc::Rc;
+
+        struct FakeWorkspace {
+            migration_in_progress: bool,
+            confirmation: Option<PathBuf>,
+            last_error: Option<String>,
+            activity: crate::migration::WindowActivitySnapshot,
+        }
+
+        impl MigrationWindowParticipant for FakeWorkspace {
+            fn migration_lang(&self) -> Lang {
+                Lang::Zh
+            }
+
+            fn migration_activity(&self, _cx: &App) -> crate::migration::WindowActivitySnapshot {
+                self.activity.clone()
+            }
+
+            fn set_migration_busy(&mut self, active: bool, _cx: &mut Context<Self>) {
+                self.migration_in_progress = active;
+            }
+
+            fn notify_migration_already_busy(&mut self, _cx: &mut Context<Self>) {
+                self.last_error = Some("busy".into());
+            }
+
+            fn apply_migration_request(
+                &mut self,
+                target_dir: PathBuf,
+                activity: crate::migration::MigrationActivityReport,
+                _cx: &mut Context<Self>,
+            ) {
+                if activity.has_blockers() {
+                    self.confirmation = None;
+                    self.last_error = Some(activity.format_blocker_message(Lang::Zh));
+                } else {
+                    self.confirmation = Some(target_dir);
+                    self.last_error = None;
+                }
+            }
+
+            fn notify_migration_begin_error(&mut self, msg: String, _cx: &mut Context<Self>) {
+                self.last_error = Some(msg);
+            }
+        }
+
+        #[derive(Clone)]
+        struct FakeController {
+            windows: Rc<RefCell<Vec<WeakEntity<FakeWorkspace>>>>,
+            coordinator: crate::migration::MigrationCoordinator,
+        }
+
+        impl Global for FakeController {}
+
+        impl FakeController {
+            fn request_from(&self, source_ws: EntityId, target: PathBuf, cx: &mut App) {
+                let list = self.windows.borrow().clone();
+                request_migration_for(&self.coordinator, &list, source_ws, target, cx);
+            }
+
+            fn begin_and_finish_from(&self, source_ws: EntityId, cx: &mut App) -> bool {
+                let list = self.windows.borrow().clone();
+                if let Some((_ws, guard)) =
+                    try_begin_migration_for(&self.coordinator, &list, source_ws, cx)
+                {
+                    // 确认加锁期间所有窗口均进入 migration_in_progress 态
+                    for w in &list {
+                        assert!(w.read_with(cx, |ws, _| ws.migration_in_progress).unwrap());
+                    }
+                    finish_migration_unlock_for(&list, guard, cx);
+                    for w in &list {
+                        assert!(!w.read_with(cx, |ws, _| ws.migration_in_progress).unwrap());
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+
+        let completed = Rc::new(Cell::new(false));
+        let completed_clone = Rc::clone(&completed);
+        gpui::Application::headless().run(move |cx| {
+            // 1. 单窗口场景：选择目录 -> 弹出确认 -> 取消；恢复默认目录 -> 确认执行
+            let single = cx.new(|_| FakeWorkspace {
+                migration_in_progress: false,
+                confirmation: None,
+                last_error: None,
+                activity: crate::migration::WindowActivitySnapshot::default(),
+            });
+            let ctrl_single = FakeController {
+                windows: Rc::new(RefCell::new(vec![single.downgrade()])),
+                coordinator: crate::migration::MigrationCoordinator::default(),
+            };
+            cx.set_global(ctrl_single);
+
+            // 模拟选择目录后在顶层 cx.update 调用 request_from
+            let single_id = single.entity_id();
+            cx.global::<FakeController>().clone().request_from(
+                single_id,
+                PathBuf::from("/tmp/chosen-single"),
+                cx,
+            );
+            assert_eq!(
+                single.read(cx).confirmation.as_deref(),
+                Some(std::path::Path::new("/tmp/chosen-single"))
+            );
+            // 用户取消确认
+            single.update(cx, |ws, _| ws.confirmation = None);
+
+            // 模拟设置页点击“恢复默认目录”在 Workspace update 闭包内通过 cx.defer 调度
+            single.update(cx, |_, cx| {
+                let ctrl = cx.global::<FakeController>().clone();
+                let id = cx.entity_id();
+                cx.defer(move |cx| {
+                    ctrl.request_from(id, PathBuf::from("/tmp/default-single"), cx);
+                });
+            });
+
+            // 2. 双窗口场景：恢复默认目录（defer）-> 确认迁移（defer）-> 零 double_lease_panic
+            let ws1 = cx.new(|_| FakeWorkspace {
+                migration_in_progress: false,
+                confirmation: None,
+                last_error: None,
+                activity: crate::migration::WindowActivitySnapshot::default(),
+            });
+            let ws2 = cx.new(|_| FakeWorkspace {
+                migration_in_progress: false,
+                confirmation: None,
+                last_error: None,
+                activity: crate::migration::WindowActivitySnapshot::default(),
+            });
+            let ctrl_dual = FakeController {
+                windows: Rc::new(RefCell::new(vec![ws1.downgrade(), ws2.downgrade()])),
+                coordinator: crate::migration::MigrationCoordinator::default(),
+            };
+            cx.set_global(ctrl_dual);
+
+            let ws1_for_assert = ws1.clone();
+            let ws2_for_assert = ws2.clone();
+            // 先验证 M05 跨窗口阻断：窗口 2 存在打开的配置编辑器时，窗口 1 触发迁移必须被拦截
+            ws2.update(cx, |ws, _| ws.activity.open_config_editors = 1);
+            let ws1_id = ws1.entity_id();
+            cx.global::<FakeController>().clone().request_from(
+                ws1_id,
+                PathBuf::from("/tmp/dual-blocked"),
+                cx,
+            );
+            assert!(ws1.read(cx).confirmation.is_none());
+            assert!(
+                ws1.read(cx)
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|m| m.contains("配置编辑"))
+            );
+            ws2.update(cx, |ws, _| ws.activity.open_config_editors = 0);
+
+            ws1.update(cx, |_, cx| {
+                let ctrl = cx.global::<FakeController>().clone();
+                let id = cx.entity_id();
+                cx.defer(move |cx| {
+                    ctrl.request_from(id, PathBuf::from("/tmp/dual-target"), cx);
+                    assert_eq!(
+                        ws1_for_assert.read(cx).confirmation.as_deref(),
+                        Some(std::path::Path::new("/tmp/dual-target"))
+                    );
+                    // 接着在 ws1.update 确认弹窗回调内通过 cx.defer 触发执行（与 Confirmation::MigrateDataDir 完全同构）
+                    ws1_for_assert.update(cx, |ws, cx| {
+                        let target = ws.confirmation.take().unwrap();
+                        assert_eq!(target, PathBuf::from("/tmp/dual-target"));
+                        let ctrl2 = cx.global::<FakeController>().clone();
+                        let id2 = cx.entity_id();
+                        let ws2_inner = ws2_for_assert.clone();
+                        let done_flag = Rc::clone(&completed_clone);
+                        cx.defer(move |cx| {
+                            assert!(ctrl2.begin_and_finish_from(id2, cx));
+                            assert!(!ws2_inner.read(cx).migration_in_progress);
+                            done_flag.set(true);
+                            // Linux HeadlessClient 的 calloop::EventLoop::run 在入口会重置 stop_signal，
+                            // 因此通过前景任务投递 cx.quit()，确保在事件循环启动后立即退出（跨 Windows/Linux/macOS 通用）。
+                            cx.spawn(async move |cx| {
+                                let _ = cx.update(|cx| cx.quit());
+                            })
+                            .detach();
+                        });
+                    });
+                });
+            });
+        });
+        assert!(
+            completed.get(),
+            "all deferred GPUI migration flows must complete cleanly"
+        );
+    }
+
+    #[test]
+    fn m12_isolated_env_override_forbids_writing_default_data_dir_config() {
+        use super::save_configured_data_dir_with_env_guard;
+
+        let base =
+            std::env::temp_dir().join(format!("nebulaterm-m12-env-{}", core_model::new_id()));
+        let default_dir = base.join("NebulaTerm");
+        let existing_custom = base.join("ExistingCustom");
+        let isolated_dir = base.join("Isolated");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        std::fs::create_dir_all(&existing_custom).unwrap();
+        std::fs::create_dir_all(&isolated_dir).unwrap();
+
+        // 预设普通启动时的自定义目录引导文件
+        save_configured_data_dir_in(&default_dir, &existing_custom).unwrap();
+        assert_eq!(
+            load_configured_data_dir_from(&default_dir).as_deref(),
+            Some(existing_custom.as_path())
+        );
+
+        // 隔离模式（env_override_active = true）下严禁改写或清除默认目录的 data-dir.json
+        assert!(
+            save_configured_data_dir_with_env_guard(&default_dir, &isolated_dir, true).is_err(),
+            "env-isolated workspace must refuse writing default data-dir.json"
+        );
+        assert!(
+            save_configured_data_dir_with_env_guard(&default_dir, &default_dir, true).is_err(),
+            "env-isolated workspace must refuse resetting default data-dir.json"
+        );
+        assert_eq!(
+            load_configured_data_dir_from(&default_dir).as_deref(),
+            Some(existing_custom.as_path()),
+            "default data-dir.json must remain untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m12_legacy_ai_ssh_migration_resumes_after_interruption_and_completes_all_subdirs() {
+        let base =
+            std::env::temp_dir().join(format!("nebulaterm-m12-legacy-{}", core_model::new_id()));
+        let legacy = base.join("AI-SSH");
+        let target = base.join("NebulaTerm");
+
+        std::fs::create_dir_all(legacy.join("ai")).unwrap();
+        std::fs::create_dir_all(legacy.join("logs")).unwrap();
+        std::fs::create_dir_all(legacy.join("tools").join("qoder")).unwrap();
+        std::fs::write(legacy.join("workspace.db"), b"legacy-db-bytes").unwrap();
+        std::fs::write(legacy.join("known_hosts"), b"host ssh-ed25519 AAAA\n").unwrap();
+        std::fs::write(legacy.join("ai").join("history.json"), b"[1,2,3]").unwrap();
+        std::fs::write(legacy.join("logs").join("s1.log"), b"log-1").unwrap();
+        std::fs::write(legacy.join("tools").join("qoder").join("bin.txt"), b"ok").unwrap();
+
+        // 模拟上次旧版启动迁移中途中断：目标已有未完成标记与半残 workspace.db/logs，漏掉了 ai 与 tools
+        std::fs::create_dir_all(target.join("logs")).unwrap();
+        std::fs::write(target.join("workspace.db"), b"partial-db").unwrap();
+        std::fs::write(target.join("logs").join("s1.log"), b"bad").unwrap();
+        std::fs::write(
+            target.join(crate::migration::INCOMPLETE_MARKER_NAME),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "version": 2,
+                "phase": "promoting",
+                "owned_files": {
+                    "logs/s1.log": "old-hash"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 重启后再次执行旧版迁移：绝不能被半残 workspace.db 误判跳过，必须续迁补齐全部子目录并清理未完成标记
+        let migrated = migrate_legacy_data_dir_if_needed(&legacy, &target).unwrap();
+        assert!(
+            migrated,
+            "interrupted legacy AI-SSH migration must resume instead of skipping"
+        );
+        assert_eq!(
+            std::fs::read(target.join("workspace.db")).unwrap(),
+            b"legacy-db-bytes"
+        );
+        assert_eq!(
+            std::fs::read(target.join("known_hosts")).unwrap(),
+            b"host ssh-ed25519 AAAA\n"
+        );
+        assert_eq!(
+            std::fs::read(target.join("ai").join("history.json")).unwrap(),
+            b"[1,2,3]"
+        );
+        assert_eq!(
+            std::fs::read(target.join("logs").join("s1.log")).unwrap(),
+            b"log-1"
+        );
+        assert_eq!(
+            std::fs::read(target.join("tools").join("qoder").join("bin.txt")).unwrap(),
+            b"ok"
+        );
+        assert!(
+            !target
+                .join(crate::migration::INCOMPLETE_MARKER_NAME)
+                .exists()
+        );
+        assert!(!target.join(crate::migration::STAGING_DIR_NAME).exists());
+        assert!(
+            target
+                .join(crate::migration::COMPLETE_MARKER_NAME)
+                .is_file()
+        );
+
+        // 完成后再次启动不再重复迁移
+        assert!(!migrate_legacy_data_dir_if_needed(&legacy, &target).unwrap());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

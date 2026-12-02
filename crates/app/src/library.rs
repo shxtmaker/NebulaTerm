@@ -10,7 +10,6 @@ use core_model::{
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
 use std::collections::HashMap;
-#[cfg(test)]
 use std::path::PathBuf;
 
 use crate::{
@@ -21,6 +20,7 @@ use crate::{
 };
 
 pub struct LibraryEditor {
+    workspace_dir: PathBuf,
     page: Page,
     original_id: Option<String>,
     form: LibraryForm,
@@ -379,6 +379,7 @@ impl Workspace {
             _ => return,
         };
         self.library_editor = Some(LibraryEditor {
+            workspace_dir: self.data_dir.clone(),
             page,
             original_id: id,
             form,
@@ -392,6 +393,18 @@ impl Workspace {
         let Some(editor) = &self.library_editor else {
             return;
         };
+        if let Err(err) = crate::migration::ensure_draft_workspace_matches(
+            &editor.workspace_dir,
+            &self.data_dir,
+            lang,
+        ) {
+            let msg = err.to_string();
+            if let Some(editor) = &mut self.library_editor {
+                editor.error = msg.clone();
+            }
+            self.message(msg, true, cx);
+            return;
+        }
         let editing = editor.original_id.is_some();
         let result = editor.item(lang, cx).and_then(|item| {
             if let LibraryItem::Forward(forward) = &item {
@@ -488,6 +501,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.library_editor = Some(LibraryEditor {
+            workspace_dir: self.data_dir.clone(),
             page,
             original_id: Some(id),
             form: LibraryForm::Delete { name },
@@ -501,6 +515,18 @@ impl Workspace {
         let Some(editor) = &self.library_editor else {
             return;
         };
+        if let Err(err) = crate::migration::ensure_draft_workspace_matches(
+            &editor.workspace_dir,
+            &self.data_dir,
+            lang,
+        ) {
+            let msg = err.to_string();
+            if let Some(editor) = &mut self.library_editor {
+                editor.error = msg.clone();
+            }
+            self.message(msg, true, cx);
+            return;
+        }
         if !matches!(editor.form, LibraryForm::Delete { .. }) {
             return;
         }
@@ -1693,6 +1719,13 @@ impl Workspace {
 
     fn render_library_activity(&self, cx: &mut Context<Self>) -> Div {
         let lang = self.lang();
+        let shown = self.audit.len();
+        let total = self.audit_total_count.max(shown);
+        let has_more = self.audit_next_cursor.is_some();
+        let count_text = match lang {
+            Lang::Zh => format!("已显示 {shown} / 共 {total} 条"),
+            Lang::En => format!("Showing {shown} / {total}"),
+        };
         div()
             .flex()
             .flex_col()
@@ -1700,9 +1733,11 @@ impl Workspace {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_3()
                     .child(hint(tr(lang, "audit.hint").to_owned()))
+                    .child(badge(count_text, theme::accent()))
                     .child(div().flex_1())
                     .child(
                         compact_icon_button(
@@ -1712,11 +1747,8 @@ impl Workspace {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             let lang = this.lang();
-                            match this.store.audit_events(200) {
-                                Ok(events) => {
-                                    this.audit = events;
-                                    cx.notify();
-                                }
+                            match this.reload_audit_first_page() {
+                                Ok(()) => cx.notify(),
                                 Err(error) => this.message(
                                     format!("{}: {error:#}", tr(lang, "audit.load_failed")),
                                     true,
@@ -1775,6 +1807,28 @@ impl Workspace {
                         tr(lang, "audit.outcome_prefix")
                     )))
             }))
+            .when(!self.audit.is_empty(), |body| {
+                body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .py_2()
+                        .child(if has_more {
+                            compact_icon_button(
+                                "audit-load-more",
+                                AppIcon::ChevronDown,
+                                tr(lang, "audit.load_more").to_owned(),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_more_audit_events(cx);
+                            }))
+                            .into_any_element()
+                        } else {
+                            hint(tr(lang, "audit.all_loaded").to_owned()).into_any_element()
+                        }),
+                )
+            })
     }
 
     pub fn render_library(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {

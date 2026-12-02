@@ -92,12 +92,218 @@ pub enum MonitorMode {
     Remote,
 }
 
+/// 远程 SSH 监控目标身份键（包含主机 ID、地址、端口与用户名，用于强绑定采样与进程操作）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MonitorTargetKey {
+    pub host_id: String,
+    pub address: String,
+    pub port: u16,
+    pub username: String,
+}
+
+impl MonitorTargetKey {
+    pub fn from_host(host: &Host) -> Self {
+        Self {
+            host_id: host.id.clone(),
+            address: host.address.clone(),
+            port: host.port,
+            username: host.username.clone(),
+        }
+    }
+}
+
 /// 远程 SSH 监控目标参数。
 #[derive(Clone)]
 pub struct RemoteMonitorTarget {
     pub host: Host,
     pub options: SshOptions,
     pub askpass: Option<AskpassSecret>,
+}
+
+/// 监控采样目标切换与在途采样代际协调器（纯逻辑状态机）。
+#[derive(Debug, Clone)]
+pub struct RemoteSampleCoordinator {
+    pub target_generation: u64,
+    pub current_key: Option<MonitorTargetKey>,
+    pub sampling_in_flight: bool,
+    pub resample_after_inflight: bool,
+}
+
+impl Default for RemoteSampleCoordinator {
+    fn default() -> Self {
+        Self {
+            target_generation: 1,
+            current_key: None,
+            sampling_in_flight: false,
+            resample_after_inflight: false,
+        }
+    }
+}
+
+fn next_target_generation(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 { 1 } else { next }
+}
+
+impl RemoteSampleCoordinator {
+    /// 切换远程目标；返回 `true` 表示目标身份已变化。
+    pub fn switch_target(&mut self, next_key: Option<MonitorTargetKey>, want_sample: bool) -> bool {
+        let changed = self.current_key != next_key;
+        self.current_key = next_key;
+        if changed {
+            self.target_generation = next_target_generation(self.target_generation);
+            if self.current_key.is_none() {
+                self.resample_after_inflight = false;
+            } else if self.sampling_in_flight && want_sample {
+                self.resample_after_inflight = true;
+            }
+        }
+        changed
+    }
+
+    /// 尝试发起采样；返回 `Some((generation, key_snapshot))` 表示允许发往后台，否则返回 `None`。
+    pub fn begin_sample(
+        &mut self,
+        reschedule_if_busy: bool,
+    ) -> Option<(u64, Option<MonitorTargetKey>)> {
+        if self.sampling_in_flight {
+            if reschedule_if_busy && self.current_key.is_some() {
+                self.resample_after_inflight = true;
+            }
+            return None;
+        }
+        self.sampling_in_flight = true;
+        self.resample_after_inflight = false;
+        Some((self.target_generation, self.current_key.clone()))
+    }
+
+    /// 采样回调返回；返回 `(accept_remote_result, should_trigger_followup_sample)`。
+    pub fn finish_sample(
+        &mut self,
+        sample_gen: u64,
+        sample_key: &Option<MonitorTargetKey>,
+    ) -> (bool, bool) {
+        self.sampling_in_flight = false;
+        let accept = self.target_generation == sample_gen && &self.current_key == sample_key;
+        let followup =
+            std::mem::take(&mut self.resample_after_inflight) && self.current_key.is_some();
+        (accept, followup)
+    }
+}
+
+/// 进程终止待确认项（强绑定目标主机身份与代际号）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingKill {
+    pub process: RemoteProcess,
+    pub target_generation: u64,
+    pub target_key: MonitorTargetKey,
+    pub host_label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillRejectReason {
+    NoTarget,
+    TargetChanged,
+    AlreadyKilling,
+}
+
+/// 远程进程管理弹窗纯逻辑状态机（与 `RemoteProcessModal` 共享决策逻辑）。
+#[derive(Debug, Clone)]
+pub struct ProcessModalGuard {
+    pub target_generation: u64,
+    pub current_key: Option<MonitorTargetKey>,
+    pub processes_generation: Option<u64>,
+    pub processes: Vec<RemoteProcess>,
+    pub pending_kill: Option<PendingKill>,
+    pub killing: bool,
+    pub killing_generation: Option<u64>,
+    pub status_message: Option<(String, bool)>,
+}
+
+impl Default for ProcessModalGuard {
+    fn default() -> Self {
+        Self {
+            target_generation: 1,
+            current_key: None,
+            processes_generation: None,
+            processes: Vec::new(),
+            pending_kill: None,
+            killing: false,
+            killing_generation: None,
+            status_message: None,
+        }
+    }
+}
+
+impl ProcessModalGuard {
+    pub fn set_target(&mut self, generation: u64, key: Option<MonitorTargetKey>) {
+        if self.target_generation != generation || self.current_key != key {
+            self.target_generation = generation;
+            self.current_key = key;
+            self.processes.clear();
+            self.processes_generation = None;
+            self.pending_kill = None;
+            self.status_message = None;
+            self.killing = false;
+            self.killing_generation = None;
+        }
+    }
+
+    pub fn set_processes(&mut self, generation: u64, mut processes: Vec<RemoteProcess>) -> bool {
+        if generation != self.target_generation {
+            return false;
+        }
+        sort_processes_by_cpu_desc(&mut processes);
+        self.processes = processes;
+        self.processes_generation = Some(generation);
+        true
+    }
+
+    pub fn begin_kill(
+        &mut self,
+        pending: &PendingKill,
+    ) -> Result<(u64, MonitorTargetKey, u32), KillRejectReason> {
+        let Some(current_key) = self.current_key.clone() else {
+            self.pending_kill = None;
+            return Err(KillRejectReason::NoTarget);
+        };
+        if pending.target_generation != self.target_generation
+            || pending.target_key != current_key
+            || self.processes_generation != Some(self.target_generation)
+        {
+            self.pending_kill = None;
+            return Err(KillRejectReason::TargetChanged);
+        }
+        if self.killing && self.killing_generation == Some(self.target_generation) {
+            return Err(KillRejectReason::AlreadyKilling);
+        }
+        self.killing = true;
+        self.killing_generation = Some(self.target_generation);
+        self.pending_kill = None;
+        Ok((self.target_generation, current_key, pending.process.pid))
+    }
+
+    pub fn finish_kill(
+        &mut self,
+        kill_gen: u64,
+        kill_key: &MonitorTargetKey,
+        pid: u32,
+        ok: bool,
+        message: String,
+    ) -> bool {
+        if self.killing_generation == Some(kill_gen) {
+            self.killing = false;
+            self.killing_generation = None;
+        }
+        if self.target_generation != kill_gen || self.current_key.as_ref() != Some(kill_key) {
+            return false;
+        }
+        self.status_message = Some((message, !ok));
+        if ok {
+            self.processes.retain(|p| p.pid != pid);
+        }
+        true
+    }
 }
 
 /// 将数据序列映射为折线图归一化点集 `(x_norm, y_norm)`，其中 `x_norm ∈ [0, 1]`，`y_norm ∈ [0, 1]`（0 为底部，1 为顶部）。
@@ -207,11 +413,6 @@ pub fn filter_processes<'a>(procs: &'a [RemoteProcess], query: &str) -> Vec<&'a 
         .collect()
 }
 
-#[derive(Clone)]
-struct PendingKill {
-    process: RemoteProcess,
-}
-
 type CloseCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 type RefreshCallback = Arc<dyn Fn(&mut App) + Send + Sync>;
 type SampleBatchOutcome = (
@@ -223,12 +424,9 @@ type SampleBatchOutcome = (
 pub struct RemoteProcessModal {
     pub lang: Lang,
     last_placeholder_lang: Lang,
-    processes: Vec<RemoteProcess>,
+    guard: ProcessModalGuard,
     target: Option<RemoteMonitorTarget>,
     search: Option<Entity<InputState>>,
-    pending_kill: Option<PendingKill>,
-    killing: bool,
-    status_message: Option<(String, bool)>,
     on_close: Option<CloseCallback>,
     on_refresh_requested: Option<RefreshCallback>,
 }
@@ -238,12 +436,9 @@ impl RemoteProcessModal {
         Self {
             lang,
             last_placeholder_lang: lang,
-            processes: Vec::new(),
+            guard: ProcessModalGuard::default(),
             target: None,
             search: None,
-            pending_kill: None,
-            killing: false,
-            status_message: None,
             on_close: None,
             on_refresh_requested: None,
         }
@@ -254,16 +449,29 @@ impl RemoteProcessModal {
         cx.notify();
     }
 
-    pub fn set_target(&mut self, target: Option<RemoteMonitorTarget>, cx: &mut Context<Self>) {
+    pub fn set_target(
+        &mut self,
+        generation: u64,
+        target: Option<RemoteMonitorTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = target
+            .as_ref()
+            .map(|t| MonitorTargetKey::from_host(&t.host));
+        self.guard.set_target(generation, key);
         self.target = target;
-        self.pending_kill = None;
         cx.notify();
     }
 
-    pub fn set_processes(&mut self, mut processes: Vec<RemoteProcess>, cx: &mut Context<Self>) {
-        sort_processes_by_cpu_desc(&mut processes);
-        self.processes = processes;
-        cx.notify();
+    pub fn set_processes(
+        &mut self,
+        generation: u64,
+        processes: Vec<RemoteProcess>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.guard.set_processes(generation, processes) {
+            cx.notify();
+        }
     }
 
     pub fn set_on_close(
@@ -291,18 +499,38 @@ impl RemoteProcessModal {
         entity
     }
 
-    fn execute_kill(&mut self, pid: u32, signal: RemoteSignal, cx: &mut Context<Self>) {
+    fn execute_kill(&mut self, pending: PendingKill, signal: RemoteSignal, cx: &mut Context<Self>) {
+        let (kill_gen, kill_key, pid) = match self.guard.begin_kill(&pending) {
+            Ok(tuple) => tuple,
+            Err(KillRejectReason::NoTarget) => {
+                self.guard.status_message =
+                    Some((tr(self.lang, "monitor.unavailable").into(), true));
+                cx.notify();
+                return;
+            }
+            Err(KillRejectReason::TargetChanged) => {
+                self.guard.status_message =
+                    Some((tr(self.lang, "process.target_changed_aborted").into(), true));
+                cx.notify();
+                return;
+            }
+            Err(KillRejectReason::AlreadyKilling) => return,
+        };
         let Some(target) = self.target.clone() else {
-            self.status_message = Some((tr(self.lang, "monitor.unavailable").into(), true));
-            self.pending_kill = None;
+            self.guard.killing = false;
+            self.guard.killing_generation = None;
+            self.guard.status_message = Some((tr(self.lang, "monitor.unavailable").into(), true));
             cx.notify();
             return;
         };
-        if self.killing {
+        if MonitorTargetKey::from_host(&target.host) != kill_key {
+            self.guard.killing = false;
+            self.guard.killing_generation = None;
+            self.guard.status_message =
+                Some((tr(self.lang, "process.target_changed_aborted").into(), true));
+            cx.notify();
             return;
         }
-        self.killing = true;
-        self.pending_kill = None;
         let lang = self.lang;
         cx.spawn(async move |this, cx| {
             let outcome = smol::unblock(move || {
@@ -317,24 +545,24 @@ impl RemoteProcessModal {
             .await;
 
             let _ = this.update(cx, |view, cx| {
-                view.killing = false;
-                match outcome {
-                    Ok(()) => {
-                        view.status_message = Some((
-                            format!("{} (PID {pid})", tr(lang, "process.kill_success")),
-                            false,
-                        ));
-                        view.processes.retain(|p| p.pid != pid);
-                        if let Some(cb) = view.on_refresh_requested.clone() {
-                            cb(cx);
-                        }
-                    }
-                    Err(err) => {
-                        view.status_message = Some((
-                            format!("{}: {err:#}", tr(lang, "process.kill_failed")),
-                            true,
-                        ));
-                    }
+                let (ok, message) = match outcome {
+                    Ok(()) => (
+                        true,
+                        format!("{} (PID {pid})", tr(lang, "process.kill_success")),
+                    ),
+                    Err(err) => (
+                        false,
+                        format!("{}: {err:#}", tr(lang, "process.kill_failed")),
+                    ),
+                };
+                let applied = view
+                    .guard
+                    .finish_kill(kill_gen, &kill_key, pid, ok, message);
+                if applied
+                    && ok
+                    && let Some(cb) = view.on_refresh_requested.clone()
+                {
+                    cb(cx);
                 }
                 cx.notify();
             });
@@ -353,13 +581,17 @@ impl Render for RemoteProcessModal {
             search_entity.update(cx, |state, cx| state.set_placeholder(ph, window, cx));
         }
         let query = search_entity.read(cx).value().to_string();
-        let filtered: Vec<RemoteProcess> = filter_processes(&self.processes, &query)
+        let filtered: Vec<RemoteProcess> = filter_processes(&self.guard.processes, &query)
             .into_iter()
             .cloned()
             .collect();
 
         let lang = self.lang;
         let has_target = self.target.is_some();
+        let target_host_label = self
+            .target
+            .as_ref()
+            .map(|t| format!("{} ({})", t.host.label, t.host.address));
 
         div()
             .id("remote-process-modal-backdrop")
@@ -404,6 +636,9 @@ impl Render for RemoteProcessModal {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(tr(lang, "process.title").to_owned()),
                             )
+                            .when_some(target_host_label, |row, label| {
+                                row.child(badge(label, theme::green()))
+                            })
                             .child(badge(
                                 format!("{} {}", filtered.len(), tr(lang, "process.procs_unit")),
                                 theme::accent(),
@@ -444,7 +679,7 @@ impl Render for RemoteProcessModal {
                                 .cleanable(true),
                         ),
                     )
-                    .when_some(self.status_message.as_ref(), |el, (msg, is_err)| {
+                    .when_some(self.guard.status_message.as_ref(), |el, (msg, is_err)| {
                         el.child(
                             div()
                                 .px_3()
@@ -464,10 +699,13 @@ impl Render for RemoteProcessModal {
                                 .child(msg.clone()),
                         )
                     })
-                    .when_some(self.pending_kill.as_ref(), |el, pending| {
+                    .when_some(self.guard.pending_kill.as_ref(), |el, pending| {
                         let pid = pending.process.pid;
                         let cmd = pending.process.command.clone();
                         let user = pending.process.user.clone();
+                        let host_label = pending.host_label.clone();
+                        let pending_for_term = pending.clone();
+                        let pending_for_kill = pending.clone();
                         el.child(
                             div()
                                 .p_3()
@@ -488,7 +726,7 @@ impl Render for RemoteProcessModal {
                                         .text_color(theme::red())
                                         .child(icon(AppIcon::TriangleAlert, 15.))
                                         .child(format!(
-                                            "{} PID {pid} ({user})",
+                                            "{} [{host_label}] PID {pid} ({user})",
                                             tr(lang, "process.kill_confirm")
                                         )),
                                 )
@@ -513,7 +751,7 @@ impl Render for RemoteProcessModal {
                                             )
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| {
-                                                    this.pending_kill = None;
+                                                    this.guard.pending_kill = None;
                                                     cx.notify();
                                                 }),
                                             ),
@@ -528,7 +766,11 @@ impl Render for RemoteProcessModal {
                                             .text_color(theme::amber())
                                             .on_click(
                                                 cx.listener(move |this, _, _, cx| {
-                                                    this.execute_kill(pid, RemoteSignal::Term, cx);
+                                                    this.execute_kill(
+                                                        pending_for_term.clone(),
+                                                        RemoteSignal::Term,
+                                                        cx,
+                                                    );
                                                 }),
                                             ),
                                         )
@@ -542,7 +784,11 @@ impl Render for RemoteProcessModal {
                                             .border_color(theme::red())
                                             .on_click(
                                                 cx.listener(move |this, _, _, cx| {
-                                                    this.execute_kill(pid, RemoteSignal::Kill, cx);
+                                                    this.execute_kill(
+                                                        pending_for_kill.clone(),
+                                                        RemoteSignal::Kill,
+                                                        cx,
+                                                    );
                                                 }),
                                             ),
                                         ),
@@ -710,7 +956,7 @@ impl Render for RemoteProcessModal {
                                                     cx.write_to_clipboard(
                                                         ClipboardItem::new_string(pid_str.clone()),
                                                     );
-                                                    this.status_message = Some((
+                                                    this.guard.status_message = Some((
                                                         format!(
                                                             "{} {pid}",
                                                             tr(this.lang, "process.pid_copied")
@@ -729,10 +975,27 @@ impl Render for RemoteProcessModal {
                                                 .h(px(24.))
                                                 .px_2()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.pending_kill = Some(PendingKill {
-                                                        process: proc_for_kill.clone(),
-                                                    });
-                                                    cx.notify();
+                                                    if let Some(target) = this.target.as_ref()
+                                                        && this.guard.processes_generation
+                                                            == Some(this.guard.target_generation)
+                                                    {
+                                                        this.guard.pending_kill =
+                                                            Some(PendingKill {
+                                                                process: proc_for_kill.clone(),
+                                                                target_generation: this
+                                                                    .guard
+                                                                    .target_generation,
+                                                                target_key:
+                                                                    MonitorTargetKey::from_host(
+                                                                        &target.host,
+                                                                    ),
+                                                                host_label: target
+                                                                    .host
+                                                                    .label
+                                                                    .clone(),
+                                                            });
+                                                        cx.notify();
+                                                    }
                                                 })),
                                             ),
                                     )
@@ -752,10 +1015,11 @@ pub struct ResourceMonitorView {
     local_samples: SampleRingBuffer<ResourceSample>,
     remote_samples: SampleRingBuffer<ResourceSample>,
     remote_processes: Vec<RemoteProcess>,
+    remote_processes_generation: Option<u64>,
     remote_target: Option<RemoteMonitorTarget>,
     local_sampler: Arc<Mutex<LocalMonitorSampler>>,
     remote_sampler: Arc<Mutex<RemoteMonitorSampler>>,
-    sampling_in_flight: bool,
+    sample_coord: RemoteSampleCoordinator,
     last_error: Option<String>,
     processes_modal_open: bool,
     process_modal: Entity<RemoteProcessModal>,
@@ -777,7 +1041,7 @@ impl ResourceMonitorView {
             let refresh_weak = entity_weak;
             modal.set_on_refresh_requested(move |cx| {
                 let _ = refresh_weak.update(cx, |view, cx| {
-                    view.trigger_sample(cx);
+                    view.trigger_sample_with_reschedule(true, cx);
                 });
             });
             modal
@@ -814,10 +1078,11 @@ impl ResourceMonitorView {
             local_samples: SampleRingBuffer::new(DEFAULT_RING_CAPACITY),
             remote_samples: SampleRingBuffer::new(DEFAULT_RING_CAPACITY),
             remote_processes: Vec::new(),
+            remote_processes_generation: None,
             remote_target: None,
             local_sampler: Arc::new(Mutex::new(LocalMonitorSampler::new())),
             remote_sampler: Arc::new(Mutex::new(RemoteMonitorSampler::new())),
-            sampling_in_flight: false,
+            sample_coord: RemoteSampleCoordinator::default(),
             last_error: None,
             processes_modal_open: false,
             process_modal,
@@ -858,7 +1123,7 @@ impl ResourceMonitorView {
         }
         self.mode = mode;
         self.last_error = None;
-        self.trigger_sample(cx);
+        self.trigger_sample_with_reschedule(mode == MonitorMode::Remote, cx);
         cx.notify();
     }
 
@@ -873,13 +1138,10 @@ impl ResourceMonitorView {
         askpass: Option<AskpassSecret>,
         cx: &mut Context<Self>,
     ) {
-        let changed = match (&self.remote_target, &host) {
-            (Some(prev), Some(next)) => {
-                prev.host.id != next.id || prev.host.address != next.address
-            }
-            (None, None) => false,
-            _ => true,
-        };
+        let next_key = host.as_ref().map(MonitorTargetKey::from_host);
+        let want_sample = next_key.is_some()
+            && ((self.visible && self.mode == MonitorMode::Remote) || self.processes_modal_open);
+        let changed = self.sample_coord.switch_target(next_key, want_sample);
         self.remote_target = host.map(|h| RemoteMonitorTarget {
             host: h,
             options,
@@ -888,29 +1150,35 @@ impl ResourceMonitorView {
         if changed {
             self.remote_samples.clear();
             self.remote_processes.clear();
-            if let Ok(mut sampler) = self.remote_sampler.lock() {
-                sampler.reset();
-            }
+            self.remote_processes_generation = None;
+            self.last_error = None;
+            // 替换全新采样器，既避免阻塞等待在途旧采样释放锁，又隔离前后主机的计数器增量基线。
+            self.remote_sampler = Arc::new(Mutex::new(RemoteMonitorSampler::new()));
         }
         if self.remote_target.is_none() && self.mode == MonitorMode::Remote {
             self.mode = MonitorMode::Local;
         }
         let target_clone = self.remote_target.clone();
-        self.process_modal
-            .update(cx, |modal, cx| modal.set_target(target_clone, cx));
-        if self.visible && self.mode == MonitorMode::Remote {
-            self.trigger_sample(cx);
+        let target_gen = self.sample_coord.target_generation;
+        self.process_modal.update(cx, |modal, cx| {
+            modal.set_target(target_gen, target_clone, cx)
+        });
+        if want_sample {
+            self.trigger_sample_with_reschedule(true, cx);
         }
         cx.notify();
     }
 
     pub fn open_processes_modal(&mut self, cx: &mut Context<Self>) {
         self.processes_modal_open = true;
-        let procs = self.remote_processes.clone();
-        self.process_modal
-            .update(cx, |modal, cx| modal.set_processes(procs, cx));
+        let current_gen = self.sample_coord.target_generation;
+        if self.remote_processes_generation == Some(current_gen) {
+            let procs = self.remote_processes.clone();
+            self.process_modal
+                .update(cx, |modal, cx| modal.set_processes(current_gen, procs, cx));
+        }
         if self.remote_target.is_some() {
-            self.trigger_sample(cx);
+            self.trigger_sample_with_reschedule(true, cx);
         }
         cx.notify();
     }
@@ -921,9 +1189,10 @@ impl ResourceMonitorView {
     }
 
     pub fn trigger_sample(&mut self, cx: &mut Context<Self>) {
-        if self.sampling_in_flight {
-            return;
-        }
+        self.trigger_sample_with_reschedule(false, cx);
+    }
+
+    fn trigger_sample_with_reschedule(&mut self, reschedule_if_busy: bool, cx: &mut Context<Self>) {
         let mode = self.mode;
         let target = self.remote_target.clone();
         // 当进程弹窗打开时，即使处于 Local 图表模式也同步刷新远端进程列表
@@ -935,7 +1204,10 @@ impl ResourceMonitorView {
             return;
         }
 
-        self.sampling_in_flight = true;
+        let Some((sample_gen, sample_key)) = self.sample_coord.begin_sample(reschedule_if_busy)
+        else {
+            return;
+        };
         let local_sampler = Arc::clone(&self.local_sampler);
         let remote_sampler = Arc::clone(&self.remote_sampler);
 
@@ -968,24 +1240,37 @@ impl ResourceMonitorView {
             .await;
 
             let _ = this.update(cx, |view, cx| {
-                view.sampling_in_flight = false;
+                let (accept_remote, followup) =
+                    view.sample_coord.finish_sample(sample_gen, &sample_key);
                 match result {
                     Ok((local_sample, remote_data)) => {
-                        view.last_error = None;
+                        if !need_remote || accept_remote {
+                            view.last_error = None;
+                        }
                         if let Some(sample) = local_sample {
                             view.local_samples.push(sample);
                         }
-                        if let Some((sample, mut procs)) = remote_data {
+                        if accept_remote && let Some((sample, mut procs)) = remote_data {
                             view.remote_samples.push(sample);
                             sort_processes_by_cpu_desc(&mut procs);
                             view.remote_processes = procs.clone();
+                            view.remote_processes_generation = Some(sample_gen);
                             view.process_modal
-                                .update(cx, |modal, cx| modal.set_processes(procs, cx));
+                                .update(cx, |modal, cx| modal.set_processes(sample_gen, procs, cx));
                         }
                     }
                     Err(err) => {
-                        view.last_error = Some(format!("{err:#}"));
+                        if !need_remote || accept_remote {
+                            view.last_error = Some(format!("{err:#}"));
+                        }
                     }
+                }
+                if followup
+                    && view.remote_target.is_some()
+                    && ((view.visible && view.mode == MonitorMode::Remote)
+                        || view.processes_modal_open)
+                {
+                    view.trigger_sample_with_reschedule(false, cx);
                 }
                 cx.notify();
             });
@@ -1621,5 +1906,126 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2.0 KB");
         assert_eq!(format_rate(1_048_576), "1.0 MB/s");
+    }
+
+    fn key_a() -> MonitorTargetKey {
+        MonitorTargetKey {
+            host_id: "host-a".into(),
+            address: "10.0.0.1".into(),
+            port: 22,
+            username: "root".into(),
+        }
+    }
+
+    fn key_b() -> MonitorTargetKey {
+        MonitorTargetKey {
+            host_id: "host-b".into(),
+            address: "10.0.0.2".into(),
+            port: 22,
+            username: "ops".into(),
+        }
+    }
+
+    fn sample_proc(pid: u32, cmd: &str) -> RemoteProcess {
+        RemoteProcess {
+            pid,
+            user: "root".into(),
+            cpu_percent: 25.0,
+            mem_percent: 5.0,
+            rss_kb: 4096,
+            command: cmd.into(),
+        }
+    }
+
+    #[test]
+    fn m02_late_sample_from_host_a_is_dropped_after_switching_to_host_b() {
+        let mut coord = RemoteSampleCoordinator::default();
+        let mut modal = ProcessModalGuard::default();
+
+        assert!(coord.switch_target(Some(key_a()), true));
+        let gen_a = coord.target_generation;
+        modal.set_target(gen_a, Some(key_a()));
+
+        let (sample_gen_a, sample_key_a) = coord.begin_sample(false).unwrap();
+        // 在 A 采样尚未返回时切到主机 B
+        assert!(coord.switch_target(Some(key_b()), true));
+        let gen_b = coord.target_generation;
+        assert_ne!(gen_a, gen_b);
+        modal.set_target(gen_b, Some(key_b()));
+
+        // A 的迟到采样返回：必须被丢弃且触发 B 的补采
+        let (accept_a, followup_b) = coord.finish_sample(sample_gen_a, &sample_key_a);
+        assert!(!accept_a, "stale host A sample must be dropped");
+        assert!(
+            followup_b,
+            "switching host while sampling in flight must trigger immediate resample for B"
+        );
+
+        // 即使错误尝试以旧代际写入弹窗，也必须被拒绝
+        assert!(!modal.set_processes(sample_gen_a, vec![sample_proc(42, "host-a-daemon")]));
+        assert!(modal.processes.is_empty());
+
+        // 同地址但端口或用户名变化也必须视为目标切换
+        let key_b_alt_user = MonitorTargetKey {
+            username: "deploy".into(),
+            ..key_b()
+        };
+        assert!(coord.switch_target(Some(key_b_alt_user), true));
+    }
+
+    #[test]
+    fn m02_pending_kill_from_host_a_is_rejected_after_switching_to_host_b() {
+        let mut modal = ProcessModalGuard::default();
+        modal.set_target(10, Some(key_a()));
+        assert!(modal.set_processes(10, vec![sample_proc(999, "a-worker")]));
+
+        let stale_pending = PendingKill {
+            process: sample_proc(999, "a-worker"),
+            target_generation: 10,
+            target_key: key_a(),
+            host_label: "Host A".into(),
+        };
+
+        // 切到主机 B 并收到 B 上同名同 PID 的进程
+        modal.set_target(11, Some(key_b()));
+        assert!(modal.processes.is_empty());
+        assert!(modal.set_processes(11, vec![sample_proc(999, "b-postgres")]));
+
+        // 使用携带 A 代际/主机的 PendingKill 尝试在 B 激活时执行 kill：必须被硬拦截
+        assert!(
+            modal.begin_kill(&stale_pending).is_err(),
+            "stale PendingKill bound to host A must never execute against host B"
+        );
+        assert!(!modal.killing);
+    }
+
+    #[test]
+    fn m02_inflight_kill_callback_from_host_a_does_not_mutate_host_b_state() {
+        let mut modal = ProcessModalGuard::default();
+        modal.set_target(20, Some(key_a()));
+        assert!(modal.set_processes(20, vec![sample_proc(777, "a-job")]));
+
+        let pending_a = PendingKill {
+            process: sample_proc(777, "a-job"),
+            target_generation: 20,
+            target_key: key_a(),
+            host_label: "Host A".into(),
+        };
+        let (kill_gen, kill_key, pid) = modal.begin_kill(&pending_a).unwrap();
+        assert_eq!(pid, 777);
+
+        // kill 在途期间切到主机 B，且 B 也有 PID 777
+        modal.set_target(21, Some(key_b()));
+        assert!(modal.set_processes(21, vec![sample_proc(777, "b-critical-db")]));
+
+        // A 的 kill 异步回调迟到返回：绝不能删除 B 列表中 PID 777 或污染 B 状态栏
+        let applied = modal.finish_kill(kill_gen, &kill_key, 777, true, "killed 777".into());
+        assert!(
+            !applied,
+            "stale kill completion from host A must be ignored"
+        );
+        assert_eq!(modal.processes.len(), 1);
+        assert_eq!(modal.processes[0].command, "b-critical-db");
+        assert!(modal.status_message.is_none());
     }
 }

@@ -1803,3 +1803,126 @@ fn task23_three_way_merge_rejects_forward_targeting_host_changed_from_ssh_to_tel
         "unexpected error: {err:#}"
     );
 }
+
+#[test]
+fn m10_audit_cursor_pagination_pages_accurately_under_new_inserts() -> Result<()> {
+    let store = Store::memory()?;
+    assert_eq!(store.audit_event_count()?, 0);
+    let empty_page = store.audit_events_page(None, 10)?;
+    assert!(empty_page.items.is_empty());
+    assert_eq!(empty_page.total_count, 0);
+    assert_eq!(empty_page.next_before_sequence, None);
+
+    // 写入 25 条审计事件（序号 1..=25）
+    for i in 1..=25 {
+        store.append_audit(&audit(&format!("evt-{i:02}")))?;
+    }
+    assert_eq!(store.audit_event_count()?, 25);
+
+    // 第 1 页：最新 10 条（25..=16）
+    let p1 = store.audit_events_page(None, 10)?;
+    assert_eq!(p1.total_count, 25);
+    assert_eq!(p1.items.len(), 10);
+    assert_eq!(p1.items[0].event.id, "evt-25");
+    assert_eq!(p1.items[9].event.id, "evt-16");
+    let cursor1 = p1
+        .next_before_sequence
+        .expect("page 1 must have next cursor");
+
+    // 翻页途中插入 2 条新记录（26, 27），验证基于 sequence 游标翻页不重复、不漏项
+    store.append_audit(&audit("evt-26"))?;
+    store.append_audit(&audit("evt-27"))?;
+    assert_eq!(store.audit_event_count()?, 27);
+
+    // 第 2 页：按 cursor1 拉取 10 条（15..=06）
+    let p2 = store.audit_events_page(Some(cursor1), 10)?;
+    assert_eq!(p2.total_count, 27);
+    assert_eq!(p2.items.len(), 10);
+    assert_eq!(p2.items[0].event.id, "evt-15");
+    assert_eq!(p2.items[9].event.id, "evt-06");
+    let cursor2 = p2
+        .next_before_sequence
+        .expect("page 2 must have next cursor");
+
+    // 第 3 页：按 cursor2 拉取剩余 5 条（05..=01），且 next_before_sequence 为 None
+    let p3 = store.audit_events_page(Some(cursor2), 10)?;
+    assert_eq!(p3.total_count, 27);
+    assert_eq!(p3.items.len(), 5);
+    assert_eq!(p3.items[0].event.id, "evt-05");
+    assert_eq!(p3.items[4].event.id, "evt-01");
+    assert_eq!(p3.next_before_sequence, None);
+
+    // 校验三页合并无重复、无遗漏（精确覆盖 evt-25..=evt-01）
+    let mut seen: Vec<String> = p1
+        .items
+        .iter()
+        .chain(p2.items.iter())
+        .chain(p3.items.iter())
+        .map(|r| r.event.id.clone())
+        .collect();
+    assert_eq!(seen.len(), 25);
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 25);
+
+    // 刚好整除页大小时（例如 limit=27）不应返回多余游标
+    let exact = store.audit_events_page(None, 27)?;
+    assert_eq!(exact.items.len(), 27);
+    assert_eq!(exact.next_before_sequence, None);
+
+    Ok(())
+}
+
+#[test]
+fn m14_custom_cli_mixed_legacy_path_migrates_for_v4_and_v5_dbs() -> Result<()> {
+    for start_version in [4i64, SCHEMA_VERSION] {
+        let file = TestDatabase::new();
+        {
+            let conn = Connection::open(&file.0)?;
+            let mut ws = WorkspaceData::default();
+            ws.preferences.ai_cli_id = "custom".into();
+            ws.preferences.ai_cli_executable = "qodercli".into();
+            ws.preferences.qoder_executable = "/opt/custom/my-cli".into();
+            conn.execute_batch(
+                "CREATE TABLE workspace (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    data TEXT NOT NULL
+                );
+                CREATE TABLE audit_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT NOT NULL UNIQUE,
+                    timestamp TEXT NOT NULL,
+                    host_id TEXT,
+                    action TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    outcome TEXT NOT NULL
+                );
+                CREATE TABLE host_credentials (
+                    host_id TEXT PRIMARY KEY,
+                    secret BLOB NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );",
+            )?;
+            conn.pragma_update(None, "user_version", start_version)?;
+            conn.execute(
+                "INSERT INTO workspace (id, revision, data) VALUES (1, 1, ?1)",
+                [serde_json::to_string(&ws)?],
+            )?;
+        }
+
+        let store = Store::open(&file.0)?;
+        let loaded = store.load()?;
+        assert_eq!(loaded.preferences.ai_cli_id, "custom");
+        assert_eq!(
+            loaded.preferences.effective_ai_cli_executable(),
+            Path::new("/opt/custom/my-cli"),
+            "start_version={start_version}: custom legacy qoder_executable must win over default qodercli"
+        );
+        assert!(
+            loaded.preferences.qoder_executable.as_os_str().is_empty(),
+            "start_version={start_version}: migrated legacy qoder_executable should be cleared"
+        );
+    }
+    Ok(())
+}

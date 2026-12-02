@@ -50,6 +50,21 @@ pub fn is_save_conflict(error: &anyhow::Error) -> bool {
         .any(|cause| cause.downcast_ref::<SaveConflict>().is_some())
 }
 
+/// 带数据库单调自增序号的审计日志条目，用于游标分页。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditEventRecord {
+    pub sequence: i64,
+    pub event: AuditEvent,
+}
+
+/// 审计日志游标分页查询结果。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AuditPage {
+    pub items: Vec<AuditEventRecord>,
+    pub total_count: usize,
+    pub next_before_sequence: Option<i64>,
+}
+
 pub struct Store {
     connection: Connection,
     revision: Cell<i64>,
@@ -192,7 +207,13 @@ impl Store {
                     .pragma_update(None, "user_version", SCHEMA_VERSION)
                     .context("Set database schema version")?;
             }
-            SCHEMA_VERSION => {}
+            SCHEMA_VERSION => {
+                // 幂等整理可能由旧版 v4->v5 遗留的 custom 混合 CLI 路径（仅在确实命中异常组合时写库）。
+                read_workspace(&transaction)?;
+                validate_audit_schema(&transaction)?;
+                validate_credentials_schema(&transaction)?;
+                migrate_legacy_default_cli_executable(&transaction)?;
+            }
             _ => bail!("Unsupported database schema version {version}; expected {SCHEMA_VERSION}"),
         }
 
@@ -293,6 +314,102 @@ impl Store {
             )
             .context("Append audit event")?;
         transaction.commit().context("Commit audit transaction")
+    }
+
+    pub fn audit_event_count(&self) -> Result<usize> {
+        let count: i64 = self
+            .connection
+            .query_row("SELECT COUNT(*) FROM audit_events", [], |row| row.get(0))
+            .context("Count audit events")?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// 按单调自增 `sequence` 游标降序分页拉取审计日志（插入新事件不会导致翻页重复或漏项）。
+    pub fn audit_events_page(
+        &self,
+        before_sequence: Option<i64>,
+        limit: usize,
+    ) -> Result<AuditPage> {
+        let total_count = self.audit_event_count()?;
+        if limit == 0 {
+            return Ok(AuditPage {
+                items: Vec::new(),
+                total_count,
+                next_before_sequence: None,
+            });
+        }
+        let query_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let mut records = if let Some(cursor) = before_sequence {
+            let mut statement = self
+                .connection
+                .prepare(
+                    "SELECT sequence, id, timestamp, host_id, action, detail, outcome
+                     FROM audit_events
+                     WHERE sequence < ?1
+                     ORDER BY sequence DESC
+                     LIMIT ?2",
+                )
+                .context("Prepare paged audit query")?;
+            let rows = statement
+                .query_map(params![cursor, query_limit], |row| {
+                    Ok(AuditEventRecord {
+                        sequence: row.get(0)?,
+                        event: AuditEvent {
+                            id: row.get(1)?,
+                            timestamp: row.get(2)?,
+                            host_id: row.get(3)?,
+                            action: row.get(4)?,
+                            detail: row.get(5)?,
+                            outcome: row.get(6)?,
+                        },
+                    })
+                })
+                .context("Query paged audit events")?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .context("Read paged audit events")?
+        } else {
+            let mut statement = self
+                .connection
+                .prepare(
+                    "SELECT sequence, id, timestamp, host_id, action, detail, outcome
+                     FROM audit_events
+                     ORDER BY sequence DESC
+                     LIMIT ?1",
+                )
+                .context("Prepare first-page audit query")?;
+            let rows = statement
+                .query_map([query_limit], |row| {
+                    Ok(AuditEventRecord {
+                        sequence: row.get(0)?,
+                        event: AuditEvent {
+                            id: row.get(1)?,
+                            timestamp: row.get(2)?,
+                            host_id: row.get(3)?,
+                            action: row.get(4)?,
+                            detail: row.get(5)?,
+                            outcome: row.get(6)?,
+                        },
+                    })
+                })
+                .context("Query first-page audit events")?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .context("Read first-page audit events")?
+        };
+
+        let has_more = records.len() > limit;
+        if has_more {
+            records.truncate(limit);
+        }
+        let next_before_sequence = if has_more {
+            records.last().map(|r| r.sequence)
+        } else {
+            None
+        };
+        Ok(AuditPage {
+            items: records,
+            total_count,
+            next_before_sequence,
+        })
     }
 
     pub fn audit_events(&self, limit: usize) -> Result<Vec<AuditEvent>> {
@@ -690,8 +807,15 @@ fn migrate_legacy_default_cli_executable(connection: &Connection) -> Result<()> 
     let (_, mut workspace) = read_workspace(connection)?;
     let is_auto = workspace.preferences.ai_cli_id.trim().is_empty()
         || workspace.preferences.ai_cli_id.eq_ignore_ascii_case("auto");
+    let is_custom = workspace
+        .preferences
+        .ai_cli_id
+        .trim()
+        .eq_ignore_ascii_case("custom");
     let is_legacy_or_empty =
         |path: &Path| path.as_os_str().is_empty() || path == Path::new("qodercli");
+
+    let mut changed = false;
     if is_auto
         && is_legacy_or_empty(&workspace.preferences.ai_cli_executable)
         && is_legacy_or_empty(&workspace.preferences.qoder_executable)
@@ -708,6 +832,18 @@ fn migrate_legacy_default_cli_executable(connection: &Connection) -> Result<()> 
     {
         workspace.preferences.ai_cli_executable = std::path::PathBuf::new();
         workspace.preferences.qoder_executable = std::path::PathBuf::new();
+        changed = true;
+    } else if is_custom
+        && is_legacy_or_empty(&workspace.preferences.ai_cli_executable)
+        && !is_legacy_or_empty(&workspace.preferences.qoder_executable)
+    {
+        // custom 模式下新字段留有旧默认值 `"qodercli"` 或为空、而旧字段保存了用户自定义路径：回填自定义路径并清空旧字段。
+        workspace.preferences.ai_cli_executable =
+            std::mem::take(&mut workspace.preferences.qoder_executable);
+        changed = true;
+    }
+
+    if changed {
         let data = serde_json::to_string(&workspace).context("Serialize migrated workspace")?;
         connection
             .execute("UPDATE workspace SET data = ?1 WHERE id = 1", [data])

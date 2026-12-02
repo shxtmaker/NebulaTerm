@@ -21,8 +21,9 @@ pub use monitor::{
     sample_remote_resources,
 };
 pub use protocols::{
-    RdpSessionHandle, RdpStatus, SerialFlowControl, SerialParams, SerialParity, SerialSession,
-    SerialStopBits, TelnetCodec, TelnetSession, launch_rdp_session, list_serial_ports,
+    RdpCredentialFallbackReason, RdpSessionHandle, RdpStatus, SerialFlowControl, SerialParams,
+    SerialParity, SerialSession, SerialStopBits, TelnetCodec, TelnetSession, launch_rdp_session,
+    list_serial_ports,
 };
 pub use sftp::{RemoteEntry, SftpClient};
 pub use terminal::{TerminalSession, TerminalViewport, ViewportCell};

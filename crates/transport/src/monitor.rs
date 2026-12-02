@@ -559,11 +559,13 @@ pub fn parse_ps_output(section: &str) -> Vec<RemoteProcess> {
     processes
 }
 
+const UNSUPPORTED_LOCAL_MONITOR_MSG: &str = "Local system resource monitoring is not yet supported on macOS / non-Linux Unix; remote Linux SSH host monitoring remains available.";
+
 /// Local system resource sampler tracking deltas across samples.
 pub struct LocalMonitorSampler {
     #[cfg(windows)]
     inner: windows_impl::WindowsLocalSampler,
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     prev: Option<RemoteCounters>,
 }
 
@@ -572,9 +574,17 @@ impl LocalMonitorSampler {
         Self {
             #[cfg(windows)]
             inner: windows_impl::WindowsLocalSampler::new(),
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
             prev: None,
         }
+    }
+
+    pub fn is_supported_on_current_platform() -> bool {
+        cfg!(any(windows, target_os = "linux"))
+    }
+
+    pub fn unsupported_platform_message() -> &'static str {
+        UNSUPPORTED_LOCAL_MONITOR_MSG
     }
 
     pub fn sample(&mut self) -> Result<ResourceSample> {
@@ -582,7 +592,7 @@ impl LocalMonitorSampler {
         {
             self.inner.sample()
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         {
             let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
             let mem = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
@@ -595,6 +605,10 @@ impl LocalMonitorSampler {
                 parse_remote_resources(&combined, self.prev.as_ref(), now_epoch_ms())?;
             self.prev = Some(counters);
             Ok(sample)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            anyhow::bail!("{UNSUPPORTED_LOCAL_MONITOR_MSG}")
         }
     }
 }
@@ -1097,6 +1111,25 @@ Filesystem 1024-blocks      Used Available Capacity  Mounted on
         assert_eq!(procs.len(), 1);
         assert_eq!(procs[0].pid, 501);
         assert_eq!(procs[0].user, "alice");
+    }
+
+    #[test]
+    fn m14_local_monitor_platform_support_and_explicit_unsupported_message() {
+        assert_eq!(
+            LocalMonitorSampler::is_supported_on_current_platform(),
+            cfg!(any(windows, target_os = "linux"))
+        );
+        let msg = LocalMonitorSampler::unsupported_platform_message();
+        assert!(msg.contains("macOS"));
+        assert!(msg.contains("SSH"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_monitor_sampler_collects_linux_proc_metrics() {
+        let mut sampler = LocalMonitorSampler::new();
+        let sample = sampler.sample().unwrap();
+        assert!(sample.mem_total_bytes > 0);
     }
 
     #[cfg(windows)]

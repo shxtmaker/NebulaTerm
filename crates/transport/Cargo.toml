@@ -13,6 +13,11 @@ vt100 = "0.15"
 vte = "0.11"
 # Keeps ProxyJump's inherited policy file private and alive for the child.
 tempfile = "3"
+sha2 = "0.10"
+getrandom = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

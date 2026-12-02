@@ -1,7 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use core_model::i18n::Lang;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -24,6 +27,8 @@ pub struct WindowActivitySnapshot {
     pub active_sftp_transfers: usize,
     pub active_ai_tasks: usize,
     pub dirty_remote_editors: usize,
+    pub open_config_editors: usize,
+    pub pending_conflicts: usize,
 }
 
 /// 跨全部受管窗口聚合后的活跃任务报告。
@@ -33,6 +38,23 @@ pub struct MigrationActivityReport {
     pub total_sftp_transfers: usize,
     pub total_ai_tasks: usize,
     pub total_dirty_editors: usize,
+    pub total_open_config_editors: usize,
+    pub total_pending_conflicts: usize,
+}
+
+/// 二次归属校验：确认打开编辑器草稿时绑定的工作区目录与当前生效目录一致，防止旧工作区草稿写入新库。
+pub fn ensure_draft_workspace_matches(
+    editor_workspace_dir: &Path,
+    current_data_dir: &Path,
+    lang: Lang,
+) -> Result<()> {
+    if !crate::is_same_data_dir(editor_workspace_dir, current_data_dir) {
+        bail!(
+            "{}",
+            core_model::i18n::tr(lang, "workspace.draft_workspace_changed")
+        );
+    }
+    Ok(())
 }
 
 impl MigrationActivityReport {
@@ -47,6 +69,12 @@ impl MigrationActivityReport {
         self.total_dirty_editors = self
             .total_dirty_editors
             .saturating_add(snapshot.dirty_remote_editors);
+        self.total_open_config_editors = self
+            .total_open_config_editors
+            .saturating_add(snapshot.open_config_editors);
+        self.total_pending_conflicts = self
+            .total_pending_conflicts
+            .saturating_add(snapshot.pending_conflicts);
     }
 
     pub fn has_blockers(&self) -> bool {
@@ -54,6 +82,8 @@ impl MigrationActivityReport {
             || self.total_sftp_transfers > 0
             || self.total_ai_tasks > 0
             || self.total_dirty_editors > 0
+            || self.total_open_config_editors > 0
+            || self.total_pending_conflicts > 0
     }
 
     pub fn format_blocker_message(&self, lang: Lang) -> String {
@@ -85,14 +115,34 @@ impl MigrationActivityReport {
                 Lang::En => format!("unsaved remote file edits ({})", self.total_dirty_editors),
             });
         }
+        if self.total_open_config_editors > 0 {
+            items.push(match lang {
+                Lang::Zh => format!("已打开的配置编辑表单（{}）", self.total_open_config_editors),
+                Lang::En => format!(
+                    "open configuration editor forms ({})",
+                    self.total_open_config_editors
+                ),
+            });
+        }
+        if self.total_pending_conflicts > 0 {
+            items.push(match lang {
+                Lang::Zh => format!("未解决的保存冲突（{}）", self.total_pending_conflicts),
+                Lang::En => format!(
+                    "unresolved save conflicts ({})",
+                    self.total_pending_conflicts
+                ),
+            });
+        }
         let joined = items.join(match lang {
             Lang::Zh => "、",
             Lang::En => ", ",
         });
         match lang {
-            Lang::Zh => format!("当前存在活跃任务，请先结束或保存后再迁移数据目录：{joined}。"),
+            Lang::Zh => format!(
+                "当前存在活跃任务或未关闭的配置表单/冲突，请先处理后再迁移数据目录：{joined}。"
+            ),
             Lang::En => format!(
-                "Cannot migrate data directory while active tasks or unsaved edits exist: {joined}. Finish or save them first."
+                "Cannot migrate data directory while active tasks, open editors, or conflicts exist: {joined}. Finish, save, or close them first."
             ),
         }
     }
@@ -217,156 +267,299 @@ fn validate_store_db(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 将旧版或源目录内容非破坏性复制到目标目录（忽略符号链接，遇错立即返回）。
-pub(crate) fn copy_dir_non_destructive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
+/// 流式计算文件 SHA-256 十六进制摘要（小写），用于迁移冲突检测与全量完整性验收。
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("Open file for SHA-256 {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("Read file for SHA-256 {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ManifestFileEntry {
+    /// 统一使用 `/` 分隔的相对路径（例如 `known_hosts`、`logs/s1.log`）。
+    pub rel_path: String,
+    pub src_path: PathBuf,
+    pub sha256: String,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SourceManifest {
+    pub dirs: Vec<String>,
+    pub files: Vec<ManifestFileEntry>,
+    pub subdirs_present: Vec<&'static str>,
+}
+
+pub(crate) fn rel_to_path(rel_posix: &str) -> PathBuf {
+    let mut path = PathBuf::new();
+    for segment in rel_posix.split('/') {
+        if !segment.is_empty() {
+            path.push(segment);
+        }
+    }
+    path
+}
+
+fn collect_subdir_manifest(
+    src_dir: &Path,
+    rel_prefix: &str,
+    out_dirs: &mut Vec<String>,
+    out_files: &mut Vec<ManifestFileEntry>,
+) -> Result<()> {
+    out_dirs.push(rel_prefix.to_owned());
+    let mut entries: Vec<_> = fs::read_dir(src_dir)
+        .with_context(|| format!("Read source directory {}", src_dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("Iterate source directory {}", src_dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
             continue;
         }
-        let target_path = dst.join(entry.file_name());
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel_child = format!("{rel_prefix}/{name}");
+        let path = entry.path();
         if file_type.is_dir() {
-            copy_dir_non_destructive(&entry.path(), &target_path)?;
-        } else if file_type.is_file() && !target_path.exists() {
-            fs::copy(entry.path(), target_path)?;
+            collect_subdir_manifest(&path, &rel_child, out_dirs, out_files)?;
+        } else if file_type.is_file() {
+            let sha256 = sha256_file(&path)?;
+            out_files.push(ManifestFileEntry {
+                rel_path: rel_child,
+                src_path: path,
+                sha256,
+            });
         }
     }
     Ok(())
 }
 
-fn ensure_dir_entries_present(src: &Path, dst: &Path, rel_label: &str) -> Result<()> {
-    let dst_meta = fs::symlink_metadata(dst).with_context(|| {
-        format!(
-            "Missing migrated directory {rel_label} at {}",
-            dst.display()
-        )
-    })?;
-    ensure!(
-        dst_meta.file_type().is_dir(),
-        "Migrated path {rel_label} at {} is not a directory",
-        dst.display()
-    );
-    for entry in
-        fs::read_dir(src).with_context(|| format!("Read source directory {}", src.display()))?
+pub(crate) fn collect_source_manifest(
+    source_dir: &Path,
+    subdirs: &[&'static str],
+) -> Result<SourceManifest> {
+    let mut manifest = SourceManifest::default();
+
+    let known_hosts_src = source_dir.join(KNOWN_HOSTS_NAME);
+    if fs::symlink_metadata(&known_hosts_src)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
     {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name();
-        let child_label = format!("{rel_label}/{}", name.to_string_lossy());
-        let src_child = entry.path();
-        let dst_child = dst.join(&name);
-        if file_type.is_dir() {
-            ensure_dir_entries_present(&src_child, &dst_child, &child_label)?;
-        } else if file_type.is_file() {
-            let src_len = fs::metadata(&src_child)?.len();
-            let dst_meta = fs::symlink_metadata(&dst_child).with_context(|| {
-                format!(
-                    "Missing migrated file {child_label} at {}",
-                    dst_child.display()
-                )
-            })?;
-            ensure!(
-                dst_meta.file_type().is_file(),
-                "Migrated entry {child_label} at {} is not a regular file",
-                dst_child.display()
-            );
-            ensure!(
-                dst_meta.len() == src_len,
-                "Migrated file {child_label} size mismatch (expected {src_len}, got {})",
-                dst_meta.len()
-            );
-        }
+        let sha256 = sha256_file(&known_hosts_src)?;
+        manifest.files.push(ManifestFileEntry {
+            rel_path: KNOWN_HOSTS_NAME.to_owned(),
+            src_path: known_hosts_src,
+            sha256,
+        });
     }
-    Ok(())
-}
 
-fn check_merge_conflicts(staged: &Path, dst: &Path, rel_label: &str) -> Result<()> {
-    match fs::symlink_metadata(dst) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("Inspect destination {rel_label} at {}", dst.display()));
-        }
-        Ok(meta) => {
-            ensure!(
-                !meta.file_type().is_symlink() && meta.file_type().is_dir(),
-                "Destination directory '{rel_label}' at {} is blocked by an existing non-directory entry",
-                dst.display()
-            );
-        }
-    }
-    for entry in fs::read_dir(staged)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name();
-        let child_label = format!("{rel_label}/{}", name.to_string_lossy());
-        let dst_child = dst.join(&name);
-        if file_type.is_dir() {
-            check_merge_conflicts(&entry.path(), &dst_child, &child_label)?;
-        } else if file_type.is_file()
-            && let Ok(meta) = fs::symlink_metadata(&dst_child)
+    for &dir_name in subdirs {
+        let src_sub = source_dir.join(dir_name);
+        if fs::symlink_metadata(&src_sub)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false)
         {
-            ensure!(
-                !meta.file_type().is_symlink() && meta.file_type().is_file(),
-                "Destination file '{child_label}' at {} is blocked by an existing non-file entry",
-                dst_child.display()
-            );
+            manifest.subdirs_present.push(dir_name);
+            collect_subdir_manifest(&src_sub, dir_name, &mut manifest.dirs, &mut manifest.files)?;
         }
     }
-    Ok(())
+    Ok(manifest)
 }
 
-fn promote_dir_from_staging(staged: &Path, dst: &Path, overwrite_existing: bool) -> Result<()> {
-    if fs::symlink_metadata(dst).is_err() && fs::rename(staged, dst).is_ok() {
-        return Ok(());
-    }
-    fs::create_dir_all(dst)
-        .with_context(|| format!("Create destination directory {}", dst.display()))?;
-    for entry in fs::read_dir(staged)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            continue;
+/// 从未完成标记中读取上次迁移认领的文件相对路径集合；若标记缺失、损坏或为旧版无清单格式，则保守返回空集。
+pub(crate) fn load_owned_files_from_marker(marker_path: &Path) -> HashSet<String> {
+    let Ok(raw) = fs::read_to_string(marker_path) else {
+        return HashSet::new();
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return HashSet::new();
+    };
+    let mut owned = HashSet::new();
+    if let Some(map) = json.get("owned_files").and_then(|v| v.as_object()) {
+        for key in map.keys() {
+            owned.insert(key.replace('\\', "/"));
         }
-        let src_child = entry.path();
-        let dst_child = dst.join(entry.file_name());
-        if file_type.is_dir() {
-            promote_dir_from_staging(&src_child, &dst_child, overwrite_existing)?;
-        } else if file_type.is_file() {
-            let exists = fs::symlink_metadata(&dst_child).is_ok();
-            if exists && !overwrite_existing {
-                continue;
+    } else if let Some(arr) = json.get("owned_files").and_then(|v| v.as_array()) {
+        for val in arr {
+            if let Some(key) = val.as_str() {
+                owned.insert(key.replace('\\', "/"));
             }
-            if exists {
-                let _ = fs::remove_file(&dst_child);
-            }
-            if fs::rename(&src_child, &dst_child).is_err() {
-                fs::copy(&src_child, &dst_child).with_context(|| {
+        }
+    }
+    owned
+}
+
+pub(crate) struct PlannedPromotion {
+    pub to_promote: Vec<ManifestFileEntry>,
+    pub owned_files: BTreeMap<String, String>,
+}
+
+/// 晋升前对目标目录执行只读 SHA-256 冲突预检（绝不修改目标目录）：
+/// - 内容完全一致（SHA-256 相等）的既有文件跳过且不纳入 `owned_files`（除非上轮本就归属本次迁移）；
+/// - 内容不同但属于上轮 `prior_owned_files` 的半成品允许在重试时替换；
+/// - 内容不同且不属于 `prior_owned_files` 的既有文件，或非普通文件/符号链接阻挡，立即收集并 Fail-closed 拒绝。
+pub(crate) fn plan_target_promotion_with_sha256(
+    manifest: &SourceManifest,
+    target_dir: &Path,
+    resuming_incomplete: bool,
+    prior_owned_files: &HashSet<String>,
+) -> Result<PlannedPromotion> {
+    let mut conflicts: Vec<String> = Vec::new();
+    let mut to_promote: Vec<ManifestFileEntry> = Vec::new();
+    let mut owned_files: BTreeMap<String, String> = BTreeMap::new();
+
+    // 1. 先检查目录类型冲突（如 logs 被同名普通文件或符号链接阻挡）
+    for rel_dir in &manifest.dirs {
+        let dst_dir = target_dir.join(rel_to_path(rel_dir));
+        match fs::symlink_metadata(&dst_dir) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
                     format!(
-                        "Copy staged file {} -> {}",
-                        src_child.display(),
-                        dst_child.display()
+                        "Inspect destination directory '{rel_dir}' at {}",
+                        dst_dir.display()
                     )
-                })?;
-                let _ = fs::remove_file(&src_child);
+                });
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    conflicts.push(format!("{rel_dir} (blocked by non-directory entry)"));
+                }
             }
         }
+    }
+
+    // 2. 逐文件校验 SHA-256 与归属清单
+    for entry in &manifest.files {
+        let dst_path = target_dir.join(rel_to_path(&entry.rel_path));
+        match fs::symlink_metadata(&dst_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                owned_files.insert(entry.rel_path.clone(), entry.sha256.clone());
+                to_promote.push(entry.clone());
+            }
+            Err(err) => {
+                // 若父目录被同名文件阻挡（已在上方记录为目录冲突），避免重复报低层 ENOTDIR 错误。
+                if !conflicts.is_empty() {
+                    continue;
+                }
+                return Err(err).with_context(|| {
+                    format!(
+                        "Inspect destination file '{}' at {}",
+                        entry.rel_path,
+                        dst_path.display()
+                    )
+                });
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    conflicts.push(format!("{} (non-regular/symlink entry)", entry.rel_path));
+                    continue;
+                }
+                let dst_hash = sha256_file(&dst_path)?;
+                if dst_hash == entry.sha256 {
+                    // 内容完全一致：跳过落位，且仅当它原本就属于上轮迁移清单时才保留归属。
+                    if resuming_incomplete && prior_owned_files.contains(&entry.rel_path) {
+                        owned_files.insert(entry.rel_path.clone(), entry.sha256.clone());
+                    }
+                } else if resuming_incomplete && prior_owned_files.contains(&entry.rel_path) {
+                    // 上轮迁移中途中断留下的归属文件：允许在重试中精确替换。
+                    owned_files.insert(entry.rel_path.clone(), entry.sha256.clone());
+                    to_promote.push(entry.clone());
+                } else {
+                    conflicts.push(entry.rel_path.clone());
+                }
+            }
+        }
+    }
+
+    if !conflicts.is_empty() {
+        let total = conflicts.len();
+        let preview: Vec<&str> = conflicts.iter().take(10).map(String::as_str).collect();
+        let suffix = if total > 10 {
+            format!(" ... (and {} more, total {total})", total - 10)
+        } else {
+            format!(" (total {total})")
+        };
+        bail!(
+            "Target directory already contains conflicting files with different content: {}{suffix}. Choose an empty directory or resolve these files manually before migrating.",
+            preview.join(", ")
+        );
+    }
+
+    Ok(PlannedPromotion {
+        to_promote,
+        owned_files,
+    })
+}
+
+pub(crate) fn verify_target_manifest_sha256(
+    manifest: &SourceManifest,
+    target_dir: &Path,
+) -> Result<()> {
+    for rel_dir in &manifest.dirs {
+        let dst_dir = target_dir.join(rel_to_path(rel_dir));
+        let meta = fs::symlink_metadata(&dst_dir).with_context(|| {
+            format!(
+                "Missing migrated directory {rel_dir} at {}",
+                dst_dir.display()
+            )
+        })?;
+        ensure!(
+            !meta.file_type().is_symlink() && meta.file_type().is_dir(),
+            "Migrated path {rel_dir} at {} is not a directory",
+            dst_dir.display()
+        );
+    }
+    for entry in &manifest.files {
+        let dst_path = target_dir.join(rel_to_path(&entry.rel_path));
+        let meta = fs::symlink_metadata(&dst_path).with_context(|| {
+            format!(
+                "Missing migrated file {} at {}",
+                entry.rel_path,
+                dst_path.display()
+            )
+        })?;
+        ensure!(
+            !meta.file_type().is_symlink() && meta.file_type().is_file(),
+            "Migrated entry {} at {} is not a regular file",
+            entry.rel_path,
+            dst_path.display()
+        );
+        let actual_hash = sha256_file(&dst_path)?;
+        ensure!(
+            actual_hash == entry.sha256,
+            "Migrated file {} SHA-256 mismatch (expected {}, got {actual_hash})",
+            entry.rel_path,
+            entry.sha256
+        );
     }
     Ok(())
 }
 
-fn replace_file_from_staging(staged: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn replace_file_from_staging(staged: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Create parent directory {}", parent.display()))?;
+    }
     if fs::symlink_metadata(dst).is_ok() {
-        fs::remove_file(dst)
-            .with_context(|| format!("Remove incomplete target file {}", dst.display()))?;
+        fs::remove_file(dst).with_context(|| format!("Remove target file {}", dst.display()))?;
     }
     if fs::rename(staged, dst).is_err() {
         fs::copy(staged, dst).with_context(|| {
@@ -381,17 +574,15 @@ fn replace_file_from_staging(staged: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 使用独立暂存区、状态标记与全量校验执行数据目录安全迁移。
+/// 使用独立暂存区、SHA-256 冲突预检、归属清单持久化与全量 SHA-256 验收执行数据目录安全迁移。
 /// - 目标目录若已是完整既有工作区（无暂存区与未完成标记），校验通过后返回 `MigrationOutcome::ReusedExisting`。
-/// - 若存在上次失败残留（暂存区或未完成标记），将清理暂存区并从源目录完整续迁/重迁，绝不误报复用。
+/// - 在向目标目录写入任何标记或文件前完成全量冲突预检：同名异内容（含等长异内容）立即拒绝且目标零污染。
+/// - 若存在上次失败残留（暂存区或未完成标记），重试仅允许替换 `owned_files` 清单内归属文件，绝不覆盖目标原本就有的文件。
 pub fn migrate_workspace_data_dir_staged(
     store: &Store,
     source_dir: &Path,
     target_dir: &Path,
 ) -> Result<MigrationOutcome> {
-    fs::create_dir_all(target_dir)
-        .with_context(|| format!("Create target data directory {}", target_dir.display()))?;
-
     let target_state = inspect_target_dir(target_dir);
     let target_db = target_dir.join(WORKSPACE_DB_NAME);
     if target_state == TargetWorkspaceState::ExistingWorkspace {
@@ -400,25 +591,58 @@ pub fn migrate_workspace_data_dir_staged(
     }
     let resuming_incomplete = target_state == TargetWorkspaceState::IncompleteLeftover;
 
-    let staging_dir = target_dir.join(STAGING_DIR_NAME);
+    // 1. 先在系统临时目录导出数据库快照并收集源清单与 SHA-256（此时绝不修改 target_dir）。
+    let precheck_staging = tempfile::Builder::new()
+        .prefix(".nebulaterm-migrate-pre-")
+        .tempdir()
+        .context("Create precheck migration staging directory")?;
+    let pre_db = precheck_staging.path().join(WORKSPACE_DB_NAME);
+    store
+        .backup_to(&pre_db)
+        .context("Export workspace database snapshot to staging")?;
+    validate_store_db(&pre_db).context("Validate staged workspace database")?;
+    let db_sha256 = sha256_file(&pre_db)?;
+
+    let manifest = collect_source_manifest(source_dir, &MIGRATED_SUBDIRS)?;
+
+    // 2. 晋升前目标冲突与内容 SHA-256 预检（Fail-closed；失败时 target_dir 零修改、零残留标记）。
+    if let Ok(meta) = fs::symlink_metadata(&target_db) {
+        if !resuming_incomplete {
+            bail!(
+                "Destination '{}' already exists unexpectedly",
+                target_db.display()
+            );
+        }
+        ensure!(
+            !meta.file_type().is_symlink() && meta.file_type().is_file(),
+            "Destination '{WORKSPACE_DB_NAME}' at {} is blocked by a non-file entry",
+            target_db.display()
+        );
+    }
+
     let incomplete_marker = target_dir.join(INCOMPLETE_MARKER_NAME);
+    let prior_owned_files = if resuming_incomplete {
+        load_owned_files_from_marker(&incomplete_marker)
+    } else {
+        HashSet::new()
+    };
+    let plan = plan_target_promotion_with_sha256(
+        &manifest,
+        target_dir,
+        resuming_incomplete,
+        &prior_owned_files,
+    )?;
+
+    // 3. 预检全部通过：创建目标目录、目标暂存区，并先将本次归属清单持久化到未完成标记。
+    fs::create_dir_all(target_dir)
+        .with_context(|| format!("Create target data directory {}", target_dir.display()))?;
+    let staging_dir = target_dir.join(STAGING_DIR_NAME);
     let complete_marker = target_dir.join(COMPLETE_MARKER_NAME);
     let started_at = unix_timestamp_secs();
 
     if complete_marker.exists() {
         let _ = fs::remove_file(&complete_marker);
     }
-
-    write_json_marker(
-        &incomplete_marker,
-        &serde_json::json!({
-            "version": 1,
-            "phase": "staging",
-            "source_dir": source_dir.to_string_lossy().as_ref(),
-            "started_at": started_at,
-        }),
-    )?;
-
     if staging_dir.exists() {
         fs::remove_dir_all(&staging_dir).with_context(|| {
             format!(
@@ -434,157 +658,86 @@ pub fn migrate_workspace_data_dir_staged(
         )
     })?;
 
-    let state_path = staging_dir.join(STAGING_STATE_FILE);
-    write_json_marker(
-        &state_path,
-        &serde_json::json!({
-            "version": 1,
-            "phase": "staging",
-            "source_dir": source_dir.to_string_lossy().as_ref(),
-            "started_at": started_at,
-        }),
-    )?;
-
-    // 1. 暂存导出并校验数据库快照。
+    // 将待落位文件与数据库快照暂存至目标同卷暂存区并校验 SHA-256
     let staged_db = staging_dir.join(WORKSPACE_DB_NAME);
-    store
-        .backup_to(&staged_db)
-        .context("Export workspace database snapshot to staging")?;
-    validate_store_db(&staged_db).context("Validate staged workspace database")?;
+    fs::copy(&pre_db, &staged_db).with_context(|| {
+        format!(
+            "Stage workspace database from {} to {}",
+            pre_db.display(),
+            staged_db.display()
+        )
+    })?;
+    ensure!(
+        sha256_file(&staged_db)? == db_sha256,
+        "Staged workspace database SHA-256 verification failed"
+    );
 
-    // 2. 暂存 known_hosts。
-    let known_hosts_src = source_dir.join(KNOWN_HOSTS_NAME);
-    let has_known_hosts = fs::symlink_metadata(&known_hosts_src)
-        .map(|m| m.file_type().is_file())
-        .unwrap_or(false);
-    let staged_known_hosts = staging_dir.join(KNOWN_HOSTS_NAME);
-    if has_known_hosts {
-        fs::copy(&known_hosts_src, &staged_known_hosts).with_context(|| {
+    for entry in &plan.to_promote {
+        let staged_file = staging_dir.join(rel_to_path(&entry.rel_path));
+        if let Some(parent) = staged_file.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Create staging directory {}", parent.display()))?;
+        }
+        fs::copy(&entry.src_path, &staged_file).with_context(|| {
             format!(
-                "Stage known_hosts from {} to {}",
-                known_hosts_src.display(),
-                staged_known_hosts.display()
+                "Stage file '{}' from {} to {}",
+                entry.rel_path,
+                entry.src_path.display(),
+                staged_file.display()
             )
         })?;
-        let src_len = fs::metadata(&known_hosts_src)?.len();
-        let staged_len = fs::metadata(&staged_known_hosts)?.len();
+        let staged_hash = sha256_file(&staged_file)?;
         ensure!(
-            src_len == staged_len,
-            "Staged known_hosts size mismatch (expected {src_len}, got {staged_len})"
+            staged_hash == entry.sha256,
+            "Staged file '{}' SHA-256 mismatch (expected {}, got {staged_hash})",
+            entry.rel_path,
+            entry.sha256
         );
     }
 
-    // 3. 暂存全部有效子目录并校验完整落盘。
-    let mut staged_subdirs = Vec::new();
-    for dir_name in MIGRATED_SUBDIRS {
-        let src_sub = source_dir.join(dir_name);
-        if fs::symlink_metadata(&src_sub)
-            .map(|m| m.file_type().is_dir())
-            .unwrap_or(false)
-        {
-            let staged_sub = staging_dir.join(dir_name);
-            copy_dir_non_destructive(&src_sub, &staged_sub).with_context(|| {
-                format!(
-                    "Stage directory '{dir_name}' from {} to {}",
-                    src_sub.display(),
-                    staged_sub.display()
-                )
-            })?;
-            ensure_dir_entries_present(&src_sub, &staged_sub, dir_name)?;
-            staged_subdirs.push(dir_name);
-        }
-    }
+    // 4. 在修改任何目标文件前原子写入含 owned_files 清单的未完成标记。
+    let marker_payload = serde_json::json!({
+        "version": 2,
+        "phase": "promoting",
+        "source_dir": source_dir.to_string_lossy().as_ref(),
+        "started_at": started_at,
+        "subdirs": manifest.subdirs_present,
+        "owned_files": plan.owned_files,
+    });
+    write_json_marker(&incomplete_marker, &marker_payload)?;
+    write_json_marker(&staging_dir.join(STAGING_STATE_FILE), &marker_payload)?;
 
-    // 4. 晋升前目标冲突检查（如 `logs` 被同名普通文件阻挡），避免先写 DB 造成半残目录。
-    if has_known_hosts && let Ok(meta) = fs::symlink_metadata(target_dir.join(KNOWN_HOSTS_NAME)) {
-        ensure!(
-            !meta.file_type().is_symlink() && meta.file_type().is_file(),
-            "Destination '{KNOWN_HOSTS_NAME}' at {} is blocked by a non-file entry",
-            target_dir.join(KNOWN_HOSTS_NAME).display()
-        );
+    // 5. 晋升至目标目录（目录、子目录文件与 known_hosts 先落位，workspace.db 最后替换）。
+    for rel_dir in &manifest.dirs {
+        let dst_dir = target_dir.join(rel_to_path(rel_dir));
+        fs::create_dir_all(&dst_dir)
+            .with_context(|| format!("Create destination directory {}", dst_dir.display()))?;
     }
-    if let Ok(meta) = fs::symlink_metadata(&target_db) {
-        if !resuming_incomplete {
-            bail!(
-                "Destination '{}' already exists unexpectedly",
-                target_db.display()
-            );
-        }
-        ensure!(
-            !meta.file_type().is_symlink() && meta.file_type().is_file(),
-            "Destination '{WORKSPACE_DB_NAME}' at {} is blocked by a non-file entry",
-            target_db.display()
-        );
-    }
-    for dir_name in &staged_subdirs {
-        check_merge_conflicts(
-            &staging_dir.join(dir_name),
-            &target_dir.join(dir_name),
-            dir_name,
-        )?;
-    }
-
-    // 5. 晋升至目标目录（子目录与 known_hosts 先落位，workspace.db 最后原子替换）。
-    write_json_marker(
-        &state_path,
-        &serde_json::json!({
-            "version": 1,
-            "phase": "promoting",
-            "source_dir": source_dir.to_string_lossy().as_ref(),
-            "subdirs": staged_subdirs,
-        }),
-    )?;
-    for dir_name in &staged_subdirs {
-        promote_dir_from_staging(
-            &staging_dir.join(dir_name),
-            &target_dir.join(dir_name),
-            resuming_incomplete,
-        )?;
-    }
-    if has_known_hosts {
-        let target_kh = target_dir.join(KNOWN_HOSTS_NAME);
-        if resuming_incomplete || !target_kh.exists() {
-            replace_file_from_staging(&staged_known_hosts, &target_kh)?;
-        }
+    for entry in &plan.to_promote {
+        let staged_file = staging_dir.join(rel_to_path(&entry.rel_path));
+        let dst_file = target_dir.join(rel_to_path(&entry.rel_path));
+        replace_file_from_staging(&staged_file, &dst_file)?;
     }
     replace_file_from_staging(&staged_db, &target_db)?;
 
-    // 6. 晋升后整目录严格校验：DB + known_hosts + 全部源子目录不得缺失。
+    // 6. 晋升后全量 SHA-256 验收与数据库可用性校验。
+    let actual_db_sha = sha256_file(&target_db)?;
+    ensure!(
+        actual_db_sha == db_sha256,
+        "Migrated workspace database SHA-256 mismatch (expected {db_sha256}, got {actual_db_sha})"
+    );
     validate_store_db(&target_db).context("Verify migrated workspace database")?;
-    if has_known_hosts {
-        let target_kh = target_dir.join(KNOWN_HOSTS_NAME);
-        let kh_meta = fs::symlink_metadata(&target_kh)
-            .with_context(|| format!("Missing migrated known_hosts at {}", target_kh.display()))?;
-        ensure!(
-            kh_meta.file_type().is_file(),
-            "Migrated known_hosts at {} is not a regular file",
-            target_kh.display()
-        );
-        if resuming_incomplete {
-            let expected_len = fs::metadata(&known_hosts_src)?.len();
-            ensure!(
-                kh_meta.len() == expected_len,
-                "Migrated known_hosts size mismatch (expected {expected_len}, got {})",
-                kh_meta.len()
-            );
-        }
-    }
-    for dir_name in &staged_subdirs {
-        ensure_dir_entries_present(
-            &source_dir.join(dir_name),
-            &target_dir.join(dir_name),
-            dir_name,
-        )?;
-    }
+    verify_target_manifest_sha256(&manifest, target_dir)?;
 
     // 7. 写入完成标记，移除未完成标记与暂存区。
     write_json_marker(
         &complete_marker,
         &serde_json::json!({
-            "version": 1,
+            "version": 2,
             "phase": "complete",
             "source_dir": source_dir.to_string_lossy().as_ref(),
-            "verified_subdirs": staged_subdirs,
+            "verified_subdirs": manifest.subdirs_present,
+            "verified_files": manifest.files.len(),
             "completed_at": unix_timestamp_secs(),
         }),
     )?;
@@ -596,6 +749,147 @@ pub fn migrate_workspace_data_dir_staged(
     }
 
     Ok(MigrationOutcome::Migrated)
+}
+
+/// 旧版 `AI-SSH` 启动期暂存迁移：
+/// - 若目标已是完整工作区（无未完成标记与暂存区），跳过返回 `Ok(false)`；
+/// - 若存在上次中途中断残留（`INCOMPLETE_MARKER_NAME` / `STAGING_DIR_NAME`），自动续迁补齐全部子目录与 `known_hosts`；
+/// - 先暂存并校验全部子目录与 `known_hosts`，落位后再原子替换 `workspace.db`（及可选 `-wal`/`-shm`），最后写入完成标记并清理未完成标记。
+pub fn migrate_legacy_ai_ssh_dir_staged(legacy_dir: &Path, target_dir: &Path) -> Result<bool> {
+    const LEGACY_SUBDIRS: [&str; 5] = ["ai", "logs", "tools", "twemoji", "wallpapers"];
+    let legacy_db = legacy_dir.join(WORKSPACE_DB_NAME);
+    if !fs::symlink_metadata(&legacy_db)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+    {
+        return Ok(false);
+    }
+
+    let target_state = inspect_target_dir(target_dir);
+    if target_state == TargetWorkspaceState::ExistingWorkspace {
+        return Ok(false);
+    }
+    let resuming_incomplete = target_state == TargetWorkspaceState::IncompleteLeftover;
+
+    let db_sha256 = sha256_file(&legacy_db)?;
+    let mut db_sidecars: Vec<(String, PathBuf, String)> = Vec::new();
+    for sidecar in ["workspace.db-wal", "workspace.db-shm"] {
+        let src = legacy_dir.join(sidecar);
+        if fs::symlink_metadata(&src)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
+        {
+            db_sidecars.push((sidecar.to_owned(), src.clone(), sha256_file(&src)?));
+        }
+    }
+
+    let manifest = collect_source_manifest(legacy_dir, &LEGACY_SUBDIRS)?;
+    let incomplete_marker = target_dir.join(INCOMPLETE_MARKER_NAME);
+    let prior_owned_files = if resuming_incomplete {
+        load_owned_files_from_marker(&incomplete_marker)
+    } else {
+        HashSet::new()
+    };
+    let plan = plan_target_promotion_with_sha256(
+        &manifest,
+        target_dir,
+        resuming_incomplete,
+        &prior_owned_files,
+    )?;
+
+    fs::create_dir_all(target_dir)
+        .with_context(|| format!("Create legacy migration target {}", target_dir.display()))?;
+    let staging_dir = target_dir.join(STAGING_DIR_NAME);
+    let complete_marker = target_dir.join(COMPLETE_MARKER_NAME);
+    let started_at = unix_timestamp_secs();
+
+    if complete_marker.exists() {
+        let _ = fs::remove_file(&complete_marker);
+    }
+    if staging_dir.exists() {
+        fs::remove_dir_all(&staging_dir)?;
+    }
+    fs::create_dir_all(&staging_dir)?;
+
+    // 1. 暂存全部待落位子目录文件与 known_hosts，并校验 SHA-256。
+    for entry in &plan.to_promote {
+        let staged_file = staging_dir.join(rel_to_path(&entry.rel_path));
+        if let Some(parent) = staged_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&entry.src_path, &staged_file)?;
+        ensure!(
+            sha256_file(&staged_file)? == entry.sha256,
+            "Staged legacy file '{}' SHA-256 mismatch",
+            entry.rel_path
+        );
+    }
+
+    // 2. 暂存 workspace.db 及可选 WAL/SHM 伴随文件。
+    let staged_db = staging_dir.join(WORKSPACE_DB_NAME);
+    fs::copy(&legacy_db, &staged_db)?;
+    ensure!(
+        sha256_file(&staged_db)? == db_sha256,
+        "Staged legacy workspace.db SHA-256 mismatch"
+    );
+    for (name, src, sha) in &db_sidecars {
+        let staged_sc = staging_dir.join(name);
+        fs::copy(src, &staged_sc)?;
+        ensure!(
+            sha256_file(&staged_sc)? == *sha,
+            "Staged legacy sidecar '{name}' SHA-256 mismatch"
+        );
+    }
+
+    // 3. 落位前持久化未完成标记与 owned_files 清单。
+    let marker_payload = serde_json::json!({
+        "version": 2,
+        "phase": "promoting_legacy",
+        "source_dir": legacy_dir.to_string_lossy().as_ref(),
+        "started_at": started_at,
+        "subdirs": manifest.subdirs_present,
+        "owned_files": plan.owned_files,
+    });
+    write_json_marker(&incomplete_marker, &marker_payload)?;
+    write_json_marker(&staging_dir.join(STAGING_STATE_FILE), &marker_payload)?;
+
+    // 4. 先落位全部子目录与 known_hosts，最后落位 workspace.db 与 WAL/SHM。
+    for rel_dir in &manifest.dirs {
+        fs::create_dir_all(target_dir.join(rel_to_path(rel_dir)))?;
+    }
+    for entry in &plan.to_promote {
+        let staged_file = staging_dir.join(rel_to_path(&entry.rel_path));
+        let dst_file = target_dir.join(rel_to_path(&entry.rel_path));
+        replace_file_from_staging(&staged_file, &dst_file)?;
+    }
+    for (name, _, _) in &db_sidecars {
+        replace_file_from_staging(&staging_dir.join(name), &target_dir.join(name))?;
+    }
+    replace_file_from_staging(&staged_db, &target_dir.join(WORKSPACE_DB_NAME))?;
+
+    // 5. 全量 SHA-256 校验通过后写入完成标记并清理未完成标记与暂存区。
+    ensure!(
+        sha256_file(&target_dir.join(WORKSPACE_DB_NAME))? == db_sha256,
+        "Migrated legacy workspace.db SHA-256 mismatch"
+    );
+    verify_target_manifest_sha256(&manifest, target_dir)?;
+    write_json_marker(
+        &complete_marker,
+        &serde_json::json!({
+            "version": 2,
+            "phase": "complete",
+            "source_dir": legacy_dir.to_string_lossy().as_ref(),
+            "verified_subdirs": manifest.subdirs_present,
+            "completed_at": unix_timestamp_secs(),
+        }),
+    )?;
+    if incomplete_marker.exists() {
+        let _ = fs::remove_file(&incomplete_marker);
+    }
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    Ok(true)
 }
 
 /// 供后台线程使用的无 GUI 数据目录迁移入口：通过源数据库路径打开独立连接导出并完成迁移。
@@ -725,6 +1019,231 @@ mod tests {
         // 2. 完成后再次迁移到同一目标，此时应准确识别为真正已有工作区。
         let second = migrate_workspace_data_dir_staged(&store, &source_dir, &target_dir).unwrap();
         assert_eq!(second, MigrationOutcome::ReusedExisting);
+
+        drop(store);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m05_open_config_editors_and_conflicts_block_migration_and_ownership_rejects_stale_draft() {
+        // 1. 另一窗口存在打开的主机/资源配置编辑器时，必须阻断迁移并给出中英文提示
+        let mut draft_report = MigrationActivityReport::default();
+        draft_report.record_window(WindowActivitySnapshot {
+            open_config_editors: 1,
+            ..Default::default()
+        });
+        assert!(draft_report.has_blockers());
+        let zh_draft = draft_report.format_blocker_message(Lang::Zh);
+        let en_draft = draft_report.format_blocker_message(Lang::En);
+        assert!(zh_draft.contains("配置编辑"), "{zh_draft}");
+        assert!(
+            en_draft.to_lowercase().contains("configuration editor"),
+            "{en_draft}"
+        );
+
+        // 2. 存在未解决的保存冲突时，必须阻断迁移
+        let mut conflict_report = MigrationActivityReport::default();
+        conflict_report.record_window(WindowActivitySnapshot {
+            pending_conflicts: 1,
+            ..Default::default()
+        });
+        assert!(conflict_report.has_blockers());
+        let zh_conflict = conflict_report.format_blocker_message(Lang::Zh);
+        let en_conflict = conflict_report.format_blocker_message(Lang::En);
+        assert!(zh_conflict.contains("冲突"), "{zh_conflict}");
+        assert!(
+            en_conflict.to_lowercase().contains("conflict"),
+            "{en_conflict}"
+        );
+
+        // 3. 归属双保险：目录切换后，绑定旧目录的草稿提交被拒绝，新数据库主机表与凭据表零写入
+        let base = std::env::temp_dir().join(format!("nebulaterm-m05-{}", core_model::new_id()));
+        let dir_a = base.join("ws-a");
+        let dir_b = base.join("ws-b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let mut store_b = Store::open(dir_b.join("workspace.db")).unwrap();
+        assert!(ensure_draft_workspace_matches(&dir_a, &dir_a, Lang::Zh).is_ok());
+        let reject = ensure_draft_workspace_matches(&dir_a, &dir_b, Lang::Zh)
+            .expect_err("draft bound to old workspace dir must be rejected after switch");
+        assert!(!reject.to_string().is_empty());
+
+        // 若未通过归属校验则绝不写入新库
+        if ensure_draft_workspace_matches(&dir_a, &dir_b, Lang::En).is_ok() {
+            let mut data = store_b.load().unwrap();
+            data.hosts.push(Host {
+                id: "stale-host".into(),
+                label: "Stale".into(),
+                address: "10.0.0.99".into(),
+                ..Host::default()
+            });
+            store_b.save(&data).unwrap();
+            store_b.save_host_password("stale-host", "leak").unwrap();
+        }
+        assert!(store_b.load().unwrap().hosts.is_empty());
+        assert_eq!(store_b.load_host_password("stale-host").unwrap(), None);
+
+        drop(store_b);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m06_equal_length_different_content_conflict_is_rejected_without_polluting_target() {
+        let base =
+            std::env::temp_dir().join(format!("nebulaterm-m06-eqlen-{}", core_model::new_id()));
+        let source_dir = base.join("Source");
+        let target_dir = base.join("Target");
+        fs::create_dir_all(source_dir.join("logs")).unwrap();
+        fs::create_dir_all(target_dir.join("logs")).unwrap();
+        fs::write(source_dir.join("logs").join("a.log"), b"AAAA1111").unwrap();
+        fs::write(source_dir.join("known_hosts"), b"host-a ssh-ed25519 AAAA\n").unwrap();
+
+        // 目标目录存在等长但不同内容的 logs/a.log 与 known_hosts
+        fs::write(target_dir.join("logs").join("a.log"), b"BBBB2222").unwrap();
+        fs::write(target_dir.join("known_hosts"), b"host-b ssh-ed25519 BBBB\n").unwrap();
+
+        let store = Store::open(source_dir.join("workspace.db")).unwrap();
+        let err = migrate_workspace_data_dir_staged(&store, &source_dir, &target_dir)
+            .expect_err("equal-length different-content files must be rejected");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("logs/a.log"), "conflict path missing: {msg}");
+        assert!(msg.contains("known_hosts"), "conflict path missing: {msg}");
+
+        // 目标原件必须 100% 保持原样，且不留任何迁移标记或 workspace.db
+        assert_eq!(
+            fs::read(target_dir.join("logs").join("a.log")).unwrap(),
+            b"BBBB2222"
+        );
+        assert_eq!(
+            fs::read(target_dir.join("known_hosts")).unwrap(),
+            b"host-b ssh-ed25519 BBBB\n"
+        );
+        assert!(!target_dir.join(WORKSPACE_DB_NAME).exists());
+        assert!(!target_dir.join(INCOMPLETE_MARKER_NAME).exists());
+        assert!(!target_dir.join(STAGING_DIR_NAME).exists());
+
+        drop(store);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m06_different_length_conflict_rejects_repeated_retries_and_preserves_target_file() {
+        let base =
+            std::env::temp_dir().join(format!("nebulaterm-m06-difflen-{}", core_model::new_id()));
+        let source_dir = base.join("Source");
+        let target_dir = base.join("Target");
+        fs::create_dir_all(source_dir.join("logs")).unwrap();
+        fs::create_dir_all(target_dir.join("logs")).unwrap();
+        fs::write(
+            source_dir.join("logs").join("a.log"),
+            b"source-content-longer",
+        )
+        .unwrap();
+        fs::write(target_dir.join("logs").join("a.log"), b"orig").unwrap();
+
+        let store = Store::open(source_dir.join("workspace.db")).unwrap();
+        // 首次失败
+        assert!(migrate_workspace_data_dir_staged(&store, &source_dir, &target_dir).is_err());
+        assert_eq!(
+            fs::read(target_dir.join("logs").join("a.log")).unwrap(),
+            b"orig"
+        );
+        assert!(!target_dir.join(WORKSPACE_DB_NAME).exists());
+        assert!(!target_dir.join(INCOMPLETE_MARKER_NAME).exists());
+
+        // 二次重试依然拒绝，绝不覆盖目标原件
+        assert!(migrate_workspace_data_dir_staged(&store, &source_dir, &target_dir).is_err());
+        assert_eq!(
+            fs::read(target_dir.join("logs").join("a.log")).unwrap(),
+            b"orig"
+        );
+        assert!(!target_dir.join(WORKSPACE_DB_NAME).exists());
+
+        drop(store);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m06_identical_existing_file_is_skipped_and_retry_only_replaces_owned_files() {
+        let base =
+            std::env::temp_dir().join(format!("nebulaterm-m06-owned-{}", core_model::new_id()));
+        let source_dir = base.join("Source");
+        let target_dir = base.join("Target");
+        fs::create_dir_all(source_dir.join("logs")).unwrap();
+        fs::create_dir_all(target_dir.join("logs")).unwrap();
+
+        fs::write(source_dir.join("logs").join("same.log"), b"IDENTICAL-DATA").unwrap();
+        fs::write(source_dir.join("logs").join("migrated.log"), b"FROM-SOURCE").unwrap();
+        fs::write(target_dir.join("logs").join("same.log"), b"IDENTICAL-DATA").unwrap();
+
+        let store = Store::open(source_dir.join("workspace.db")).unwrap();
+
+        // 1. 正常场景：目标存在内容完全一致的 same.log -> 跳过并成功迁移
+        let outcome = migrate_workspace_data_dir_staged(&store, &source_dir, &target_dir).unwrap();
+        assert_eq!(outcome, MigrationOutcome::Migrated);
+        assert_eq!(
+            fs::read(target_dir.join("logs").join("same.log")).unwrap(),
+            b"IDENTICAL-DATA"
+        );
+        assert_eq!(
+            fs::read(target_dir.join("logs").join("migrated.log")).unwrap(),
+            b"FROM-SOURCE"
+        );
+
+        // 2. 模拟中断重试：same.log 原本就属于目标目录（不在 owned_files 清单内），
+        //    migrated.log 属于上次中断写入的半成品（在 owned_files 清单内）。
+        let target_retry = base.join("TargetRetry");
+        fs::create_dir_all(target_retry.join("logs")).unwrap();
+        fs::write(
+            target_retry.join("logs").join("same.log"),
+            b"IDENTICAL-DATA",
+        )
+        .unwrap();
+        fs::write(
+            target_retry.join("logs").join("migrated.log"),
+            b"CORRUPT-HALF",
+        )
+        .unwrap();
+        write_json_marker(
+            &target_retry.join(INCOMPLETE_MARKER_NAME),
+            &serde_json::json!({
+                "version": 2,
+                "phase": "promoting",
+                "owned_files": {
+                    "logs/migrated.log": "dummy-hash"
+                }
+            }),
+        )
+        .unwrap();
+
+        // 若用户在中断后改写了原本属于目标的 same.log，重试必须拒绝覆盖它
+        fs::write(
+            target_retry.join("logs").join("same.log"),
+            b"USER-MODIFIED!",
+        )
+        .unwrap();
+        let err = migrate_workspace_data_dir_staged(&store, &source_dir, &target_retry)
+            .expect_err("retry must not overwrite unowned pre-existing target file");
+        assert!(format!("{err:#}").contains("logs/same.log"), "{err:#}");
+        assert_eq!(
+            fs::read(target_retry.join("logs").join("same.log")).unwrap(),
+            b"USER-MODIFIED!"
+        );
+
+        // 若 same.log 恢复一致，重试仅替换 owned_files 内的 logs/migrated.log 并成功完成
+        fs::write(
+            target_retry.join("logs").join("same.log"),
+            b"IDENTICAL-DATA",
+        )
+        .unwrap();
+        let outcome =
+            migrate_workspace_data_dir_staged(&store, &source_dir, &target_retry).unwrap();
+        assert_eq!(outcome, MigrationOutcome::Migrated);
+        assert_eq!(
+            fs::read(target_retry.join("logs").join("migrated.log")).unwrap(),
+            b"FROM-SOURCE"
+        );
 
         drop(store);
         let _ = fs::remove_dir_all(&base);

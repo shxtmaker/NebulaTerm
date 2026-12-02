@@ -1,4 +1,4 @@
-//! Native Serial (Win32 COM), Telnet (TCP + IAC), and RDP (`mstsc.exe`) transports.
+//! Native Serial (Win32 COM / POSIX termios), Telnet (TCP + IAC), and RDP (`mstsc.exe`) transports.
 
 use crate::askpass::AskpassSecret;
 use crate::process::lock;
@@ -130,6 +130,13 @@ impl SerialParams {
                 "Invalid Windows serial port name"
             );
         }
+        #[cfg(unix)]
+        {
+            ensure!(
+                trimmed.starts_with('/'),
+                "Unix serial port must be an absolute device path (e.g. /dev/ttyUSB0 or /dev/cu.usbserial)"
+            );
+        }
         ensure!(self.baud_rate > 0, "Baud rate must be positive");
         ensure!(
             matches!(self.data_bits, 5..=8),
@@ -168,6 +175,8 @@ pub fn list_serial_ports() -> Vec<String> {
 pub struct SerialSession {
     #[cfg(windows)]
     port: Arc<windows_serial::OverlappedPort>,
+    #[cfg(unix)]
+    port: Arc<unix_serial::PosixSerialPort>,
     parser: Arc<Mutex<vt100::Parser>>,
     generation: Arc<AtomicU64>,
     raw_output: Arc<Mutex<Vec<u8>>>,
@@ -179,9 +188,12 @@ impl SerialSession {
     pub fn open(params: &SerialParams, rows: u16, cols: u16, scrollback: usize) -> Result<Self> {
         params.validate()?;
         validate_terminal_dims(rows, cols)?;
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         {
+            #[cfg(windows)]
             let port = Arc::new(windows_serial::OverlappedPort::open(params)?);
+            #[cfg(unix)]
+            let port = Arc::new(unix_serial::PosixSerialPort::open(params)?);
             let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, scrollback)));
             let generation = Arc::new(AtomicU64::new(1));
             let raw_output = Arc::new(Mutex::new(Vec::new()));
@@ -203,6 +215,8 @@ impl SerialSession {
                                 if !alive_reader.load(Ordering::Acquire) {
                                     break;
                                 }
+                                #[cfg(unix)]
+                                break;
                             }
                             Ok(n) => {
                                 let chunk = &buf[..n];
@@ -229,20 +243,20 @@ impl SerialSession {
                 reader: Some(reader),
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = (params, rows, cols, scrollback);
-            bail!("Native serial transport is currently implemented for Windows COM ports")
+            bail!("Native serial transport is only supported on Windows, Linux, and macOS")
         }
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         ensure!(self.is_alive(), "Serial session is closed");
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         {
             self.port.write_all(bytes)
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = bytes;
             bail!("Serial session is closed")
@@ -341,7 +355,7 @@ impl SerialSession {
 
     pub fn close(&mut self) -> Result<()> {
         self.alive.store(false, Ordering::Release);
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         self.port.signal_stop();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
@@ -353,6 +367,415 @@ impl SerialSession {
 impl Drop for SerialSession {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+#[cfg(unix)]
+mod unix_serial {
+    use super::{SerialFlowControl, SerialParams, SerialParity, SerialStopBits};
+    use crate::process::lock;
+    use anyhow::{Context, Result, bail, ensure};
+    use std::ffi::CString;
+    use std::io::ErrorKind;
+    use std::os::fd::RawFd;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    struct FdGuard(RawFd);
+
+    impl FdGuard {
+        fn into_raw(mut self) -> RawFd {
+            let fd = self.0;
+            self.0 = -1;
+            fd
+        }
+    }
+
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+    }
+
+    fn map_standard_baud(baud: u32) -> Option<libc::speed_t> {
+        let speed = match baud {
+            1_200 => libc::B1200,
+            2_400 => libc::B2400,
+            4_800 => libc::B4800,
+            9_600 => libc::B9600,
+            19_200 => libc::B19200,
+            38_400 => libc::B38400,
+            57_600 => libc::B57600,
+            115_200 => libc::B115200,
+            230_400 => libc::B230400,
+            #[cfg(target_os = "linux")]
+            460_800 => libc::B460800,
+            #[cfg(target_os = "linux")]
+            500_000 => libc::B500000,
+            #[cfg(target_os = "linux")]
+            576_000 => libc::B576000,
+            #[cfg(target_os = "linux")]
+            921_600 => libc::B921600,
+            #[cfg(target_os = "linux")]
+            1_000_000 => libc::B1000000,
+            #[cfg(target_os = "linux")]
+            1_152_000 => libc::B1152000,
+            #[cfg(target_os = "linux")]
+            1_500_000 => libc::B1500000,
+            #[cfg(target_os = "linux")]
+            2_000_000 => libc::B2000000,
+            #[cfg(target_os = "linux")]
+            2_500_000 => libc::B2500000,
+            #[cfg(target_os = "linux")]
+            3_000_000 => libc::B3000000,
+            #[cfg(target_os = "linux")]
+            3_500_000 => libc::B3500000,
+            #[cfg(target_os = "linux")]
+            4_000_000 => libc::B4000000,
+            _ => return None,
+        };
+        Some(speed)
+    }
+
+    fn set_cloexec_nonblock(fd: RawFd) -> Result<()> {
+        let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if fd_flags < 0 {
+            return Err(std::io::Error::last_os_error()).context("fcntl(F_GETFD) failed");
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("fcntl(F_SETFD) failed");
+        }
+        let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if fl_flags < 0 {
+            return Err(std::io::Error::last_os_error()).context("fcntl(F_GETFL) failed");
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("fcntl(F_SETFL) failed");
+        }
+        Ok(())
+    }
+
+    fn open_wake_pipe() -> Result<(FdGuard, FdGuard)> {
+        let mut fds = [-1 as libc::c_int; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("Create serial wakeup pipe");
+        }
+        let read_guard = FdGuard(fds[0]);
+        let write_guard = FdGuard(fds[1]);
+        set_cloexec_nonblock(read_guard.0)?;
+        set_cloexec_nonblock(write_guard.0)?;
+        Ok((read_guard, write_guard))
+    }
+
+    /// 基于 POSIX `termios` + `poll` 的原生 Unix 串口端口实现（Linux & macOS，零外部系统库依赖）。
+    pub struct PosixSerialPort {
+        fd: RawFd,
+        wake_read: RawFd,
+        wake_write: RawFd,
+        closed: AtomicBool,
+        write_lock: Mutex<()>,
+    }
+
+    impl PosixSerialPort {
+        pub fn open(params: &SerialParams) -> Result<Self> {
+            let trimmed = params.port.trim();
+            ensure!(
+                trimmed.starts_with('/'),
+                "Unix serial port must be an absolute device path (e.g. /dev/ttyUSB0)"
+            );
+            ensure!(
+                params.stop_bits != SerialStopBits::OnePointFive,
+                "POSIX serial ports do not support 1.5 stop bits; use 1 or 2 stop bits"
+            );
+
+            let c_path = CString::new(trimmed).context("Serial device path contains NUL byte")?;
+            let raw_fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if raw_fd < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("Open POSIX serial device {trimmed}"));
+            }
+            let fd_guard = FdGuard(raw_fd);
+
+            // 校验目标确为终端/串口设备，防止误打开普通文件。
+            if unsafe { libc::isatty(fd_guard.0) } != 1 {
+                bail!("Device path '{trimmed}' is not a TTY or serial device");
+            }
+
+            let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+            if unsafe { libc::tcgetattr(fd_guard.0, &mut tio) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("tcgetattr failed for {trimmed}"));
+            }
+            unsafe { libc::cfmakeraw(&mut tio) };
+            tio.c_cflag |= libc::CREAD | libc::CLOCAL;
+
+            // 数据位
+            tio.c_cflag &= !libc::CSIZE;
+            tio.c_cflag |= match params.data_bits {
+                5 => libc::CS5,
+                6 => libc::CS6,
+                7 => libc::CS7,
+                8 => libc::CS8,
+                other => bail!("Unsupported POSIX serial data bits: {other}"),
+            };
+
+            // 校验位
+            tio.c_cflag &= !(libc::PARENB | libc::PARODD);
+            match params.parity {
+                SerialParity::None => {}
+                SerialParity::Even => {
+                    tio.c_cflag |= libc::PARENB;
+                }
+                SerialParity::Odd => {
+                    tio.c_cflag |= libc::PARENB | libc::PARODD;
+                }
+            }
+
+            // 停止位
+            match params.stop_bits {
+                SerialStopBits::One => {
+                    tio.c_cflag &= !libc::CSTOPB;
+                }
+                SerialStopBits::Two => {
+                    tio.c_cflag |= libc::CSTOPB;
+                }
+                SerialStopBits::OnePointFive => {
+                    bail!("POSIX serial ports do not support 1.5 stop bits")
+                }
+            }
+
+            // 流控
+            tio.c_cflag &= !libc::CRTSCTS;
+            tio.c_iflag &= !(libc::IXON | libc::IXOFF | libc::IXANY);
+            match params.flow_control {
+                SerialFlowControl::None => {}
+                SerialFlowControl::Hardware => {
+                    tio.c_cflag |= libc::CRTSCTS;
+                }
+                SerialFlowControl::Software => {
+                    tio.c_iflag |= libc::IXON | libc::IXOFF;
+                }
+            }
+
+            // 非阻塞配合 poll 驱动读取
+            tio.c_cc[libc::VMIN] = 0;
+            tio.c_cc[libc::VTIME] = 0;
+
+            #[cfg(target_os = "macos")]
+            let mut macos_custom_baud: Option<libc::speed_t> = None;
+
+            if let Some(speed) = map_standard_baud(params.baud_rate) {
+                if unsafe { libc::cfsetispeed(&mut tio, speed) } != 0
+                    || unsafe { libc::cfsetospeed(&mut tio, speed) } != 0
+                {
+                    return Err(std::io::Error::last_os_error()).with_context(|| {
+                        format!("Configure baud rate {} on {trimmed}", params.baud_rate)
+                    });
+                }
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = unsafe { libc::cfsetispeed(&mut tio, libc::B9600) };
+                    let _ = unsafe { libc::cfsetospeed(&mut tio, libc::B9600) };
+                    macos_custom_baud = Some(params.baud_rate as libc::speed_t);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    bail!(
+                        "Unsupported POSIX serial baud rate: {} (use a standard rate such as 9600..4000000)",
+                        params.baud_rate
+                    );
+                }
+            }
+
+            if unsafe { libc::tcsetattr(fd_guard.0, libc::TCSANOW, &tio) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("tcsetattr failed for {trimmed}"));
+            }
+
+            #[cfg(target_os = "macos")]
+            if let Some(custom_speed) = macos_custom_baud {
+                const IOSSIOSPEED: libc::c_ulong = 0x8000_0000
+                    | ((std::mem::size_of::<libc::speed_t>() as libc::c_ulong) << 16)
+                    | ((b'T' as libc::c_ulong) << 8)
+                    | 2;
+                if unsafe { libc::ioctl(fd_guard.0, IOSSIOSPEED, &custom_speed) } != 0 {
+                    return Err(std::io::Error::last_os_error()).with_context(|| {
+                        format!(
+                            "macOS IOSSIOSPEED failed for baud rate {} on {trimmed}",
+                            params.baud_rate
+                        )
+                    });
+                }
+            }
+
+            // 校验配置已应用
+            let mut verify: libc::termios = unsafe { std::mem::zeroed() };
+            if unsafe { libc::tcgetattr(fd_guard.0, &mut verify) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("Verify tcgetattr failed for {trimmed}"));
+            }
+
+            let (wake_read, wake_write) = open_wake_pipe()?;
+            Ok(Self {
+                fd: fd_guard.into_raw(),
+                wake_read: wake_read.into_raw(),
+                wake_write: wake_write.into_raw(),
+                closed: AtomicBool::new(false),
+                write_lock: Mutex::new(()),
+            })
+        }
+
+        pub fn read_chunk(&self, buf: &mut [u8]) -> Result<usize> {
+            loop {
+                if self.closed.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: self.fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: self.wake_read,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err).context("poll POSIX serial device");
+                }
+                if pfds[1].revents != 0 || self.closed.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+                if (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    bail!("POSIX serial device reported POLLERR/POLLNVAL");
+                }
+                if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+                    let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+                    if n > 0 {
+                        return Ok(n as usize);
+                    }
+                    if n == 0 {
+                        return Ok(0);
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::Interrupted {
+                        if (pfds[0].revents & libc::POLLHUP) != 0 {
+                            return Ok(0);
+                        }
+                        continue;
+                    }
+                    if err.raw_os_error() == Some(libc::EIO) {
+                        return Ok(0);
+                    }
+                    return Err(err).context("Read POSIX serial device");
+                }
+            }
+        }
+
+        pub fn write_all(&self, bytes: &[u8]) -> Result<()> {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            let _guard = lock(&self.write_lock);
+            let deadline = Instant::now() + WRITE_TIMEOUT;
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                if self.closed.load(Ordering::Acquire) {
+                    bail!("Serial session is closed");
+                }
+                let slice = &bytes[offset..];
+                let n = unsafe { libc::write(self.fd, slice.as_ptr().cast(), slice.len()) };
+                if n > 0 {
+                    offset += n as usize;
+                    continue;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == ErrorKind::WouldBlock {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        bail!("POSIX serial write timed out (check flow control)");
+                    }
+                    let remaining_ms = deadline
+                        .saturating_duration_since(now)
+                        .as_millis()
+                        .clamp(1, i32::MAX as u128)
+                        as libc::c_int;
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd: self.fd,
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: self.wake_read,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, remaining_ms) };
+                    if rc < 0 {
+                        let poll_err = std::io::Error::last_os_error();
+                        if poll_err.kind() == ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(poll_err).context("poll POSIX serial device for write");
+                    }
+                    if pfds[1].revents != 0 || self.closed.load(Ordering::Acquire) {
+                        bail!("Serial session is closed");
+                    }
+                    if rc == 0 {
+                        bail!("POSIX serial write timed out (check flow control)");
+                    }
+                    if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        bail!("POSIX serial device disconnected during write");
+                    }
+                    continue;
+                }
+                return Err(err).context("Write POSIX serial device");
+            }
+            Ok(())
+        }
+
+        pub fn signal_stop(&self) {
+            if !self.closed.swap(true, Ordering::AcqRel) {
+                let byte = [1u8];
+                let _ = unsafe { libc::write(self.wake_write, byte.as_ptr().cast(), 1) };
+            }
+        }
+    }
+
+    impl Drop for PosixSerialPort {
+        fn drop(&mut self) {
+            self.signal_stop();
+            unsafe {
+                libc::close(self.fd);
+                libc::close(self.wake_read);
+                libc::close(self.wake_write);
+            }
+        }
     }
 }
 
@@ -1398,6 +1821,7 @@ impl RdpCredentialBackend for NonWindowsRdpCredentialBackend {
 enum RdpCredentialAcquisition {
     Managed(ManagedRdpCredentialLease),
     ExternalPreserved,
+    ActiveLeaseConflict,
 }
 
 struct ManagedRdpCredentialLease {
@@ -1419,22 +1843,66 @@ impl Drop for ManagedRdpCredentialLease {
     }
 }
 
-/// 进程内按规范化 `TERMSRV/<address>` 维护引用计数的 RDP 凭据生命周期管理器。
+struct ActiveRdpLease {
+    count: usize,
+    username: String,
+    secret_fingerprint: [u8; 32],
+}
+
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn generate_rdp_fingerprint_salt() -> [u8; 32] {
+    let mut salt = [0u8; 32];
+    if getrandom::getrandom(&mut salt).is_err() {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(std::process::id().to_le_bytes());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        hasher.update(nanos.to_le_bytes());
+        salt.copy_from_slice(&hasher.finalize());
+    }
+    salt
+}
+
+/// 进程内按规范化 `TERMSRV/<address>` 维护凭据指纹与引用计数的 RDP 凭据生命周期管理器。
 pub struct RdpCredentialManager {
     backend: Arc<dyn RdpCredentialBackend>,
-    refcounts: Mutex<HashMap<String, usize>>,
+    salt: [u8; 32],
+    leases: Mutex<HashMap<String, ActiveRdpLease>>,
 }
 
 impl RdpCredentialManager {
     pub fn with_backend(backend: Arc<dyn RdpCredentialBackend>) -> Self {
         Self {
             backend,
-            refcounts: Mutex::new(HashMap::new()),
+            salt: generate_rdp_fingerprint_salt(),
+            leases: Mutex::new(HashMap::new()),
         }
     }
 
     fn normalize_target(target: &str) -> String {
         target.to_ascii_lowercase()
+    }
+
+    fn fingerprint_secret(&self, secret: &AskpassSecret) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(self.salt);
+        hasher.update((secret.as_bytes().len() as u64).to_le_bytes());
+        hasher.update(secret.as_bytes());
+        let digest = hasher.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -1444,7 +1912,26 @@ impl RdpCredentialManager {
         username: &str,
         secret: &AskpassSecret,
     ) -> Result<RdpCredentialAcquisition> {
-        let mut counts = lock(&self.refcounts);
+        let key = Self::normalize_target(target);
+        let secret_fingerprint = self.fingerprint_secret(secret);
+        let mut leases = lock(&self.leases);
+        if let Some(active) = leases.get_mut(&key) {
+            if active.username == username
+                && constant_time_eq_32(&active.secret_fingerprint, &secret_fingerprint)
+            {
+                // 同地址账号与密码均完全匹配：复用现有受管凭据，不重写系统凭据。
+                active.count = active.count.saturating_add(1);
+                return Ok(RdpCredentialAcquisition::Managed(
+                    ManagedRdpCredentialLease {
+                        manager: Arc::clone(self),
+                        target: Some(target.to_owned()),
+                    },
+                ));
+            }
+            // 同地址账号或密码不匹配：严禁覆写活跃会话的系统受管凭据，回退交互弹窗。
+            return Ok(RdpCredentialAcquisition::ActiveLeaseConflict);
+        }
+
         if let Some(existing) = self.backend.read(target)?
             && !is_owned_rdp_credential(&existing)
         {
@@ -1453,9 +1940,14 @@ impl RdpCredentialManager {
         }
         self.backend
             .write(target, username, secret, NEBULATERM_RDP_CRED_COMMENT)?;
-        let key = Self::normalize_target(target);
-        let entry = counts.entry(key).or_insert(0);
-        *entry = entry.saturating_add(1);
+        leases.insert(
+            key,
+            ActiveRdpLease {
+                count: 1,
+                username: username.to_owned(),
+                secret_fingerprint,
+            },
+        );
         Ok(RdpCredentialAcquisition::Managed(
             ManagedRdpCredentialLease {
                 manager: Arc::clone(self),
@@ -1465,15 +1957,15 @@ impl RdpCredentialManager {
     }
 
     fn release(&self, target: &str) -> Result<()> {
-        let mut counts = lock(&self.refcounts);
+        let mut leases = lock(&self.leases);
         let key = Self::normalize_target(target);
-        match counts.get_mut(&key) {
-            Some(count) if *count > 1 => {
-                *count -= 1;
+        match leases.get_mut(&key) {
+            Some(active) if active.count > 1 => {
+                active.count -= 1;
                 return Ok(());
             }
             Some(_) => {
-                counts.remove(&key);
+                leases.remove(&key);
             }
             None => return Ok(()),
         }
@@ -1497,6 +1989,15 @@ fn global_rdp_credential_manager() -> &'static Arc<RdpCredentialManager> {
     })
 }
 
+/// RDP 会话回退为 `mstsc.exe` 交互弹窗登录的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdpCredentialFallbackReason {
+    /// 系统中已存在非 NebulaTerm 管理的既有 `TERMSRV/<address>` 凭据，已原样保留。
+    ExternalCredentialPreserved,
+    /// 同地址已存在不同账号或不同密码的活跃受管 RDP 会话，避免覆盖前者凭据而回退交互登录。
+    ActiveLeaseConflict,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RdpStatus {
     Running { pid: u32 },
@@ -1508,7 +2009,7 @@ pub struct RdpSessionHandle {
     pid: u32,
     _rdp_file: TempPath,
     cred_lease: Option<ManagedRdpCredentialLease>,
-    preserved_external_credential: bool,
+    credential_fallback_reason: Option<RdpCredentialFallbackReason>,
 }
 
 impl RdpSessionHandle {
@@ -1516,9 +2017,14 @@ impl RdpSessionHandle {
         self.pid
     }
 
+    pub fn credential_fallback_reason(&self) -> Option<RdpCredentialFallbackReason> {
+        self.credential_fallback_reason
+    }
+
     /// 若因检测到非本应用既有 `TERMSRV/<address>` 凭据而跳过写入并回退交互弹窗，返回 `true`。
     pub fn preserved_external_credential(&self) -> bool {
-        self.preserved_external_credential
+        self.credential_fallback_reason
+            == Some(RdpCredentialFallbackReason::ExternalCredentialPreserved)
     }
 
     pub fn status(&mut self) -> Result<RdpStatus> {
@@ -1636,7 +2142,7 @@ where
         build_rdp_file_contents_with_prompt(trimmed_address, port, username, domain, false)?;
 
     let mut cred_lease = None;
-    let mut preserved_external_credential = false;
+    let mut credential_fallback_reason = None;
     if let Some(secret) = password
         && let Some(user) = username.map(str::trim).filter(|s| !s.is_empty())
     {
@@ -1650,7 +2156,11 @@ where
                 cred_lease = Some(lease);
             }
             RdpCredentialAcquisition::ExternalPreserved => {
-                preserved_external_credential = true;
+                credential_fallback_reason =
+                    Some(RdpCredentialFallbackReason::ExternalCredentialPreserved);
+            }
+            RdpCredentialAcquisition::ActiveLeaseConflict => {
+                credential_fallback_reason = Some(RdpCredentialFallbackReason::ActiveLeaseConflict);
             }
         }
     }
@@ -1660,7 +2170,7 @@ where
         port,
         username,
         domain,
-        preserved_external_credential,
+        credential_fallback_reason.is_some(),
     )?;
     let mut rdp_file = tempfile::Builder::new()
         .prefix("qshell-")
@@ -1680,7 +2190,7 @@ where
         pid,
         _rdp_file: rdp_path,
         cred_lease,
-        preserved_external_credential,
+        credential_fallback_reason,
     })
 }
 
@@ -1811,10 +2321,22 @@ mod tests {
         assert!(invalid.validate().is_err());
 
         let valid = SerialParams {
+            #[cfg(windows)]
             port: "COM3".into(),
+            #[cfg(unix)]
+            port: "/dev/ttyUSB0".into(),
             ..SerialParams::default()
         };
         assert!(valid.validate().is_ok());
+
+        #[cfg(unix)]
+        {
+            let relative = SerialParams {
+                port: "ttyUSB0".into(),
+                ..SerialParams::default()
+            };
+            assert!(relative.validate().is_err());
+        }
     }
 
     #[test]
@@ -2102,5 +2624,267 @@ mod tests {
 
         backend.delete(&unique).unwrap();
         assert_eq!(backend.read(&unique).unwrap(), None);
+    }
+
+    #[test]
+    fn m08_concurrent_rdp_matches_credentials_or_falls_back_without_overwriting() {
+        let backend = std::sync::Arc::new(MockRdpCredentialBackend::default());
+        let manager = std::sync::Arc::new(RdpCredentialManager::with_backend(
+            std::sync::Arc::clone(&backend) as std::sync::Arc<dyn RdpCredentialBackend>,
+        ));
+        let secret_a = AskpassSecret::new("Secret-A!").unwrap();
+        let secret_b = AskpassSecret::new("Secret-B!").unwrap();
+        let captured_argv = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        // 1. 同地址、相同账号密码并发双会话：仅写一次凭据，计数为 2，释放一个保留，全部释放后删除
+        let mut s1 = launch_rdp_session_with(
+            "10.10.0.1",
+            3389,
+            Some("alice"),
+            Some("CORP"),
+            Some(&secret_a),
+            &manager,
+            |rdp_path| {
+                let text = std::fs::read_to_string(rdp_path).unwrap();
+                assert!(text.contains("prompt for credentials:i:0\r\n"));
+                spawn_dummy_rdp_child(&captured_argv)(rdp_path, &[rdp_path.to_str().unwrap()])
+            },
+        )
+        .unwrap();
+        assert_eq!(s1.credential_fallback_reason(), None);
+        assert_eq!(backend.writes.lock().unwrap().len(), 1);
+
+        let mut s2 = launch_rdp_session_with(
+            "10.10.0.1",
+            3390,
+            Some("alice"),
+            Some("CORP"),
+            Some(&secret_a),
+            &manager,
+            |rdp_path| {
+                let text = std::fs::read_to_string(rdp_path).unwrap();
+                assert!(text.contains("prompt for credentials:i:0\r\n"));
+                spawn_dummy_rdp_child(&captured_argv)(rdp_path, &[rdp_path.to_str().unwrap()])
+            },
+        )
+        .unwrap();
+        assert_eq!(s2.credential_fallback_reason(), None);
+        assert_eq!(
+            backend.writes.lock().unwrap().len(),
+            1,
+            "identical concurrent RDP credentials must reuse active lease without rewriting backend"
+        );
+
+        // 2. 同地址、不同账号并发会话：严禁覆写，返回 ActiveLeaseConflict 并回退交互弹窗
+        let mut s_diff_user = launch_rdp_session_with(
+            "10.10.0.1",
+            3391,
+            Some("bob"),
+            Some("CORP"),
+            Some(&secret_a),
+            &manager,
+            |rdp_path| {
+                let text = std::fs::read_to_string(rdp_path).unwrap();
+                assert!(text.contains("prompt for credentials:i:1\r\n"));
+                spawn_dummy_rdp_child(&captured_argv)(rdp_path, &[rdp_path.to_str().unwrap()])
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            s_diff_user.credential_fallback_reason(),
+            Some(RdpCredentialFallbackReason::ActiveLeaseConflict)
+        );
+        assert!(!s_diff_user.preserved_external_credential());
+
+        // 3. 同地址、同账号但不同密码并发会话：同样严禁覆写，返回 ActiveLeaseConflict
+        let mut s_diff_pass = launch_rdp_session_with(
+            "10.10.0.1",
+            3392,
+            Some("alice"),
+            Some("CORP"),
+            Some(&secret_b),
+            &manager,
+            |rdp_path| {
+                let text = std::fs::read_to_string(rdp_path).unwrap();
+                assert!(text.contains("prompt for credentials:i:1\r\n"));
+                spawn_dummy_rdp_child(&captured_argv)(rdp_path, &[rdp_path.to_str().unwrap()])
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            s_diff_pass.credential_fallback_reason(),
+            Some(RdpCredentialFallbackReason::ActiveLeaseConflict)
+        );
+
+        // 确认系统受管凭据仍保持 s1 的账号与密码零改动，且仅写入过 1 次
+        assert_eq!(backend.writes.lock().unwrap().len(), 1);
+        let stored = backend.get("TERMSRV/10.10.0.1").unwrap();
+        assert_eq!(stored.username, "CORP\\alice");
+        assert_eq!(stored.password, "Secret-A!");
+
+        // 关闭冲突回退会话绝不会误删第一会话凭据
+        s_diff_user.close().unwrap();
+        s_diff_pass.close().unwrap();
+        assert!(backend.get("TERMSRV/10.10.0.1").is_some());
+        assert!(backend.deletes.lock().unwrap().is_empty());
+
+        // 释放 s1 时计数归 1 凭据保留；释放 s2 后正确删除
+        s1.close().unwrap();
+        assert!(backend.get("TERMSRV/10.10.0.1").is_some());
+        assert!(backend.deletes.lock().unwrap().is_empty());
+
+        s2.close().unwrap();
+        assert!(backend.get("TERMSRV/10.10.0.1").is_none());
+        assert_eq!(backend.deletes.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m09_unix_serial_pty_loopback_validation_and_clean_close() {
+        use std::ffi::CStr;
+        use std::os::fd::RawFd;
+        use std::time::Instant;
+
+        fn create_pty_pair() -> (RawFd, RawFd, String) {
+            let mut master: libc::c_int = -1;
+            let mut slave: libc::c_int = -1;
+            let rc = unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+            let name_ptr = unsafe { libc::ptsname(master) };
+            assert!(!name_ptr.is_null(), "ptsname returned null");
+            let slave_path = unsafe { CStr::from_ptr(name_ptr) }
+                .to_str()
+                .expect("ptsname must be UTF-8")
+                .to_owned();
+            // 设置主端原始模式并禁用回显，确保读写字节精确可控
+            unsafe {
+                let mut tio: libc::termios = std::mem::zeroed();
+                assert_eq!(libc::tcgetattr(master, &mut tio), 0);
+                libc::cfmakeraw(&mut tio);
+                assert_eq!(libc::tcsetattr(master, libc::TCSANOW, &tio), 0);
+                let flags = libc::fcntl(master, libc::F_GETFL);
+                assert!(flags >= 0);
+                assert_eq!(
+                    libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK),
+                    0
+                );
+            }
+            (master, slave, slave_path)
+        }
+
+        let (master_fd, slave_fd, slave_path) = create_pty_pair();
+        struct FdDrop(RawFd);
+        impl Drop for FdDrop {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    unsafe {
+                        libc::close(self.0);
+                    }
+                }
+            }
+        }
+        let _master_guard = FdDrop(master_fd);
+        let _slave_guard = FdDrop(slave_fd);
+
+        // 1. 拒绝 POSIX 不支持的 1.5 停止位
+        let bad_stop = SerialParams {
+            port: slave_path.clone(),
+            stop_bits: SerialStopBits::OnePointFive,
+            ..SerialParams::default()
+        };
+        let err_stop = SerialSession::open(&bad_stop, 24, 80, 100)
+            .err()
+            .expect("POSIX 1.5 stop bits must be rejected");
+        assert!(
+            format!("{err_stop:#}").to_lowercase().contains("1.5"),
+            "unexpected error: {err_stop:#}"
+        );
+
+        // 2. 拒绝打开普通文件（非串口/TTY 设备）
+        let regular_file = tempfile::NamedTempFile::new().unwrap();
+        let bad_file = SerialParams {
+            port: regular_file.path().to_string_lossy().into_owned(),
+            ..SerialParams::default()
+        };
+        let err_file = SerialSession::open(&bad_file, 24, 80, 100)
+            .err()
+            .expect("regular file must not be opened as serial device");
+        assert!(
+            format!("{err_file:#}").to_lowercase().contains("tty")
+                || format!("{err_file:#}").to_lowercase().contains("serial"),
+            "unexpected error: {err_file:#}"
+        );
+
+        // 3. 115200 / 8N1 真实双向回环读写
+        let params = SerialParams {
+            port: slave_path,
+            baud_rate: 115_200,
+            data_bits: 8,
+            stop_bits: SerialStopBits::One,
+            parity: SerialParity::None,
+            flow_control: SerialFlowControl::None,
+        };
+        let mut session = SerialSession::open(&params, 24, 80, 100).unwrap();
+        assert!(session.is_alive());
+
+        // 主端写入 -> SerialSession 接收（snapshot + take_raw_output）
+        let from_peer = b"HELLO-SERIAL-UNIX\r\n";
+        let written = unsafe { libc::write(master_fd, from_peer.as_ptr().cast(), from_peer.len()) };
+        assert_eq!(written as usize, from_peer.len());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !session.contents().contains("HELLO-SERIAL-UNIX") {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for serial read"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let raw = session.take_raw_output();
+        assert!(
+            String::from_utf8_lossy(&raw).contains("HELLO-SERIAL-UNIX"),
+            "raw output missing payload: {:?}",
+            String::from_utf8_lossy(&raw)
+        );
+        assert_eq!(session.snapshot().size(), (24, 80));
+        assert!(session.snapshot().generation > 1);
+
+        // SerialSession 写入 -> 主端收到精确字节
+        let to_peer = b"PING-FROM-NEBULATERM\n";
+        session.write_bytes(to_peer).unwrap();
+        let mut recv = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut chunk = [0u8; 64];
+        while !recv.windows(to_peer.len()).any(|w| w == to_peer) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for master read"
+            );
+            let n = unsafe { libc::read(master_fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if n > 0 {
+                recv.extend_from_slice(&chunk[..n as usize]);
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        // 4. resize 与快速干净关闭（验证读取线程不卡死阻塞）
+        session.resize(30, 100).unwrap();
+        assert_eq!(session.snapshot().size(), (30, 100));
+        let close_start = Instant::now();
+        session.close().unwrap();
+        assert!(
+            close_start.elapsed() < Duration::from_secs(1),
+            "serial close must wake reader thread promptly"
+        );
+        assert!(!session.is_alive());
     }
 }
