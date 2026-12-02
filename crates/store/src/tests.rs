@@ -1506,3 +1506,300 @@ fn backup_to_creates_consistent_copy_with_credentials_audits_and_special_paths()
     let _ = fs::remove_dir_all(&backup_dir);
     Ok(())
 }
+
+#[test]
+fn r08_atomic_host_credential_save_rejects_conflicts_and_rolls_back_on_db_failure() -> Result<()> {
+    let file = TestDatabase::new();
+    let provider = MockKeyringProvider::new();
+    let mut store1 = open_test_store(&file.0, &provider)?;
+    let mut store2 = open_test_store(&file.0, &provider)?;
+
+    // 1. 首次保存并发冲突：store1 原子保存 host-a 与密码；store2 随后在过时 revision 上尝试保存 host-b 与密码。
+    let mut ws1 = store1.load()?;
+    let mut host_a = sample_host("host-a", "Alpha", "alpha.example");
+    host_a.has_saved_password = true;
+    ws1.hosts.push(host_a);
+    store1.save_workspace_with_credential_action(
+        &ws1,
+        CredentialAction::Save {
+            host_id: "host-a",
+            password: "pw-a-initial",
+        },
+    )?;
+    assert_eq!(store1.revision.get(), 2);
+    assert_eq!(
+        store1.load_host_password("host-a")?,
+        Some("pw-a-initial".into())
+    );
+
+    let mut ws2 = WorkspaceData::default();
+    let mut host_b = sample_host("host-b", "Beta", "beta.example");
+    host_b.has_saved_password = true;
+    ws2.hosts.push(host_b);
+    let err = store2
+        .save_workspace_with_credential_action(
+            &ws2,
+            CredentialAction::Save {
+                host_id: "host-b",
+                password: "pw-b-stale",
+            },
+        )
+        .expect_err("Stale first-save must conflict");
+    assert!(is_save_conflict(&err), "{err:#}");
+    assert_eq!(store2.revision.get(), 1);
+    assert!(!store1.has_host_password("host-b")?);
+    assert_eq!(store1.load()?, ws1);
+    assert_eq!(
+        store1.load_host_password("host-a")?,
+        Some("pw-a-initial".into())
+    );
+
+    // 2. 改密码并发冲突：双方同步至 rev 2 后，store1 更新 host-a 配置与密码；store2 尝试改为另一密码。
+    let mut ws2 = store2.load()?;
+    assert_eq!(store2.revision.get(), 2);
+
+    ws1.hosts[0].label = "Alpha One".into();
+    store1.save_workspace_with_credential_action(
+        &ws1,
+        CredentialAction::Save {
+            host_id: "host-a",
+            password: "pw-a-winner",
+        },
+    )?;
+    assert_eq!(store1.revision.get(), 3);
+
+    ws2.hosts[0].label = "Alpha Two".into();
+    let err = store2
+        .save_workspace_with_credential_action(
+            &ws2,
+            CredentialAction::Save {
+                host_id: "host-a",
+                password: "pw-a-loser",
+            },
+        )
+        .expect_err("Concurrent password edit must conflict");
+    assert!(is_save_conflict(&err), "{err:#}");
+    assert_eq!(store2.revision.get(), 2);
+    assert_eq!(store1.load()?.hosts[0].label, "Alpha One");
+    assert_eq!(
+        store1.load_host_password("host-a")?,
+        Some("pw-a-winner".into())
+    );
+
+    // 3. 清密码并发冲突：store2 重新同步至 rev 3，store1 推进到 rev 4，store2 尝试清除 host-a 密码。
+    let mut ws2 = store2.load()?;
+    assert_eq!(store2.revision.get(), 3);
+    ws1.hosts[0].label = "Alpha KeepPw".into();
+    store1.save(&ws1)?;
+    assert_eq!(store1.revision.get(), 4);
+
+    ws2.hosts[0].has_saved_password = false;
+    let err = store2
+        .save_workspace_with_credential_action(&ws2, CredentialAction::Delete { host_id: "host-a" })
+        .expect_err("Concurrent password delete must conflict");
+    assert!(is_save_conflict(&err), "{err:#}");
+    assert_eq!(store2.revision.get(), 3);
+    let current = store1.load()?;
+    assert_eq!(current.hosts[0].label, "Alpha KeepPw");
+    assert!(current.hosts[0].has_saved_password);
+    assert_eq!(
+        store1.load_host_password("host-a")?,
+        Some("pw-a-winner".into())
+    );
+
+    // 4. DB 写入失败（workspace 表触发器中止）：即使 host_credentials 已在同事务内写入/删除，整体必须完全回滚。
+    let mut ws1_fail = current.clone();
+    ws1_fail.hosts[0].label = "Should Rollback Save".into();
+    store1.connection.execute_batch(
+        "CREATE TRIGGER fail_ws_save AFTER UPDATE ON workspace BEGIN
+            SELECT RAISE(FAIL, 'injected workspace update failure');
+        END;",
+    )?;
+    assert!(
+        store1
+            .save_workspace_with_credential_action(
+                &ws1_fail,
+                CredentialAction::Save {
+                    host_id: "host-a",
+                    password: "pw-a-rolled-back",
+                },
+            )
+            .is_err()
+    );
+    assert_eq!(store1.revision.get(), 4);
+    assert_eq!(store1.load()?, current);
+    assert_eq!(
+        store1.load_host_password("host-a")?,
+        Some("pw-a-winner".into())
+    );
+
+    ws1_fail.hosts[0].has_saved_password = false;
+    assert!(
+        store1
+            .save_workspace_with_credential_action(
+                &ws1_fail,
+                CredentialAction::Delete { host_id: "host-a" },
+            )
+            .is_err()
+    );
+    assert_eq!(store1.revision.get(), 4);
+    assert_eq!(store1.load()?, current);
+    assert_eq!(
+        store1.load_host_password("host-a")?,
+        Some("pw-a-winner".into())
+    );
+    store1
+        .connection
+        .execute_batch("DROP TRIGGER fail_ws_save")?;
+
+    // 5. 凭据表触发器失败：workspace 更新同样不得提交。
+    store1.connection.execute_batch(
+        "CREATE TRIGGER fail_cred_write AFTER UPDATE ON host_credentials BEGIN
+            SELECT RAISE(FAIL, 'injected credential update failure');
+        END;",
+    )?;
+    let mut ws1_cred_fail = current.clone();
+    ws1_cred_fail.hosts[0].label = "Should Rollback Cred".into();
+    assert!(
+        store1
+            .save_workspace_with_credential_action(
+                &ws1_cred_fail,
+                CredentialAction::Save {
+                    host_id: "host-a",
+                    password: "pw-a-cred-fail",
+                },
+            )
+            .is_err()
+    );
+    assert_eq!(store1.revision.get(), 4);
+    assert_eq!(store1.load()?, current);
+    assert_eq!(
+        store1.load_host_password("host-a")?,
+        Some("pw-a-winner".into())
+    );
+    store1
+        .connection
+        .execute_batch("DROP TRIGGER fail_cred_write")?;
+
+    // 6. 密钥环不可用时，原子保存不得提交 workspace 变更（跨平台通过自定义 provider 验证）。
+    {
+        let keyring_provider = MockKeyringProvider::new();
+        let mut aead_store = Store::memory()?
+            .with_key_provider(Arc::clone(&keyring_provider) as Arc<dyn MasterKeyProvider>);
+        let mut ws_init = WorkspaceData::default();
+        let mut h = sample_host("host-k", "KeyringHost", "keyring.example");
+        h.has_saved_password = true;
+        ws_init.hosts.push(h);
+        aead_store.save_workspace_with_credential_action(
+            &ws_init,
+            CredentialAction::Save {
+                host_id: "host-k",
+                password: "pw-initial",
+            },
+        )?;
+        keyring_provider
+            .fail_load
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mut ws_keyring_fail = ws_init.clone();
+        ws_keyring_fail.hosts[0].label = "Keyring Fail".into();
+        let err = aead_store
+            .save_workspace_with_credential_action(
+                &ws_keyring_fail,
+                CredentialAction::Save {
+                    host_id: "host-k",
+                    password: "pw-keyring-fail",
+                },
+            )
+            .expect_err("Keyring error must fail closed atomically");
+        assert!(is_keyring_unavailable_error(&err), "{err:#}");
+        keyring_provider
+            .fail_load
+            .store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(aead_store.revision.get(), 2);
+        assert_eq!(aead_store.load()?, ws_init);
+        assert_eq!(
+            aead_store.load_host_password("host-k")?,
+            Some("pw-initial".into())
+        );
+    }
+
+    // 7. 正常清除密码并原子保存。
+    let mut ws_clear = current;
+    ws_clear.hosts[0].has_saved_password = false;
+    store1.save_workspace_with_credential_action(
+        &ws_clear,
+        CredentialAction::Delete { host_id: "host-a" },
+    )?;
+    assert_eq!(store1.revision.get(), 5);
+    assert!(!store1.has_host_password("host-a")?);
+    assert!(!store1.load()?.hosts[0].has_saved_password);
+    Ok(())
+}
+
+#[test]
+fn task23_ssh_config_expansion_bomb_is_rejected_within_memory_budget() {
+    // 构造约 9 KiB 输入：1400 个短别名共享 ~1.3 KiB 字段（若无预算将展开为 > 1.8 MiB 副本）。
+    let mut cfg = String::from("Host");
+    for i in 0..1400 {
+        cfg.push_str(&format!(" h{i}"));
+    }
+    cfg.push('\n');
+    cfg.push_str(&format!("  HostName {}.example.com\n", "a".repeat(200)));
+    cfg.push_str(&format!("  IdentityFile /keys/{}\n", "k".repeat(900)));
+    cfg.push_str(&format!(
+        "  ProxyJump ops@{}.bastion.test:2200\n",
+        "b".repeat(150)
+    ));
+    cfg.push_str(&format!("  User {}\n", "u".repeat(80)));
+    assert!(cfg.len() < 10 * 1024, "input was {} bytes", cfg.len());
+
+    let err = WorkspaceImport::parse(&cfg)
+        .expect_err("9 KiB SSH config expanding past 1 MiB budget must be rejected early");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("budget")
+            || err.to_string().to_ascii_lowercase().contains("limit")
+            || err.to_string().to_ascii_lowercase().contains("exceed"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn task23_three_way_merge_rejects_forward_targeting_host_changed_from_ssh_to_telnet() {
+    let base = WorkspaceData {
+        hosts: vec![Host {
+            id: "h1".into(),
+            label: "Edge".into(),
+            address: "edge.example".into(),
+            protocol: core_model::HostProtocol::Ssh,
+            ..Host::default()
+        }],
+        groups: vec!["Personal".into()],
+        ..WorkspaceData::default()
+    };
+
+    // 一侧将主机由 SSH 改为 Telnet。
+    let mut local = base.clone();
+    local.hosts[0].protocol = core_model::HostProtocol::Telnet;
+    local.hosts[0].port = 23;
+
+    // 另一侧在仍认为 h1 是 SSH 时新增端口转发。
+    let mut remote = base.clone();
+    remote.forwards.push(PortForward {
+        id: "f1".into(),
+        name: "Tunnel".into(),
+        host_id: "h1".into(),
+        kind: ForwardKind::Local,
+        bind_port: 8080,
+        target_address: "127.0.0.1".into(),
+        target_port: 80,
+        auto_start: false,
+    });
+
+    let err = merge_workspace(&base, &local, &remote)
+        .expect_err("Merge producing a port forward on a Telnet host must conflict");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("ssh")
+            || err.to_string().to_ascii_lowercase().contains("conflict"),
+        "unexpected error: {err:#}"
+    );
+}

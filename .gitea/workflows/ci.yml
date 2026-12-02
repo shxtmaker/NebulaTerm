@@ -1,0 +1,159 @@
+name: NebulaTerm CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: nebulaterm-ci-${{ gitea.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows (x86_64 MSVC)
+    runs-on: windows
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Format check (hard gate)
+        run: .\scripts\cargo.ps1 fmt --all -- --check
+
+      - name: Strict Clippy
+        run: .\scripts\cargo.ps1 clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Workspace tests
+        run: .\scripts\cargo.ps1 test --workspace --locked
+
+      - name: Local PTY test
+        run: .\scripts\cargo.ps1 test -p ssh-transport local_pty_input_resize_and_cleanup --locked -- --ignored
+
+      - name: Loopback SSH/SFTP/ProxyJump E2E
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:SSH_FIXTURE_PYTHON -or -not (Test-Path -LiteralPath $env:SSH_FIXTURE_PYTHON -PathType Leaf)) {
+            $venvDir = Join-Path $PWD '.tools\ci-fixture-venv'
+            $venvPy = Join-Path $venvDir 'Scripts\python.exe'
+            if (-not (Test-Path -LiteralPath $venvPy -PathType Leaf)) {
+              python -m venv $venvDir
+              & $venvPy -m pip install --upgrade pip
+              & $venvPy -m pip install -r scripts\requirements-test.txt
+            }
+            $env:SSH_FIXTURE_PYTHON = $venvPy
+          }
+          .\scripts\cargo.ps1 test -p ssh-transport --test end_to_end --locked -- --ignored --test-threads=1
+
+      - name: Windows installer R05 verification
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-windows-installer.ps1
+
+      - name: Release build & Windows packaging verification
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\scripts\cargo.ps1 build -p nebulaterm --release --locked
+          $outDir = Join-Path $PWD 'dist\ci-windows'
+          if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
+          .\scripts\package-windows.ps1 -SkipBuild -OutDir $outDir
+          $artifacts = Get-ChildItem -LiteralPath $outDir -File | Where-Object { $_.Extension -in @('.exe', '.zip') } | Sort-Object Name
+          if ($artifacts.Count -lt 2) {
+            throw "Expected Windows setup .exe and portable .zip artifacts in $outDir"
+          }
+          $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
+          $lines = foreach ($file in $artifacts) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+          [System.IO.File]::WriteAllLines($sumsPath, $lines, [System.Text.UTF8Encoding]::new($false))
+          foreach ($line in [System.IO.File]::ReadAllLines($sumsPath)) {
+            if ($line -match '^([0-9a-f]{64})\s\s(.+)$') {
+              $expected = $Matches[1]
+              $target = Join-Path $outDir $Matches[2]
+              $actual = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -ne $expected) {
+                throw "SHA256 mismatch for $($Matches[2]): expected $expected, got $actual"
+              }
+            } else {
+              throw "Malformed SHA256SUMS.txt line: $line"
+            }
+          }
+          Write-Host "Verified Windows artifacts & SHA256SUMS.txt ($($artifacts.Count) files)."
+
+  linux:
+    name: Linux (x86_64 GNU)
+    runs-on: linux
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure cargo environment
+        run: |
+          if ! command -v cargo >/dev/null 2>&1 && [[ -f "${HOME}/.cargo/env" ]]; then
+            source "${HOME}/.cargo/env"
+          fi
+          rustc --version
+          cargo --version
+          rustfmt --version
+          cargo clippy --version
+
+      - name: Format check (hard gate)
+        run: |
+          [[ -f "${HOME}/.cargo/env" ]] && source "${HOME}/.cargo/env"
+          cargo fmt --all -- --check
+
+      - name: Strict Clippy
+        run: |
+          [[ -f "${HOME}/.cargo/env" ]] && source "${HOME}/.cargo/env"
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Workspace tests
+        run: |
+          [[ -f "${HOME}/.cargo/env" ]] && source "${HOME}/.cargo/env"
+          cargo test --workspace --locked
+
+      - name: Linux-specific R02 (Keyring/AEAD) & R10 (Unix process group cleanup) tests
+        run: |
+          [[ -f "${HOME}/.cargo/env" ]] && source "${HOME}/.cargo/env"
+          cargo test -p workspace-store r02_ --locked
+          cargo test -p proc-tree --locked
+
+      - name: Local PTY test
+        run: |
+          [[ -f "${HOME}/.cargo/env" ]] && source "${HOME}/.cargo/env"
+          cargo test -p ssh-transport local_pty_input_resize_and_cleanup --locked -- --ignored
+
+      - name: Loopback SSH/SFTP/ProxyJump E2E
+        run: |
+          [[ -f "${HOME}/.cargo/env" ]] && source "${HOME}/.cargo/env"
+          if [[ -z "${SSH_FIXTURE_PYTHON:-}" || ! -x "${SSH_FIXTURE_PYTHON}" ]]; then
+            VENV_DIR="${PWD}/.tools/ci-fixture-venv-linux"
+            if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
+              python3 -m venv "${VENV_DIR}"
+              "${VENV_DIR}/bin/python" -m pip install --upgrade pip
+              "${VENV_DIR}/bin/python" -m pip install -r scripts/requirements-test.txt
+            fi
+            export SSH_FIXTURE_PYTHON="${VENV_DIR}/bin/python"
+          fi
+          cargo test -p ssh-transport --test end_to_end --locked -- --ignored --test-threads=1
+
+      - name: Release build & Linux packaging (.deb / .tar.gz) + SHA256SUMS verification
+        run: |
+          [[ -f "${HOME}/.cargo/env" ]] && source "${HOME}/.cargo/env"
+          cargo build --release --locked -p nebulaterm
+          OUT_DIR="${PWD}/dist/ci-linux"
+          rm -rf "${OUT_DIR}"
+          bash scripts/package-linux.sh --skip-build --binary target/release/nebulaterm --out-dir "${OUT_DIR}"
+          (
+            cd "${OUT_DIR}"
+            sha256sum *.deb *.tar.gz > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )

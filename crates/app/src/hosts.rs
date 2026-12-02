@@ -530,11 +530,6 @@ impl Workspace {
         }
     }
 
-    #[allow(dead_code)] // Wave 2B shell.rs host deletion cleanup hook
-    pub fn cleanup_host_credentials(&self, host_id: &str) {
-        let _ = self.store.delete_host_password(host_id);
-    }
-
     fn save_host(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.lang();
         let Some(editor) = &self.host_editor else {
@@ -542,41 +537,22 @@ impl Workspace {
         };
         match editor.build_host_and_password_action(lang, cx) {
             Ok((mut host, password_action)) => {
-                match password_action {
-                    PasswordAction::Save(ref password) => {
-                        if let Err(error) = self.store.save_host_password(&host.id, password) {
-                            if let Some(editor) = &mut self.host_editor {
-                                editor.error = format!(
-                                    "{}: {}",
-                                    tr(lang, "host.password_save_failed"),
-                                    format_vault_error(lang, &error)
-                                );
-                            }
-                            cx.notify();
-                            return;
-                        }
-                        host.has_saved_password = true;
-                    }
+                host.has_saved_password = matches!(
+                    password_action,
+                    PasswordAction::Save(_) | PasswordAction::KeepExisting
+                );
+                let credential_action = match password_action {
+                    PasswordAction::Save(ref password) => workspace_store::CredentialAction::Save {
+                        host_id: &host.id,
+                        password,
+                    },
                     PasswordAction::Delete => {
-                        if let Err(error) = self.store.delete_host_password(&host.id) {
-                            if let Some(editor) = &mut self.host_editor {
-                                editor.error = format!(
-                                    "{}: {error:#}",
-                                    tr(lang, "host.password_clear_failed")
-                                );
-                            }
-                            cx.notify();
-                            return;
-                        }
-                        host.has_saved_password = false;
+                        workspace_store::CredentialAction::Delete { host_id: &host.id }
                     }
-                    PasswordAction::KeepExisting => {
-                        host.has_saved_password = true;
+                    PasswordAction::KeepExisting | PasswordAction::None => {
+                        workspace_store::CredentialAction::None
                     }
-                    PasswordAction::None => {
-                        host.has_saved_password = false;
-                    }
-                }
+                };
 
                 let previous = self.data.clone();
                 if let Some(existing) = self.data.hosts.iter_mut().find(|item| item.id == host.id) {
@@ -587,15 +563,23 @@ impl Workspace {
                 if !self.data.groups.contains(&host.group) {
                     self.data.groups.push(host.group.clone());
                 }
-                if self.persist(cx) {
-                    self.host_editor = None;
-                    self.sync_sftp_host_config();
-                    self.message(tr(lang, "host.saved_notice"), false, cx);
-                    if connect {
-                        self.connect(Some(host), window, cx);
+                match self.persist_with_credential(credential_action, cx) {
+                    crate::shell::PersistOutcome::Saved => {
+                        self.host_editor = None;
+                        self.sync_sftp_host_config();
+                        self.message(tr(lang, "host.saved_notice"), false, cx);
+                        if connect {
+                            self.connect(Some(host), window, cx);
+                        }
                     }
-                } else {
-                    self.data = previous;
+                    crate::shell::PersistOutcome::Conflict(notice)
+                    | crate::shell::PersistOutcome::Failed(notice) => {
+                        self.data = previous;
+                        if let Some(editor) = &mut self.host_editor {
+                            editor.error = notice;
+                        }
+                        cx.notify();
+                    }
                 }
             }
             Err(error) => {

@@ -25,8 +25,9 @@ mod protocol;
 pub use client::{AiClient, AiJob, PromptDeliveryMode, QoderClient};
 pub use discovery::{
     CliAdapterKind, CliIsolationLevel, DetectedCli, discover_installed_clis,
-    discover_installed_clis_with_data_dir, resolve_cli_selection, resolve_controlled_qoder_cli,
-    sha256_file, validate_cli_executable,
+    discover_installed_clis_with_data_dir, discover_installed_clis_with_data_dir_cancellable,
+    resolve_cli_selection, resolve_cli_selection_cancellable, resolve_controlled_qoder_cli,
+    sha256_file, validate_cli_executable, validate_cli_executable_cancellable,
 };
 pub use prompt::{assemble_prompt, redact_context};
 

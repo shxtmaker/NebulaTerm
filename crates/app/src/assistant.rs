@@ -17,6 +17,54 @@ use std::sync::{
     mpsc::{self, Receiver},
 };
 
+/// 管理 AI 助手后台扫描、探测、启动与运行任务的生命周期与取消状态。
+#[derive(Default)]
+pub(crate) struct AssistantLifecycle {
+    pub job: Option<AiJob>,
+    pub scanning_clis: bool,
+    pub scan_rx: Option<Receiver<Vec<DetectedCli>>>,
+    pub scan_cancel: Option<Arc<AtomicBool>>,
+    pub launch: Option<Receiver<anyhow::Result<(String, AiJob)>>>,
+    pub launch_cancel: Option<Arc<AtomicBool>>,
+    pub probe: Option<Receiver<anyhow::Result<String>>>,
+    pub probe_cancel: Option<Arc<AtomicBool>>,
+}
+
+impl AssistantLifecycle {
+    pub fn cancel_all(&mut self) {
+        if let Some(cancel) = self.launch_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(cancel) = self.probe_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(cancel) = self.scan_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(mut job) = self.job.take() {
+            let _ = job.cancel();
+        }
+        self.launch = None;
+        self.probe = None;
+        self.scan_rx = None;
+        self.scanning_clis = false;
+    }
+
+    pub fn active_task_count(&self) -> usize {
+        usize::from(self.job.is_some() || self.launch.is_some() || self.probe.is_some())
+    }
+
+    pub fn busy(&self) -> bool {
+        self.job.is_some() || self.launch.is_some()
+    }
+}
+
+impl Drop for AssistantLifecycle {
+    fn drop(&mut self) {
+        self.cancel_all();
+    }
+}
+
 pub struct AssistantState {
     pub question: Entity<InputState>,
     pub context: Entity<InputState>,
@@ -24,14 +72,15 @@ pub struct AssistantState {
     pub response: String,
     pub status: String,
     pub reviewing: bool,
-    pub job: Option<AiJob>,
     pub detected_clis: Vec<DetectedCli>,
-    pub scanning_clis: bool,
-    scan_rx: Option<Receiver<Vec<DetectedCli>>>,
-    launch: Option<Receiver<anyhow::Result<(String, AiJob)>>>,
-    probe: Option<Receiver<anyhow::Result<String>>>,
     approved_request: Option<(String, String)>,
-    launch_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) lifecycle: AssistantLifecycle,
+}
+
+impl Drop for AssistantState {
+    fn drop(&mut self) {
+        self.lifecycle.cancel_all();
+    }
 }
 
 impl AssistantState {
@@ -53,14 +102,9 @@ impl AssistantState {
             response: String::new(),
             status: tr(lang, "ai.initial_status").into(),
             reviewing: false,
-            job: None,
             detected_clis: Vec::new(),
-            scanning_clis: false,
-            scan_rx: None,
-            launch: None,
-            probe: None,
             approved_request: None,
-            launch_cancel: None,
+            lifecycle: AssistantLifecycle::default(),
         }
     }
 
@@ -81,8 +125,20 @@ impl AssistantState {
         }
     }
 
+    pub fn active_task_count(&self) -> usize {
+        self.lifecycle.active_task_count()
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        self.lifecycle.scanning_clis
+    }
+
+    pub fn cancel_all(&mut self) {
+        self.lifecycle.cancel_all();
+    }
+
     fn busy(&self) -> bool {
-        self.job.is_some() || self.launch.is_some()
+        self.lifecycle.busy()
     }
 }
 
@@ -184,16 +240,23 @@ pub fn active_cli_display_name(
 impl Workspace {
     /// 在后台线程扫描本机已安装的受支持 AI CLI（不阻塞 UI）。
     pub fn scan_ai_clis(&mut self, cx: &mut Context<Self>) {
-        if self.assistant.scanning_clis {
+        if self.assistant.lifecycle.scanning_clis {
             return;
         }
         let data_dir = self.data_dir.clone();
         let (tx, rx) = mpsc::channel();
-        self.assistant.scan_rx = Some(rx);
-        self.assistant.scanning_clis = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.assistant.lifecycle.scan_rx = Some(rx);
+        self.assistant.lifecycle.scan_cancel = Some(cancel.clone());
+        self.assistant.lifecycle.scanning_clis = true;
         std::thread::spawn(move || {
-            let clis = qoder_ai::discover_installed_clis_with_data_dir(Some(&data_dir));
-            let _ = tx.send(clis);
+            let clis = qoder_ai::discover_installed_clis_with_data_dir_cancellable(
+                Some(&data_dir),
+                &cancel,
+            );
+            if !cancel.load(Ordering::Acquire) {
+                let _ = tx.send(clis);
+            }
         });
         cx.notify();
     }
@@ -276,22 +339,26 @@ impl Workspace {
         let lang = self.lang();
         if let Some(clis) = self
             .assistant
+            .lifecycle
             .scan_rx
             .as_ref()
             .and_then(|rx| rx.try_recv().ok())
         {
-            self.assistant.scan_rx = None;
-            self.assistant.scanning_clis = false;
+            self.assistant.lifecycle.scan_rx = None;
+            self.assistant.lifecycle.scan_cancel = None;
+            self.assistant.lifecycle.scanning_clis = false;
             self.assistant.detected_clis = clis;
             cx.notify();
         }
         if let Some(result) = self
             .assistant
+            .lifecycle
             .probe
             .as_ref()
             .and_then(|rx| rx.try_recv().ok())
         {
-            self.assistant.probe = None;
+            self.assistant.lifecycle.probe = None;
+            self.assistant.lifecycle.probe_cancel = None;
             self.assistant.status = match result {
                 Ok(version) => format!("{}: {version}", tr(lang, "ai.cli_available")),
                 Err(error) => format!("{}: {error:#}", tr(lang, "ai.cli_unavailable")),
@@ -300,19 +367,21 @@ impl Workspace {
         }
         if let Some(result) = self
             .assistant
+            .lifecycle
             .launch
             .as_ref()
             .and_then(|rx| rx.try_recv().ok())
         {
-            self.assistant.launch = None;
+            self.assistant.lifecycle.launch = None;
             let cancelled = self
                 .assistant
+                .lifecycle
                 .launch_cancel
                 .take()
                 .is_some_and(|flag| flag.load(Ordering::Acquire));
             match resolve_launch_outcome(result, cancelled, |(_, job)| job.cancel()) {
                 LaunchResolution::Started((cli_name, job)) => {
-                    self.assistant.job = Some(job);
+                    self.assistant.lifecycle.job = Some(job);
                     self.assistant.status =
                         format!("{cli_name} {}", tr(lang, "ai.analyzing_suffix"));
                 }
@@ -331,7 +400,7 @@ impl Workspace {
             }
             cx.notify();
         }
-        let events: Vec<AiEvent> = if let Some(job) = &mut self.assistant.job {
+        let events: Vec<AiEvent> = if let Some(job) = &mut self.assistant.lifecycle.job {
             std::iter::from_fn(|| job.try_recv()).take(128).collect()
         } else {
             Vec::new()
@@ -352,7 +421,7 @@ impl Workspace {
                     } else {
                         tr(lang, "ai.done_fail").into()
                     };
-                    self.assistant.job = None;
+                    self.assistant.lifecycle.job = None;
                     self.record(
                         None,
                         "ai.finish",
@@ -369,13 +438,20 @@ impl Workspace {
         }
     }
 
-    fn resolve_active_client(
+    fn resolve_active_client_cancellable(
         cli_id: &str,
         custom_exec: Option<&std::path::Path>,
         data_dir: &std::path::Path,
         allow_unisolated: bool,
+        cancel: &AtomicBool,
     ) -> anyhow::Result<(String, AiClient)> {
-        let detected = qoder_ai::resolve_cli_selection(cli_id, custom_exec, Some(data_dir))?;
+        anyhow::ensure!(!cancel.load(Ordering::Acquire), "AI CLI request cancelled");
+        let detected = qoder_ai::resolve_cli_selection_cancellable(
+            cli_id,
+            custom_exec,
+            Some(data_dir),
+            cancel,
+        )?;
         let label = match &detected.version {
             Some(ver) => format!("{} ({ver})", detected.display_name),
             None => detected.display_name.clone(),
@@ -395,7 +471,7 @@ impl Workspace {
     }
 
     fn probe_cli(&mut self, cx: &mut Context<Self>) {
-        if self.assistant.probe.is_some() {
+        if self.assistant.lifecycle.probe.is_some() {
             return;
         }
         let lang = self.lang();
@@ -407,17 +483,20 @@ impl Workspace {
         let allow_unisolated = self.data.preferences.allow_unisolated_ai_cli;
         let data_dir = self.data_dir.clone();
         let (tx, rx) = mpsc::channel();
-        self.assistant.probe = Some(rx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.assistant.lifecycle.probe = Some(rx);
+        self.assistant.lifecycle.probe_cancel = Some(cancel.clone());
         self.assistant.status = tr(lang, "ai.checking_cli").into();
         std::thread::spawn(move || {
-            let outcome = Self::resolve_active_client(
+            let outcome = Self::resolve_active_client_cancellable(
                 &cli_id,
                 custom_exec.as_deref(),
                 &data_dir,
                 allow_unisolated,
+                &cancel,
             )
             .and_then(|(label, client)| {
-                let (ver, level) = client.probe_isolation()?;
+                let (ver, level) = client.probe_isolation_cancellable(&cancel)?;
                 let level_tag = match level {
                     CliIsolationLevel::VerifiedReadOnly => tr(lang, "ai.isolation_verified"),
                     CliIsolationLevel::Unisolated => tr(lang, "ai.isolation_unisolated"),
@@ -430,7 +509,9 @@ impl Workspace {
                 }
                 Ok(format!("{label} · {ver} [{level_tag}]"))
             });
-            let _ = tx.send(outcome);
+            if !cancel.load(Ordering::Acquire) {
+                let _ = tx.send(outcome);
+            }
         });
         cx.notify();
     }
@@ -478,8 +559,8 @@ impl Workspace {
         let data_dir = self.data_dir.clone();
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.assistant.launch = Some(rx);
-        self.assistant.launch_cancel = Some(cancel.clone());
+        self.assistant.lifecycle.launch = Some(rx);
+        self.assistant.lifecycle.launch_cancel = Some(cancel.clone());
         self.assistant.reviewing = false;
         self.assistant.response.clear();
         self.assistant.status = tr(lang, "ai.starting_session").into();
@@ -490,11 +571,12 @@ impl Workspace {
             "starting",
         );
         std::thread::spawn(move || {
-            let outcome = Self::resolve_active_client(
+            let outcome = Self::resolve_active_client_cancellable(
                 &cli_id,
                 custom_exec.as_deref(),
                 &data_dir,
                 allow_unisolated,
+                &cancel,
             )
             .and_then(|(label, client)| {
                 client
@@ -632,7 +714,7 @@ impl Workspace {
                                 compact_icon_button(
                                     "rescan-ai-clis",
                                     AppIcon::RefreshCw,
-                                    if self.assistant.scanning_clis {
+                                    if self.assistant.is_scanning() {
                                         tr(lang, "common.scanning").to_owned()
                                     } else {
                                         tr(lang, "common.refresh").to_owned()
@@ -718,7 +800,7 @@ impl Workspace {
                             )
                             .when(
                                 self.assistant.detected_clis.is_empty()
-                                    && !self.assistant.scanning_clis,
+                                    && !self.assistant.is_scanning(),
                                 |box_div| {
                                     box_div.child(
                                         div()
@@ -888,7 +970,7 @@ impl Workspace {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let lang = this.lang();
-                                if let Some(mut job) = this.assistant.job.take() {
+                                if let Some(mut job) = this.assistant.lifecycle.job.take() {
                                     match job.cancel() {
                                         Ok(()) => {
                                             this.assistant.status =
@@ -900,8 +982,8 @@ impl Workspace {
                                         }
                                     }
                                 }
-                                if this.assistant.launch.is_some() {
-                                    if let Some(cancel) = &this.assistant.launch_cancel {
+                                if this.assistant.lifecycle.launch.is_some() {
+                                    if let Some(cancel) = &this.assistant.lifecycle.launch_cancel {
                                         cancel.store(true, Ordering::Release);
                                     }
                                     this.assistant.status =
@@ -1014,7 +1096,9 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{LaunchResolution, active_cli_display_name, resolve_launch_outcome};
+    use super::{
+        AssistantLifecycle, LaunchResolution, active_cli_display_name, resolve_launch_outcome,
+    };
     use core_model::i18n::Lang;
     use std::path::Path;
     use std::prelude::v1::test;
@@ -1060,5 +1144,87 @@ mod tests {
         let custom_zh =
             active_cli_display_name("custom", Path::new("C:\\Tools\\claude.exe"), &[], Lang::Zh);
         assert!(custom_zh.contains("claude.exe"));
+    }
+
+    #[test]
+    fn task23_dropping_assistant_lifecycle_cancels_paused_startup_with_zero_bytes_written() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        let mut lifecycle = AssistantLifecycle::default();
+        let launch_cancel = Arc::new(AtomicBool::new(false));
+        let probe_cancel = Arc::new(AtomicBool::new(false));
+        let scan_cancel = Arc::new(AtomicBool::new(false));
+        let (launch_tx, launch_rx) = mpsc::channel();
+        let (_probe_tx, probe_rx) = mpsc::channel();
+        let (_scan_tx, scan_rx) = mpsc::channel();
+
+        lifecycle.launch = Some(launch_rx);
+        lifecycle.launch_cancel = Some(launch_cancel.clone());
+        lifecycle.probe = Some(probe_rx);
+        lifecycle.probe_cancel = Some(probe_cancel.clone());
+        lifecycle.scan_rx = Some(scan_rx);
+        lifecycle.scan_cancel = Some(scan_cancel.clone());
+        lifecycle.scanning_clis = true;
+
+        let barrier_entered = Arc::new(Barrier::new(2));
+        let barrier_release = Arc::new(Barrier::new(2));
+        let worker_entered = Arc::clone(&barrier_entered);
+        let worker_release = Arc::clone(&barrier_release);
+        let worker_cancel = Arc::clone(&launch_cancel);
+
+        let dir = std::env::temp_dir().join(format!("nebulaterm-ai-drop-{}", core_model::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_for_cleanup = dir.clone();
+        let iso_dir = dir.join("iso");
+        let fake_cli = dir.join(if cfg!(windows) {
+            "qodercli.exe"
+        } else {
+            "qodercli"
+        });
+        std::fs::write(&fake_cli, b"not-executed").unwrap();
+
+        let worker = std::thread::spawn(move || {
+            worker_entered.wait();
+            worker_release.wait();
+            let res = super::Workspace::resolve_active_client_cancellable(
+                "qoder",
+                Some(&fake_cli),
+                &dir,
+                false,
+                &worker_cancel,
+            )
+            .and_then(|(label, client)| {
+                client
+                    .start_cancellable(
+                        qoder_ai::AiRequest {
+                            question: "check".into(),
+                            context: "ctx".into(),
+                        },
+                        worker_cancel,
+                    )
+                    .map(|job| (label, job))
+            });
+            let _ = launch_tx.send(res);
+        });
+
+        // 1. 暂停在同步屏障处，随后销毁 AssistantLifecycle（等价关闭窗口销毁 AssistantState）。
+        barrier_entered.wait();
+        drop(lifecycle);
+        assert!(launch_cancel.load(Ordering::Acquire));
+        assert!(probe_cancel.load(Ordering::Acquire));
+        assert!(scan_cancel.load(Ordering::Acquire));
+
+        // 2. 释放屏障，启动线程必须立即检测到取消，零字节写入、不启动任何子进程。
+        barrier_release.wait();
+        worker.join().unwrap();
+        assert!(
+            !iso_dir.exists(),
+            "cancelled startup must not prepare isolation dir"
+        );
+        let _ = std::fs::remove_dir_all(&dir_for_cleanup);
     }
 }

@@ -296,6 +296,7 @@ impl AnthropicStreamProtocol {
             }
             "error" => {
                 self.failed = true;
+                self.success = Some(false);
                 let message = value
                     .get("error")
                     .or_else(|| value.get("message"))
@@ -497,6 +498,7 @@ impl CodexProtocol {
             }
             Some("error") => {
                 self.failed = true;
+                self.success = Some(false);
                 let msg = item
                     .get("message")
                     .or_else(|| item.get("text"))
@@ -536,10 +538,10 @@ impl GeminiProtocol {
         let res = reader.eof("Gemini", |value| self.record(value, &mut events));
         self.reader = reader;
         res?;
-        if self.result.is_none() {
-            if self.failed {
-                self.success = Some(false);
-            } else if !self.transcript.is_empty() {
+        if self.failed {
+            self.success = Some(false);
+        } else if self.result.is_none() {
+            if !self.transcript.is_empty() {
                 self.success = Some(true);
             } else {
                 bail!("Gemini stream ended without output");
@@ -586,6 +588,7 @@ impl GeminiProtocol {
             }
             "error" => {
                 self.failed = true;
+                self.success = Some(false);
                 let message = value
                     .pointer("/error/message")
                     .or_else(|| value.get("error"))
@@ -949,6 +952,41 @@ mod tests {
         events.extend(parser.eof().unwrap());
         assert_eq!(texts(&events), "Check logs.");
         assert_eq!(parser.success(), Some(true));
+    }
+
+    #[test]
+    fn task23_gemini_error_after_success_result_dominates_terminal_outcome() {
+        // 1. 整块流：先收到 result(status=success)，随后又收到 error，终态必须严格判败。
+        let records = [
+            serde_json::json!({"type":"init","session_id":"s1","model":"gemini-2.5-pro"}),
+            serde_json::json!({"type":"message","role":"assistant","content":"Partial answer"}),
+            serde_json::json!({"type":"result","status":"success","response":"Partial answer"}),
+            serde_json::json!({"type":"error","error":{"message":"quota exceeded after result"}}),
+        ];
+        let payload: String = records.iter().map(|r| format!("{r}\n")).collect();
+        let mut parser = Protocol::for_adapter(CliAdapterKind::GeminiStreamJson);
+        let mut events = parser.feed(payload.as_bytes()).unwrap();
+        events.extend(parser.eof().unwrap());
+        assert_eq!(parser.success(), Some(false));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AiEvent::Error(m) if m.contains("quota exceeded")))
+        );
+
+        // 2. 分片 JSON（逐字节/跨分片）输入下，result(success) -> error 同样必须判败。
+        let mut chunked = Protocol::for_adapter(CliAdapterKind::GeminiStreamJson);
+        let mut chunk_events = Vec::new();
+        for byte in payload.as_bytes() {
+            chunk_events.extend(chunked.feed(&[*byte]).unwrap());
+        }
+        chunk_events.extend(chunked.eof().unwrap());
+        assert_eq!(chunked.success(), Some(false));
+        assert!(
+            chunk_events
+                .iter()
+                .any(|e| matches!(e, AiEvent::Error(m) if m.contains("quota exceeded")))
+        );
     }
 
     #[test]

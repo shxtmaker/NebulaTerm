@@ -89,26 +89,83 @@ pub trait MasterKeyProvider: Send + Sync {
     fn store_key(&self, key: &MasterKey) -> Result<()>;
 }
 
+/// 随工作区保存一起在单事务内原子执行的主机凭据操作。
+#[derive(Clone, PartialEq, Eq)]
+pub enum CredentialAction<'a> {
+    None,
+    Save { host_id: &'a str, password: &'a str },
+    Delete { host_id: &'a str },
+}
+
+impl fmt::Debug for CredentialAction<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("CredentialAction::None"),
+            Self::Save { host_id, .. } => f
+                .debug_struct("CredentialAction::Save")
+                .field("host_id", host_id)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::Delete { host_id } => f
+                .debug_struct("CredentialAction::Delete")
+                .field("host_id", host_id)
+                .finish(),
+        }
+    }
+}
+
+/// 持有所有权的待决主机凭据操作（供冲突暂存与后续合并使用，明文密码 Drop 自动清零）。
+#[derive(Clone)]
+pub enum OwnedCredentialAction {
+    Save {
+        host_id: String,
+        password: Zeroizing<String>,
+    },
+    Delete {
+        host_id: String,
+    },
+}
+
+impl OwnedCredentialAction {
+    pub fn from_action(action: CredentialAction<'_>) -> Option<Self> {
+        match action {
+            CredentialAction::None => None,
+            CredentialAction::Save { host_id, password } => Some(Self::Save {
+                host_id: host_id.to_owned(),
+                password: Zeroizing::new(password.to_owned()),
+            }),
+            CredentialAction::Delete { host_id } => Some(Self::Delete {
+                host_id: host_id.to_owned(),
+            }),
+        }
+    }
+
+    pub fn as_action(&self) -> CredentialAction<'_> {
+        match self {
+            Self::Save { host_id, password } => CredentialAction::Save {
+                host_id,
+                password: password.as_str(),
+            },
+            Self::Delete { host_id } => CredentialAction::Delete { host_id },
+        }
+    }
+}
+
+impl fmt::Debug for OwnedCredentialAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_action().fmt(f)
+    }
+}
+
 impl Store {
+    pub(crate) fn encrypt_host_password(&self, host_id: &str, password: &str) -> Result<Vec<u8>> {
+        encrypt_host_password_with(self.key_provider.as_deref(), host_id, password)
+    }
+
     /// 安全保存指定主机的登录密码（Windows 走 DPAPI，非 Windows 走系统密钥环主密钥 + AEAD，无密钥环则 fail-closed）。
     pub fn save_host_password(&self, host_id: &str, password: &str) -> Result<()> {
-        validate_host_id(host_id)?;
-        let encrypted = if let Some(provider) = &self.key_provider {
-            aead_vault::protect_with_provider(provider.as_ref(), host_id, password.as_bytes())?
-        } else {
-            protect_secret(host_id, password.as_bytes())?
-        };
-        self.connection
-            .execute(
-                "INSERT INTO host_credentials (host_id, secret, updated_at)
-                 VALUES (?1, ?2, datetime('now'))
-                 ON CONFLICT(host_id) DO UPDATE SET
-                    secret = excluded.secret,
-                    updated_at = excluded.updated_at",
-                params![host_id, encrypted],
-            )
-            .context("Save host password")?;
-        Ok(())
+        let encrypted = self.encrypt_host_password(host_id, password)?;
+        upsert_host_password_on(&self.connection, host_id, &encrypted)
     }
 
     /// 读取并解密指定主机的已保存密码；未保存时返回 `Ok(None)`。
@@ -139,11 +196,7 @@ impl Store {
 
     /// 删除指定主机的已保存密码（若不存在则静默成功）。
     pub fn delete_host_password(&self, host_id: &str) -> Result<()> {
-        validate_host_id(host_id)?;
-        self.connection
-            .execute("DELETE FROM host_credentials WHERE host_id = ?1", [host_id])
-            .context("Delete host password")?;
-        Ok(())
+        delete_host_password_on(&self.connection, host_id)
     }
 
     /// 检查指定主机是否在凭据库中保存了密码。
@@ -173,6 +226,69 @@ impl Store {
         rows.collect::<rusqlite::Result<Vec<String>>>()
             .context("Read saved host password IDs")
     }
+}
+
+pub(crate) fn validate_credential_action(action: &CredentialAction<'_>) -> Result<()> {
+    match action {
+        CredentialAction::None => Ok(()),
+        CredentialAction::Save { host_id, .. } | CredentialAction::Delete { host_id } => {
+            validate_host_id(host_id)
+        }
+    }
+}
+
+pub(crate) fn encrypt_host_password_with(
+    provider: Option<&dyn MasterKeyProvider>,
+    host_id: &str,
+    password: &str,
+) -> Result<Vec<u8>> {
+    validate_host_id(host_id)?;
+    if let Some(provider) = provider {
+        aead_vault::protect_with_provider(provider, host_id, password.as_bytes())
+    } else {
+        protect_secret(host_id, password.as_bytes())
+    }
+}
+
+pub(crate) fn apply_credential_action_on(
+    connection: &rusqlite::Connection,
+    provider: Option<&dyn MasterKeyProvider>,
+    action: CredentialAction<'_>,
+) -> Result<()> {
+    match action {
+        CredentialAction::None => Ok(()),
+        CredentialAction::Save { host_id, password } => {
+            let encrypted = encrypt_host_password_with(provider, host_id, password)?;
+            upsert_host_password_on(connection, host_id, &encrypted)
+        }
+        CredentialAction::Delete { host_id } => delete_host_password_on(connection, host_id),
+    }
+}
+
+fn upsert_host_password_on(
+    connection: &rusqlite::Connection,
+    host_id: &str,
+    encrypted: &[u8],
+) -> Result<()> {
+    connection
+        .execute(
+            "INSERT INTO host_credentials (host_id, secret, updated_at)
+             VALUES (?1, ?2, datetime('now'))
+             ON CONFLICT(host_id) DO UPDATE SET
+                secret = excluded.secret,
+                updated_at = excluded.updated_at",
+            params![host_id, encrypted],
+        )
+        .context("Save host password")?;
+    Ok(())
+}
+
+fn delete_host_password_on(connection: &rusqlite::Connection, host_id: &str) -> Result<()> {
+    validate_host_id(host_id)?;
+    connection
+        .execute("DELETE FROM host_credentials WHERE host_id = ?1", [host_id])
+        .context("Delete host password")?;
+    Ok(())
 }
 
 fn validate_host_id(host_id: &str) -> Result<()> {

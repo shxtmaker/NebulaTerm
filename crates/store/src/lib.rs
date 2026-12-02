@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use core_model::{AuditEvent, Host, Preferences, Snippet, WorkspaceData};
+use core_model::{AuditEvent, Host, HostProtocol, Preferences, Snippet, WorkspaceData};
 use rusqlite::{Connection, TransactionBehavior, params};
 use std::{
     cell::Cell,
@@ -15,10 +15,11 @@ mod ssh_config;
 mod vault;
 
 pub use import::{ImportCounts, WorkspaceImport};
-pub use ssh_config::import_ssh_config;
+pub use ssh_config::{import_ssh_config, try_import_ssh_config};
 pub use vault::{
-    KeyLookup, MASTER_KEY_LEN, MasterKey, MasterKeyProvider, VaultError,
-    is_keyring_unavailable_error, is_legacy_credential_error, is_master_key_missing_error,
+    CredentialAction, KeyLookup, MASTER_KEY_LEN, MasterKey, MasterKeyProvider,
+    OwnedCredentialAction, VaultError, is_keyring_unavailable_error, is_legacy_credential_error,
+    is_master_key_missing_error,
 };
 
 const SCHEMA_VERSION: i64 = 5;
@@ -214,6 +215,15 @@ impl Store {
     }
 
     pub fn save(&mut self, workspace: &WorkspaceData) -> Result<()> {
+        self.save_workspace_with_credential_action(workspace, CredentialAction::None)
+    }
+
+    /// 在单个 `IMMEDIATE` 事务内原子完成 revision 校验、主机凭据写入/删除以及工作区 JSON 更新。
+    pub fn save_workspace_with_credential_action(
+        &mut self,
+        workspace: &WorkspaceData,
+        action: CredentialAction<'_>,
+    ) -> Result<()> {
         // serde_json writes non-finite floats as null, which cannot round-trip as f32.
         ensure!(
             workspace.preferences.terminal_font_size.is_finite(),
@@ -223,6 +233,7 @@ impl Store {
             workspace.preferences.wallpaper.opacity.is_finite(),
             "Wallpaper opacity must be finite"
         );
+        vault::validate_credential_action(&action)?;
         // The core workspace contains key paths, not passwords or private key contents.
         let data = serde_json::to_string(workspace).context("Serialize workspace")?;
         let transaction = self
@@ -242,6 +253,8 @@ impl Store {
         let next_revision = current_revision
             .checked_add(1)
             .context("Workspace revision overflow")?;
+        let key_provider = self.key_provider.as_deref();
+        vault::apply_credential_action_on(&transaction, key_provider, action)?;
         let changed = transaction
             .execute(
                 "UPDATE workspace SET data = ?1, revision = ?2 WHERE id = 1 AND revision = ?3",
@@ -359,14 +372,25 @@ pub fn merge_workspace(
         |item| &item.id,
     )?;
 
-    let host_ids: HashSet<&str> = hosts.iter().map(|host| host.id.as_str()).collect();
+    let host_protocols: HashMap<&str, HostProtocol> = hosts
+        .iter()
+        .map(|host| (host.id.as_str(), host.protocol))
+        .collect();
     for forward in &forwards {
-        ensure!(
-            host_ids.contains(forward.host_id.as_str()),
-            "Merge conflict on forward '{}': references missing host '{}'",
-            forward.name,
-            forward.host_id
-        );
+        match host_protocols.get(forward.host_id.as_str()) {
+            None => bail!(
+                "Merge conflict on forward '{}': references missing host '{}'",
+                forward.name,
+                forward.host_id
+            ),
+            Some(&protocol) if protocol != HostProtocol::Ssh => bail!(
+                "Merge conflict on forward '{}': target host '{}' uses {} protocol (port forwarding requires SSH)",
+                forward.name,
+                forward.host_id,
+                protocol.label()
+            ),
+            Some(_) => {}
+        }
     }
 
     let groups = merge_groups(

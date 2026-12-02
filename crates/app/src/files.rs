@@ -197,6 +197,20 @@ impl FilesState {
         state
     }
 
+    pub fn active_transfer_count(&self) -> usize {
+        let queued_or_running = self
+            .queue
+            .iter()
+            .filter(|job| !job.status.finished())
+            .count();
+        let editor_io = usize::from(
+            self.editor
+                .as_ref()
+                .is_some_and(|editor| editor.loading || editor.saving),
+        );
+        queued_or_running.max(usize::from(self.rx.is_some())) + editor_io
+    }
+
     pub fn set_language(&mut self, lang: Lang, window: &mut Window, cx: &mut App) {
         let remote_ph = tr(lang, "files.remote_dir_placeholder").to_owned();
         let name_ph = tr(lang, "files.new_name_placeholder").to_owned();

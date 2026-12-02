@@ -6,11 +6,11 @@
 
 **基于 Rust 与 GPUI 构建的 GPU 加速多协议远程终端与 AI 运维工作台**
 
-[![Version](https://img.shields.io/badge/version-v0.4.4-9474f4?style=flat-square)](https://github.com/shxtmaker/NebulaTerm/tags)
+[![Version](https://img.shields.io/badge/version-v0.4.5-9474f4?style=flat-square)](https://github.com/shxtmaker/NebulaTerm/tags)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-GPUI%200.2-5bc0de?style=flat-square)](https://www.gpui.rs/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-6bd4a2?style=flat-square)](#从源码构建与运行)
-[![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](#开源协议)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-6bd4a2?style=flat-square)](#平台支持矩阵)
+[![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 </div>
 
@@ -18,7 +18,22 @@
 
 ## 项目简介
 
-**NebulaTerm（星云终端）** 是一款原生跨平台、GPU 硬件加速的现代远程运维工作台，采用 Rust（Edition 2024）与 [GPUI](https://www.gpui.rs/) 开发。它将多协议终端连接、双栏 SFTP 文件管理与在线编辑、SSH 端口转发隧道、实时系统资源监控以及分级权限隔离的多 CLI AI 助手整合在同一轻快界面中，所有配置与凭据均保存在本机。
+**NebulaTerm（星云终端）** 是一款原生跨平台、GPU 硬件加速的现代远程运维工作台，采用 Rust（Edition 2024）与 [GPUI](https://www.gpui.rs/) 开发。它将多协议终端连接、失败安全双栏 SFTP 文件管理与在线编辑、SSH 端口转发隧道、实时系统资源监控以及分级权限隔离的多 CLI AI 助手整合在同一轻快界面中，所有配置与凭据均保存在本机。
+
+---
+
+## 平台支持矩阵
+
+| 能力域 | Windows (`x86_64`) | Linux (`x86_64`) | macOS | 说明与边界 |
+| :--- | :--- | :--- | :--- | :--- |
+| **SSH / SFTP / 隧道 / ZMODEM** | 完整支持 | 完整支持 | 完整支持 | 基于系统原生 OpenSSH；跳板机保存密码场景自动走自举隔离 `ProxyCommand`（跳板仅密钥/Agent，物理隔离目的主机密码）；SFTP 全路径与 ZMODEM 均走 `.part` 临时落盘与非覆盖/失败回滚 |
+| **Telnet / 串口（Serial）** | 完整支持 | 完整支持 | 完整支持 | 原生内置 Telnet（TCP + IAC）与串口终端 |
+| **RDP 远程桌面** | 原生支持 | 不支持 | 不支持 | Windows 下调用 `mstsc.exe` 与 Win32 原生 `CredReadW`/`CredWriteW`/`CredDeleteW`（`CRED_PERSIST_SESSION` + 归属标识 + 同地址引用计数，拒绝覆盖非本应用已有条目并回退交互登录），已弃用 `cmdkey.exe` |
+| **本地凭据加密存储** | Win32 DPAPI | Secret Service + AEAD | Keychain + AEAD | 主机与密码在单个 SQLite `IMMEDIATE` 事务内原子提交；非 Windows 使用系统密钥环保存随机 32B 主密钥 + `ChaCha20-Poly1305`（AAD 绑定 `host_id`），无密钥环时 **fail-closed** 拒绝保存 |
+| **子进程树清理（`proc-tree`）** | Job Object 进程树 | `setsid` 进程组 (`-pgid`) | `setsid` 进程组 (`-pgid`) | Windows 通过 `CREATE_SUSPENDED` + Kill-on-Close Job Object 回收全部后代；Unix 通过 `pre_exec` 调用 `setsid()` 建立专属进程组并向 `-pgid` 依次发送 `SIGTERM → SIGKILL` 回收。<br>**POSIX 边界**：Unix 下若子孙进程主动调用 `setsid()` 或 `setpgid()` 脱离该进程组，将超出 `-pgid` 清理范围 |
+| **系统托盘与统一退出保护** | 原生托盘 + 统一退出保护 | 窗口关闭/更新前统一退出保护 | 窗口关闭/更新前统一退出保护 | 保留 Windows“关闭最后窗口最小化至托盘”不作为退出；单窗口真关闭、多窗口（含隐藏窗口）、托盘菜单退出与更新安装前退出统一检测脏远程编辑器，支持「保存并退出 / 放弃更改并退出 / 取消」，保存失败中止退出并保留现场 |
+| **数据目录迁移** | 空闲态后台异步迁移 | 空闲态后台异步迁移 | 空闲态后台异步迁移 | 迁移前跨全部窗口检测活跃录制、SFTP、AI 任务与未保存编辑；空闲态加跨窗口写锁，先写入 `.nebulaterm-migration-staging` 并全量校验 DB/`known_hosts`/全部子目录后原子切换，严格区分“既有工作区”与“上次失败残留” |
+| **官方打包与更新验签** | WPF `.exe` 向导 + 便携 `.zip` | `.deb` + 便携 `.tar.gz` | 源码构建 | 更新全链路强制 HTTPS（禁降级重定向）+ 离线 Ed25519 验签（`SHA256SUMS.txt.sig`）+ 流式 SHA-256 校验；Windows 安装器写入产物清单，卸载仅删清单产物 |
 
 ---
 
@@ -28,48 +43,42 @@
 - **原生 GPU 硬件加速**：基于 GPUI 构建，低延迟文本渲染与流畅交互。
 - **自绘一体标题栏**：融合品牌标识、工作区切换、会话标签、快捷工具与窗口控制按钮，支持按住标题栏空白或品牌区域平滑拖动窗口、双击最大化/还原及 Windows DWM 深浅色沉浸边框同步。
 - **主题、壁纸与国际化**：支持深色、浅色及跟随系统主题切换，支持自定义终端背景图与透明度调节，内置**简体中文 / English** 一键切换。
-- **多窗口与系统托盘**：支持多工作区窗口并行运行，Windows 下支持关闭窗口最小化至系统托盘保活后台会话。
+- **多窗口、托盘与统一退出保护**：支持多工作区窗口并行运行；关闭任意含未保存远程编辑器的窗口、从托盘退出或在安装更新前退出时，统一将目标窗口置前/从托盘恢复并弹出保存确认框，保存失败即中止退出。
 
-### 多协议连接与平台支持边界
-- **SSH（Windows / Linux / macOS）**：基于系统原生 OpenSSH；支持跳板机（`ProxyJump`），当目的主机启用已保存密码时，跳板子进程通过自举隔离 `ProxyCommand` 强制仅使用密钥/Agent 认证并剥离 `SSH_ASKPASS*`，物理隔离目的主机密码。
-- **Telnet（Windows / Linux / macOS）**：内置原生 Telnet 终端客户端。
-- **串口 Serial / COM / TTY（Windows / Linux / macOS）**：支持自定义波特率、数据位、校验位、停止位与流控。
-- **RDP 远程桌面（仅 Windows）**：依赖 Windows 系统原生 `mstsc.exe` 启动远程桌面会话（Linux / macOS 平台不支持直接拉起 RDP）。
-- **高效资产组织**：支持主机分组、收藏过滤、关键词/标签/端口即时搜索，以及网格与列表双视图切换。
-- **OpenSSH 导入与工作区备份**：一键解析导入本地 OpenSSH `config` 文件或工作区 JSON，并支持多窗口并发修改时的冲突检测与三路合并。
+### 资产管理、导入与事务一致性
+- **原子保存与并发冲突合并**：主机配置与凭据写入/清除在单个 SQLite `IMMEDIATE` 事务内原子提交，失败或并发冲突时旧配置与旧密码严格零变化；支持多窗口并发修改冲突检测与三路合并。
+- **安全的 OpenSSH Config / JSON 导入**：导入解析具备主机数量上限（`10,000`）、单字段长度限制与展开字节内存预算，提前拦截别名乘法放大炸弹；合并与导入阶段严格约束每条 `PortForward` 仅允许绑定 `SSH` 协议主机。
 
-### 终端引擎与高效运维
-- **多标签与分屏**：支持远程会话与本地 PTY 终端标签页、分屏视图及会话日志自动/手动录制。
-- **命令广播与快捷命令库**：支持将命令广播至多个活跃终端；内置个人常用命令与多行脚本库，每次发送前强制弹出目标核对确认窗。
-- **增强终端渲染**：支持终端命令语法高亮与彩色 Emoji（Twemoji）渲染。
-- **ZMODEM 安全传输**：内置 ZMODEM 协议支持 `sz` / `rz` 收发；**默认关闭自动接收**，远端触发 `sz` 时在终端横幅中由用户确认接收目录，底层采用独立 `.part` 临时文件写入、拒绝符号链接/重解析点、校验 CRC 与 `ZEOF` 后落盘，同名文件自动顺延重命名（如 `foo (1).txt`），绝不静默覆盖或提前截断既有文件。
+### 终端引擎、SFTP、隧道与资源监控
+- **多标签与分屏**：支持远程会话与本地 PTY 终端标签页、分屏视图、语法高亮、Twemoji 彩色 Emoji 及会话日志自动/手动录制。
+- **命令广播与快捷命令库**：支持将命令广播至多个活跃终端；内置个人常用命令与多行脚本库，发送前强制弹出目标核对确认窗。
+- **ZMODEM 安全传输**：默认关闭自动接收，需在终端横幅确认接收目录；采用独立 `.part` 临时文件写入、拒绝符号链接/重解析点、校验 CRC 与 `ZEOF` 后落盘，同名文件自动顺延重命名（如 `foo (1).txt`）。
+- **失败安全 SFTP 与在线编辑器**：单文件上传/下载、远程文本编辑保存及递归目录传输均走 `.part` 临时文件与安全替换（兼容 SFTP v3 `.bak` 交换回滚，拒绝跟随符号链接），中途取消或失败不破坏既有文件。
+- **SSH 端口转发隧道与资源监控**：支持 `-L` / `-R` / `-D` 转发及主机连接自启；本机与远程 SSH 节点约 1.5s 周期采样 CPU、内存/Swap、网络与磁盘 I/O，内置带二次确认的远程进程终止管理。
 
-### SFTP 双栏文件管理与在线编辑
-- **失败安全文件传输**：左侧本机目录、右侧远程 SSH 目录，支持拖拽上传、递归目录传输与可取消队列。单文件下载/上传、远程文本编辑保存以及递归目录上传/下载均采用 `.part` 临时文件与安全替换（兼容 SFTP v3 不支持覆盖 `rename` 时的 `.bak` 交换与回滚，拒绝跟随符号链接），中途取消或失败不破坏既有文件。
-- **内置远程文件编辑器**：直接在线编辑远程文本文件，提供编码/换行符检测、未保存更改保护与远程重载确认。
+---
 
-### SSH 端口转发隧道
-- 支持 **本地转发（`-L`）**、**远程转发（`-R`）** 与 **动态 SOCKS5 代理（`-D`）**。
-- 支持手动启停或绑定主机连接时自动启动，由独立子进程托管并在关闭/停止时回收转发进程。
+## 受控 AI CLI 权限与版本矩阵
 
-### 实时系统资源监控与进程管理
-- 支持**本机**与**远程 SSH 节点**约 1.5s 周期实时采样。
-- 原生矢量折线图展示 **CPU、物理内存 / Swap、网络 Rx/Tx 与磁盘 I/O** 趋势。
-- 内置远程进程管理器，支持按 PID / 用户 / 命令过滤、复制 PID 及带二次确认的 `SIGTERM` / `SIGKILL` 进程终止。
+NebulaTerm 仅将 AI 助手定位于**建议式诊断工作台**（绝不自动向终端执行模型输出内容；附带上下文发送前强制启发式脱敏与人工核对）。所有 AI CLI 子进程均采用**环境变量白名单**（剥离 `SSH_AUTH_SOCK`、`SSH_ASKPASS*`、`AWS_*`、`LD_PRELOAD`、`NODE_OPTIONS` 等无关敏感/注入变量）并运行于独立隔离目录；窗口关闭或状态销毁（`Drop`）时立即取消 CLI 发现、探测、子进程启动与 stdin 写入。
 
-### 分级权限隔离的多 CLI AI 助手
-- **双等级安全门禁**：自动扫描本机已安装的 AI CLI，按可验证的隔离能力严格分为两类，并在 AI 侧边栏展示安全等级徽章：
-  - **受控只读模式（`Verified Read-Only`，默认放行）**：`Qoder CLI`、`Claude Code`、`OpenAI Codex CLI`。启动前强制执行 `--help` 安全标志校验，施加工具禁用/只读沙箱、禁 MCP、隔离工作目录与子进程环境变量白名单；若已安装版本缺少必需安全标志则拒绝按受控只读模式启动。
-  - **未隔离模式（`Unisolated`，默认阻断）**：`Gemini CLI`（当前官方 CLI 缺乏统一的命令行全工具/扩展禁用开关）、`OpenCode`、`Aider`（已移除 `--yes` 自动确认参数）、`GitHub Copilot CLI`、`GitHub CLI (gh)` 以及自定义可执行文件。默认禁止运行，仅当用户在「设置」中显式开启「允许运行未隔离的 AI CLI（高风险）」后才放行，且仍施加环境变量白名单与隔离工作目录。
-- **人工审核与建议式定位**：附带终端上下文发送前执行启发式敏感信息脱敏并要求人工核对确认；NebulaTerm 自身**仅展示诊断与命令建议，绝不自动向终端执行 AI 输出内容**。
+| AI CLI | 协议适配器 | 隔离等级 | 默认门禁策略 | 启动前 `--help` 强制核验标志 / 隔离措施 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Qoder CLI (`qodercli`)** | `QoderStreamJson` | `VerifiedReadOnly`（受控只读） | 默认放行 | 核验 `--config-dir`、`--cwd`、`--tools`、`--disallowed-tools`、`--strict-mcp-config`、`--permission-mode`、`--max-output-tokens`、`--no-session-persistence`、`--settings`、`-p`、`--output-format`；运行时禁用全部工具与 MCP 并传入独立配置/工作目录 |
+| **Claude Code (`claude`)** | `ClaudeStreamJson` | `VerifiedReadOnly`（受控只读） | 默认放行 | 核验 `-p`、`--output-format`、`--verbose`、`--tools`、`--disallowedTools`、`--strict-mcp-config`、`--no-session-persistence`、`--setting-sources`；运行时施加 `--tools ""`、`--disallowedTools *`、`--strict-mcp-config`、`--no-session-persistence`、`--setting-sources ""` |
+| **OpenAI Codex CLI (`codex`)** | `CodexJson` | `VerifiedReadOnly`（受控只读） | 默认放行 | 核验 `exec --help` 包含 `--sandbox`、`--cd`、`-c/--config`、`--json`、`--skip-git-repo-check`；运行时强制 `--sandbox read-only`、`--cd <isolated_work>`、`-c mcp_servers={}` |
+| **Gemini CLI (`gemini`)** | `GeminiStreamJson` | `Unisolated`（未隔离） | **默认阻断**（需设置中显式 Opt-in） | 当前官方 CLI 缺乏统一的命令行全工具/扩展禁用开关，故诚实降级为未隔离；流协议严格确保 `error` 事件支配终态 |
+| **OpenCode / Aider / Copilot / `gh` / 自定义 CLI** | `PlainText` | `Unisolated`（未隔离） | **默认阻断**（需设置中显式 Opt-in） | 已移除 `aider` 的 `--yes` 自动确认参数；若 `VerifiedReadOnly` 适配器所装版本缺少必需安全标志，同样自动降级拒跑并需显式 Opt-in |
 
-### 本地加密库、操作追踪与进程管理
-- **本地凭据保护**：所有工作区数据持久化在本机 SQLite 中，密码绝不写入主机 JSON 导出文件：
-  - **Windows**：使用系统原生 **DPAPI（`CryptProtectData`）** 绑定主机 ID 加密。
-  - **Linux / macOS**：使用**系统密钥环**（Linux 通过纯 Rust `zbus` 连接 Secret Service，macOS 使用原生 Keychain）保存随机 32 字节主密钥，配合 **`ChaCha20-Poly1305` AEAD**（AAD 绑定 `host_id`）加密存储；无可用系统密钥环时采用 **fail-closed** 策略直接拒绝保存，旧版不安全回退格式（`QSHELLV1`）已作废并提示重新设置。
-- **私钥零托管**：SSH 密钥管理仅保存外部私钥文件的路径引用，不读取、不导入、不上传私钥正文，身份认证与主机指纹校验交由原生 OpenSSH 完成。
-- **本地操作追踪**：在本地 SQLite 中持久化记录会话连接、命令发送摘要、SFTP 传输、隧道启停与配置变更等操作轨迹，定位于个人桌面端操作记录（非合规防篡改审计系统）。
-- **子进程管理**：通过 `proc-tree` 托管子进程；Windows 下基于 Job Object 回收整个子进程树；Unix（Linux / macOS）下进程组级子孙清理将在 **v0.4.5** 补齐。
+---
+
+## 本地操作追踪（审计日志）边界说明
+
+| 维度 | 当前实现与定位 | 明确边界（非目标） |
+| :--- | :--- | :--- |
+| **存储位置** | 本机工作区 SQLite 数据库 `audit_events` 表（随工作区数据目录安全迁移一并迁移） | 面向个人桌面端操作回溯，**不是**防篡改合规审计系统或远程集中式 SIEM |
+| **记录事件** | 会话打开、快捷命令/广播发送摘要、SFTP 传输与远程编辑保存、隧道启停、RDP 启动、AI 审批请求/完成、工作区导入/合并/数据目录迁移 | 仅记录操作元数据与脱敏摘要；**不记录**主机登录密码、私钥正文或完整敏感命令参数 |
+| **脱敏与展示** | 写入前经过启发式脱敏；设置页默认展示最新摘要，可展开完整本地操作历史 | 启发式脱敏无法保证识别全部专有密钥格式，请勿在标签或备注中存放明文凭据 |
 
 ---
 
@@ -88,25 +97,28 @@
 
 ## 工作区架构
 
-项目采用 Cargo Workspace 多 Crate 分层设计：
-
 ```text
 NebulaTerm/
-├── Cargo.toml                  # Workspace 清单（v0.4.4，Rust Edition 2024）
+├── Cargo.toml                      # Workspace 清单（v0.4.5，Rust Edition 2024）
+├── rust-toolchain.toml             # 固定 Rust stable 工具链及 rustfmt / clippy 组件
+├── LICENSE                         # MIT 开源许可证
+├── THIRD-PARTY-NOTICES.md          # 第三方依赖许可汇总（源自 Cargo.lock 元数据）
+├── .gitea/workflows/ci.yml         # 内网 Gitea Actions Windows / Linux 双平台 CI 工作流
 ├── crates/
-│   ├── app/                    # nebulaterm 主程序（GPUI 界面、终端、SFTP、监控、托盘、HTTPS+Ed25519 更新器）与 nebulaterm-sign 离线签名工具
-│   ├── core/                   # core-model：核心数据结构、协议校验规则、中英文国际化词典
-│   ├── store/                  # workspace-store：SQLite 存储、Schema 迁移、冲突合并、SSH Config 导入与 DPAPI / Keyring+AEAD 凭据库
-│   ├── transport/              # ssh-transport：OpenSSH/SFTP/Askpass/JumpProxy/Tunnel/Telnet/Serial/RDP/ZMODEM 与资源采样
-│   ├── ai/                     # qoder-ai：多 AI CLI 自动发现、分级安全门禁、环境白名单、上下文脱敏与诊断会话
-│   └── proc-tree/              # proc-tree：跨平台子进程托管（Windows Job Object 等）
+│   ├── app/                        # nebulaterm 主程序（GPUI 界面、migration.rs 迁移状态机、exit_guard.rs 退出协调器、HTTPS+Ed25519 更新器）与 nebulaterm-sign 离线签名工具
+│   ├── core/                       # core-model：核心数据结构、协议校验规则、中英文国际化词典
+│   ├── store/                      # workspace-store：SQLite 存储、单事务主机+凭据保存、Schema 迁移、三路合并、SSH Config 预算导入与 DPAPI / Keyring+AEAD 凭据库
+│   ├── transport/                  # ssh-transport：OpenSSH/SFTP/Askpass/JumpProxy/Tunnel/Telnet/Serial/Win32 Native RDP/ZMODEM 与资源采样
+│   ├── ai/                         # qoder-ai：多 AI CLI 可取消发现与探测、分级安全门禁、环境白名单、上下文脱敏与诊断会话
+│   └── proc-tree/                  # proc-tree：跨平台子进程树托管（Windows Job Object / Unix setsid `-pgid` 进程组清理）
 └── scripts/
-    ├── cargo.ps1               # Windows MSVC + DirectX fxc 构建环境封装脚本
-    ├── windows-installer/      # Windows WPF 图形化安装向导与清单化安全卸载程序源码
-    ├── package-windows.ps1     # Windows x86_64 图形化安装向导（.exe）与便携包（.zip）打包脚本
-    ├── test-windows-installer.ps1 # Windows 安装/卸载双重防护与清单清理自动化测试脚本
-    ├── package-linux.sh        # Linux x86_64 发行包（.deb / .tar.gz）打包脚本
-    └── publish-release.ps1     # 校验清单（SHA256SUMS.txt）、离线 Ed25519 签名（.sig）与 Release 上传脚本
+    ├── cargo.ps1                   # 可移植 Windows MSVC + DirectX fxc 构建封装脚本（优先使用 PATH / CARGO_HOME）
+    ├── cargo.sh                    # Unix / Git Bash 构建封装脚本
+    ├── windows-installer/          # Windows WPF 图形化安装向导与清单化安全卸载程序源码
+    ├── package-windows.ps1         # Windows x86_64 图形化安装向导（.exe）与便携包（.zip）打包脚本
+    ├── test-windows-installer.ps1  # Windows 安装/卸载双重防护与清单清理自动化测试脚本
+    ├── package-linux.sh            # Linux x86_64 发行包（.deb / .tar.gz）打包脚本
+    └── publish-release.ps1         # 校验清单（SHA256SUMS.txt）、离线 Ed25519 签名（.sig）与 Release 上传脚本
 ```
 
 ---
@@ -116,7 +128,7 @@ NebulaTerm/
 ### 环境要求
 
 - **通用依赖**：
-  - [Rust](https://www.rust-lang.org/tools/install) 工具链（支持 Rust Edition 2024，建议使用最新 Stable 版本）
+  - [Rust](https://www.rust-lang.org/tools/install) 工具链（根目录 `rust-toolchain.toml` 已声明 `stable` + `rustfmt` + `clippy`）
   - 系统原生 `ssh` / `sftp` 客户端（OpenSSH）
 - **Windows**：
   - Visual Studio 2022（勾选「使用 C++ 的桌面开发」工作负载）与 Windows SDK（含 DirectX 着色器编译器 `fxc.exe`）
@@ -132,10 +144,16 @@ NebulaTerm/
 - **macOS**：
   - Xcode Command Line Tools
 
-### 开发运行与测试
+### 开发运行与质量门禁
 
 ```bash
-# 运行全部单元测试
+# 格式检查（硬性门禁）
+cargo fmt --all -- --check
+
+# 严格 Clippy 静态检查
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# 运行全部单元测试与集成测试
 cargo test --workspace --locked
 
 # 启动桌面应用（Debug 模式）
@@ -145,8 +163,10 @@ cargo run -p nebulaterm
 cargo build --release -p nebulaterm --locked
 ```
 
-> **Windows 开发者提示**：若终端尚未加载 MSVC 开发者环境，可直接使用封装脚本：
+> **Windows 开发者提示**：若终端尚未加载 MSVC 开发者环境，可直接使用可移植封装脚本（自动检测 `PATH` / `CARGO_HOME` 中的 `cargo.exe` 并加载 Visual Studio C++ 环境，支持通过 `NEBULATERM_CARGO_EXE` / `CARGO_HOME` / `RUSTUP_HOME` 覆盖）：
 > ```powershell
+> .\scripts\cargo.ps1 fmt --all -- --check
+> .\scripts\cargo.ps1 clippy --workspace --all-targets --locked -- -D warnings
 > .\scripts\cargo.ps1 test --workspace --locked
 > .\scripts\cargo.ps1 run -p nebulaterm
 > ```
@@ -155,15 +175,15 @@ cargo build --release -p nebulaterm --locked
 
 ```powershell
 # Windows x86_64（生成图形化向导 setup.exe 与 portable.zip）
-.\scripts\package-windows.ps1 -Version 0.4.4 -OutDir dist\v0.4.4
+.\scripts\package-windows.ps1 -Version 0.4.5 -OutDir dist\v0.4.5
 
 # 使用仓库外离线 Ed25519 私钥签发 SHA256SUMS.txt.sig 并发布 Release
-.\scripts\publish-release.ps1 -Tag v0.4.4 -DistDir dist\v0.4.4 -SigningKeyPath "$env:USERPROFILE\.nebulaterm-release-keys\release-signing.key"
+.\scripts\publish-release.ps1 -Tag v0.4.5 -DistDir dist\v0.4.5 -SigningKeyPath "$env:USERPROFILE\.nebulaterm-release-keys\release-signing.key"
 ```
 
 ```bash
 # Linux x86_64（生成 .deb 与 .tar.gz，内含支持 --prefix / --interactive 的 install.sh）
-bash scripts/package-linux.sh --version 0.4.4 --out-dir dist/v0.4.4
+bash scripts/package-linux.sh --version 0.4.5 --out-dir dist/v0.4.5
 ```
 
 ---
@@ -173,16 +193,17 @@ bash scripts/package-linux.sh --version 0.4.4 --out-dir dist/v0.4.4
 - **Windows 图形化安装向导（`setup.exe`）**：
   - 支持自由浏览与自定义安装位置，选目录自动补全 `\NebulaTerm`；首次安装拒绝无本应用标识的非空目录，避免误选用户数据目录。
   - 安装完成后写入 `.nebulaterm-install-manifest.json` 产物清单；内置图形化卸载程序 `uninstall.exe` 严格仅清理清单列出的应用产物（兼容旧版无清单目录时仅清理已知内置白名单），目录完全为空时才移除目录，绝不递归删除无关用户文件。
-- **本地数据目录**：
+- **本地数据目录与安全迁移**：
   - Windows：`%LOCALAPPDATA%\NebulaTerm`
   - Linux / macOS：`$HOME/NebulaTerm`
-  - 可在「设置 → 本地工作区」中切换数据目录并复制迁移工作区数据（建议在无活跃录制、传输或未保存远程编辑的空闲态下操作；跨窗口写锁与暂存事务级迁移加固将在 **v0.4.5** 补齐），也可通过环境变量 `NEBULATERM_DATA_DIR` 自定义独立数据目录。
+  - 可在「设置 → 本地工作区」中切换数据目录：迁移前跨窗口检测活跃录制、SFTP 传输、AI 任务与未保存远程编辑，空闲态加跨窗口写锁并在后台线程通过 `.nebulaterm-migration-staging` 暂存校验后切换，支持失败重试且自动通知所有已打开窗口热切换；也可通过环境变量 `NEBULATERM_DATA_DIR` 自定义独立数据目录。
 - **内置更新检查与验签**：
   - 默认更新仓库为官方 GitHub 仓库（`https://github.com/shxtmaker/NebulaTerm`），同时兼容 HTTPS 自建 Gitea 仓库；**全链路强制 HTTPS** 并禁止重定向降级至 HTTP。
-  - 客户端内置官方离线 **Ed25519 公钥**：下载更新至 `.part` 临时文件后，必须依次通过 `SHA256SUMS.txt.sig` 签名校验与安装包流式 SHA-256 核对才会落盘并允许一键拉起安装；拉起安装前还会再次复核文件哈希。
+  - 客户端内置官方离线 **Ed25519 公钥**：下载更新至 `.part` 临时文件后，必须依次通过 `SHA256SUMS.txt.sig` 签名校验与安装包流式 SHA-256 核对才会落盘并允许一键拉起安装；点击安装前还会经过统一退出保护检查未保存远程编辑，并在拉起前再次复核文件哈希。
 
 ---
 
-## 开源协议
+## 开源协议与第三方声明
 
-本项目基于 [MIT License](Cargo.toml) 开源。
+- 本项目基于 [MIT License](LICENSE) 开源。
+- 全部第三方依赖许可清单见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

@@ -7,6 +7,7 @@ use std::{
     io::Read,
     path::{Component, Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -191,10 +192,28 @@ pub fn discover_installed_clis() -> Vec<DetectedCli> {
 
 /// Like [`discover_installed_clis`], additionally checking `<data_dir>/tools/qoder` if provided.
 pub fn discover_installed_clis_with_data_dir(data_dir: Option<&Path>) -> Vec<DetectedCli> {
+    discover_installed_clis_with_data_dir_internal(data_dir, None)
+}
+
+/// 支待取消令牌的已安装 AI CLI 发现接口（每一步与 `--version` 探测均检查取消信号）。
+pub fn discover_installed_clis_with_data_dir_cancellable(
+    data_dir: Option<&Path>,
+    cancel: &AtomicBool,
+) -> Vec<DetectedCli> {
+    discover_installed_clis_with_data_dir_internal(data_dir, Some(cancel))
+}
+
+fn discover_installed_clis_with_data_dir_internal(
+    data_dir: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+) -> Vec<DetectedCli> {
+    if is_cancelled(cancel) {
+        return Vec::new();
+    }
     let cwd = std::env::current_dir().ok();
     let path_var = std::env::var_os("PATH");
     let dirs = collect_search_dirs(data_dir, path_var.as_deref(), cwd.as_deref());
-    discover_clis_in(&dirs, true)
+    discover_clis_in_cancellable(&dirs, true, cancel)
 }
 
 /// Validates a user-provided CLI executable path (absolute path or bare name on `PATH`/install dirs).
@@ -202,6 +221,22 @@ pub fn discover_installed_clis_with_data_dir(data_dir: Option<&Path>) -> Vec<Det
 /// Rejects empty paths, relative multi-component paths (`./cli`, `dir/cli`, `.`, `..`),
 /// missing files, directories, and unsupported script wrappers (`.ps1`, `.vbs`, etc.).
 pub fn validate_cli_executable(path: &Path) -> Result<DetectedCli> {
+    validate_cli_executable_internal(path, None)
+}
+
+/// 支持取消令牌的可执行路径校验与 `--version` 探测接口。
+pub fn validate_cli_executable_cancellable(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<DetectedCli> {
+    validate_cli_executable_internal(path, Some(cancel))
+}
+
+fn validate_cli_executable_internal(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<DetectedCli> {
+    ensure!(!is_cancelled(cancel), "AI CLI request cancelled");
     let cwd = std::env::current_dir().context("Could not determine current working directory")?;
     let path_var = std::env::var_os("PATH");
     let dirs = collect_search_dirs(
@@ -209,7 +244,7 @@ pub fn validate_cli_executable(path: &Path) -> Result<DetectedCli> {
         path_var.as_deref(),
         Some(&cwd),
     );
-    validate_cli_executable_in(path, &dirs, true)
+    validate_cli_executable_in_cancellable(path, &dirs, true, cancel)
 }
 
 /// Resolves a user's CLI preference (`"auto"`, a known CLI `id`, or `"custom"` with path).
@@ -218,31 +253,54 @@ pub fn resolve_cli_selection(
     custom_executable: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> Result<DetectedCli> {
+    resolve_cli_selection_internal(cli_id, custom_executable, data_dir, None)
+}
+
+/// 支持取消令牌的 CLI 选择解析接口（贯穿发现、路径校验与版本探测全流程）。
+pub fn resolve_cli_selection_cancellable(
+    cli_id: &str,
+    custom_executable: Option<&Path>,
+    data_dir: Option<&Path>,
+    cancel: &AtomicBool,
+) -> Result<DetectedCli> {
+    resolve_cli_selection_internal(cli_id, custom_executable, data_dir, Some(cancel))
+}
+
+fn resolve_cli_selection_internal(
+    cli_id: &str,
+    custom_executable: Option<&Path>,
+    data_dir: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+) -> Result<DetectedCli> {
+    ensure!(!is_cancelled(cancel), "AI CLI request cancelled");
     let trimmed = cli_id.trim();
     if trimmed.eq_ignore_ascii_case("custom") {
         let path = custom_executable
             .filter(|p| !p.as_os_str().is_empty())
             .context("Select a custom AI CLI executable path")?;
-        return validate_cli_executable(path);
+        return validate_cli_executable_internal(path, cancel);
     }
 
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-        let detected = discover_installed_clis_with_data_dir(data_dir);
+        let detected = discover_installed_clis_with_data_dir_internal(data_dir, cancel);
+        ensure!(!is_cancelled(cancel), "AI CLI request cancelled");
         if let Some(first) = detected.into_iter().next() {
             return Ok(first);
         }
         if let Some(path) = custom_executable.filter(|p| !p.as_os_str().is_empty())
-            && let Ok(cli) = validate_cli_executable(path)
+            && let Ok(cli) = validate_cli_executable_internal(path, cancel)
         {
             return Ok(cli);
         }
+        ensure!(!is_cancelled(cancel), "AI CLI request cancelled");
         bail!(
             "No supported AI CLI found on PATH or standard install directories \
              (supported: qodercli, claude, codex, gemini, opencode, aider, copilot, gh)"
         );
     }
 
-    let detected = discover_installed_clis_with_data_dir(data_dir);
+    let detected = discover_installed_clis_with_data_dir_internal(data_dir, cancel);
+    ensure!(!is_cancelled(cancel), "AI CLI request cancelled");
     let target_id = if trimmed.eq_ignore_ascii_case("qodercli") {
         "qoder"
     } else {
@@ -256,7 +314,7 @@ pub fn resolve_cli_selection(
     }
 
     if let Some(path) = custom_executable.filter(|p| !p.as_os_str().is_empty()) {
-        let mut cli = validate_cli_executable(path)?;
+        let mut cli = validate_cli_executable_internal(path, cancel)?;
         if let Some(adapter) = CliAdapterKind::from_id(target_id) {
             cli.adapter = adapter;
         }
@@ -372,11 +430,26 @@ pub(crate) fn is_bare_executable_name(path: &Path) -> Result<bool> {
     }
 }
 
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn validate_cli_executable_in(
     path: &Path,
     search_dirs: &[PathBuf],
     probe_version: bool,
 ) -> Result<DetectedCli> {
+    validate_cli_executable_in_cancellable(path, search_dirs, probe_version, None)
+}
+
+pub(crate) fn validate_cli_executable_in_cancellable(
+    path: &Path,
+    search_dirs: &[PathBuf],
+    probe_version: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<DetectedCli> {
+    ensure!(!is_cancelled(cancel), "AI CLI request cancelled");
     let adapter = CliAdapterKind::infer_from_executable(path);
     validate_executable_extension(path, adapter)?;
     let is_bare = is_bare_executable_name(path)?;
@@ -429,11 +502,13 @@ pub(crate) fn validate_cli_executable_in(
             )
         };
 
+    ensure!(!is_cancelled(cancel), "AI CLI request cancelled");
     let version = if probe_version {
-        probe_cli_version(&resolved)
+        probe_cli_version(&resolved, cancel)
     } else {
         None
     };
+    ensure!(!is_cancelled(cancel), "AI CLI request cancelled");
 
     Ok(DetectedCli {
         id,
@@ -444,16 +519,31 @@ pub(crate) fn validate_cli_executable_in(
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn discover_clis_in(search_dirs: &[PathBuf], probe_versions: bool) -> Vec<DetectedCli> {
+    discover_clis_in_cancellable(search_dirs, probe_versions, None)
+}
+
+pub(crate) fn discover_clis_in_cancellable(
+    search_dirs: &[PathBuf],
+    probe_versions: bool,
+    cancel: Option<&AtomicBool>,
+) -> Vec<DetectedCli> {
     let mut found = Vec::new();
     let mut seen_ids = HashSet::new();
     let mut seen_paths = HashSet::new();
 
     for spec in KNOWN_CLIS {
+        if is_cancelled(cancel) {
+            break;
+        }
         if seen_ids.contains(spec.id) {
             continue;
         }
         for dir in search_dirs {
+            if is_cancelled(cancel) {
+                break;
+            }
             let Some(candidate) =
                 find_executable_in_dir(dir, Path::new(spec.binary_stem), spec.adapter)
             else {
@@ -464,10 +554,13 @@ pub(crate) fn discover_clis_in(search_dirs: &[PathBuf], probe_versions: bool) ->
                 continue;
             }
             let version = if probe_versions {
-                probe_cli_version(&candidate)
+                probe_cli_version(&candidate, cancel)
             } else {
                 None
             };
+            if is_cancelled(cancel) {
+                break;
+            }
             seen_ids.insert(spec.id);
             found.push(DetectedCli {
                 id: spec.id.to_owned(),
@@ -483,13 +576,16 @@ pub(crate) fn discover_clis_in(search_dirs: &[PathBuf], probe_versions: bool) ->
     found
 }
 
-fn probe_cli_version(executable: &Path) -> Option<String> {
+fn probe_cli_version(executable: &Path, cancel: Option<&AtomicBool>) -> Option<String> {
+    if is_cancelled(cancel) {
+        return None;
+    }
     let mut command = Command::new(executable);
     command
         .env("NO_COLOR", "1")
         .env("NoDefaultCurrentDirectoryInExePath", "1")
         .arg("--version");
-    let raw = process::capture(command, VERSION_PROBE_TIMEOUT).ok()?;
+    let raw = process::capture_cancellable(command, VERSION_PROBE_TIMEOUT, cancel).ok()?;
     let line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
     let mut end = line.len().min(MAX_VERSION_LEN);
     while !line.is_char_boundary(end) {

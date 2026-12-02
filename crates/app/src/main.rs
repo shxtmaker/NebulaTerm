@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assistant;
+mod exit_guard;
 mod files;
 mod hosts;
 mod icons;
 mod library;
+mod migration;
 mod shell;
 mod terminal;
 mod theme;
@@ -22,6 +24,7 @@ use tray::{TrayCommand, TrayController};
 use workspace_store::Store;
 
 struct ManagedWindow {
+    id: u64,
     handle: AnyWindowHandle,
     hwnd: Option<isize>,
     workspace: WeakEntity<shell::Workspace>,
@@ -32,8 +35,11 @@ struct AppShellState {
     data_dir: PathBuf,
     tray: Option<Rc<TrayController>>,
     windows: Vec<ManagedWindow>,
+    next_window_id: u64,
     tray_keep_alive: bool,
-    quit_requested: bool,
+    exit_guard: exit_guard::ExitCoordinator,
+    pending_update_installer: Option<updater::VerifiedDownload>,
+    migration: migration::MigrationCoordinator,
 }
 
 /// 跨窗口共享的桌面壳层控制器（注册为 GPUI Global）。
@@ -82,6 +88,75 @@ impl AppShellController {
         }
     }
 
+    /// 汇总全部受管窗口当前的活跃录制/SFTP/AI/未保存编辑状态，用于迁移前置校验。
+    pub fn collect_migration_activity(&self, cx: &App) -> migration::MigrationActivityReport {
+        let workspaces: Vec<_> = self
+            .inner
+            .borrow()
+            .windows
+            .iter()
+            .map(|w| w.workspace.clone())
+            .collect();
+        let mut report = migration::MigrationActivityReport::default();
+        for ws in workspaces {
+            if let Ok(snapshot) = ws.read_with(cx, |ws, cx| ws.migration_activity_snapshot(cx)) {
+                report.record_window(snapshot);
+            }
+        }
+        report
+    }
+
+    pub fn is_migration_in_progress(&self) -> bool {
+        self.inner.borrow().migration.is_locked()
+    }
+
+    /// 检测全部窗口空闲后加跨窗口迁移写锁，并通知全部窗口禁用写入与显示迁移中状态。
+    pub fn try_begin_migration(
+        &self,
+        lang: Lang,
+        cx: &mut App,
+    ) -> Result<migration::MigrationWriteGuard, String> {
+        let activity = self.collect_migration_activity(cx);
+        let guard = {
+            let state = self.inner.borrow();
+            state.migration.try_begin(&activity, lang)?
+        };
+        let workspaces: Vec<_> = self
+            .inner
+            .borrow()
+            .windows
+            .iter()
+            .map(|w| w.workspace.clone())
+            .collect();
+        for ws in workspaces {
+            let _ = ws.update(cx, |ws, cx| ws.set_migration_in_progress(true, cx));
+        }
+        Ok(guard)
+    }
+
+    /// 结束跨窗口迁移：若切换目录则通知其余窗口热切换，并释放写锁与恢复可写状态。
+    pub fn finish_migration(
+        &self,
+        guard: migration::MigrationWriteGuard,
+        switched_dir: Option<(PathBuf, AnyWindowHandle)>,
+        cx: &mut App,
+    ) {
+        if let Some((new_dir, source_handle)) = switched_dir {
+            self.update_data_dir(new_dir, source_handle, cx);
+        }
+        let workspaces: Vec<_> = self
+            .inner
+            .borrow()
+            .windows
+            .iter()
+            .map(|w| w.workspace.clone())
+            .collect();
+        for ws in workspaces {
+            let _ = ws.update(cx, |ws, cx| ws.set_migration_in_progress(false, cx));
+        }
+        drop(guard);
+    }
+
     /// 切换数据存储目录后，同步更新壳层状态与其他已打开窗口的数据目录与存储句柄。
     pub fn update_data_dir(&self, new_dir: PathBuf, source_handle: AnyWindowHandle, cx: &mut App) {
         let other_windows: Vec<WeakEntity<shell::Workspace>> = {
@@ -102,15 +177,476 @@ impl AppShellController {
         }
     }
 
+    fn collect_dirty_editors(&self, cx: &App) -> Vec<exit_guard::DirtyEditorRef> {
+        let snapshots: Vec<(u64, bool, WeakEntity<shell::Workspace>)> = self
+            .inner
+            .borrow()
+            .windows
+            .iter()
+            .map(|w| (w.id, w.hidden, w.workspace.clone()))
+            .collect();
+        let mut dirty = Vec::new();
+        for (window_id, hidden, ws) in snapshots {
+            if let Ok(Some(info)) = ws.read_with(cx, |ws, cx| {
+                ws.dirty_remote_editor_info(window_id, hidden, cx)
+            }) {
+                dirty.push(info);
+            }
+        }
+        dirty
+    }
+
+    fn clear_exit_prompts(&self, cx: &mut App) {
+        let workspaces: Vec<_> = self
+            .inner
+            .borrow()
+            .windows
+            .iter()
+            .map(|w| w.workspace.clone())
+            .collect();
+        for ws in workspaces {
+            let _ = ws.update(cx, |ws, cx| ws.set_exit_prompt(None, cx));
+        }
+    }
+
+    fn restore_and_focus_window(&self, window_id: u64, cx: &mut App) {
+        let target = {
+            let mut state = self.inner.borrow_mut();
+            let Some(entry) = state.windows.iter_mut().find(|w| w.id == window_id) else {
+                return;
+            };
+            let was_hidden = entry.hidden;
+            entry.hidden = false;
+            (
+                entry.handle,
+                entry.hwnd,
+                entry.workspace.clone(),
+                was_hidden,
+            )
+        };
+        let (handle, hwnd, workspace, was_hidden) = target;
+        if was_hidden {
+            if let Some(hwnd) = hwnd {
+                tray::show_window(hwnd);
+            }
+            let _ = workspace.update(cx, |ws, cx| ws.set_window_hidden(false, cx));
+        }
+        let _ = handle.update(cx, |_, window, _| {
+            window.activate_window();
+        });
+    }
+
+    fn sync_exit_prompt_ui(&self, cx: &mut App) {
+        let (prompt_window_id, prompt_state) = {
+            let state = self.inner.borrow();
+            let Some(window_id) = state.exit_guard.prompt_window_id() else {
+                drop(state);
+                self.clear_exit_prompts(cx);
+                return;
+            };
+            let target = state.exit_guard.prompt_target();
+            let is_single_window =
+                matches!(target, Some(exit_guard::ExitTarget::SingleWindow { .. }));
+            let is_update_install = matches!(
+                target,
+                Some(exit_guard::ExitTarget::AllWindows {
+                    trigger: exit_guard::ExitTrigger::UpdateInstall
+                })
+            );
+            (window_id, (is_single_window, is_update_install))
+        };
+        let dirty = self.collect_dirty_editors(cx);
+        let primary = dirty
+            .iter()
+            .find(|d| d.window_id == prompt_window_id)
+            .cloned()
+            .or_else(|| dirty.first().cloned());
+        let Some(primary) = primary else {
+            return;
+        };
+        let prompt = shell::ExitPromptState {
+            dirty_count: dirty.len().max(1),
+            file_name: primary.file_name,
+            host_label: primary.host_label,
+            remote_path: primary.remote_path,
+            is_single_window: prompt_state.0,
+            is_update_install: prompt_state.1,
+            saving: false,
+        };
+        self.restore_and_focus_window(prompt_window_id, cx);
+        let windows: Vec<_> = self
+            .inner
+            .borrow()
+            .windows
+            .iter()
+            .map(|w| (w.id, w.workspace.clone()))
+            .collect();
+        for (id, ws) in windows {
+            let value = if id == prompt_window_id {
+                Some(prompt.clone())
+            } else {
+                None
+            };
+            let _ = ws.update(cx, |ws, cx| ws.set_exit_prompt(value, cx));
+        }
+    }
+
+    fn focus_active_exit_window(&self, cx: &mut App) {
+        let window_id = self.inner.borrow().exit_guard.prompt_window_id();
+        if let Some(id) = window_id {
+            self.restore_and_focus_window(id, cx);
+        }
+    }
+
+    fn handle_window_should_close(
+        &self,
+        any_handle: AnyWindowHandle,
+        fallback_hwnd: Option<isize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let (is_proceeding, visible_count, total_windows, has_tray, fallback_keep_alive, win_info) = {
+            let state = self.inner.borrow();
+            let win_info = state
+                .windows
+                .iter()
+                .find(|w| w.handle == any_handle)
+                .map(|w| (w.id, w.hidden, w.hwnd, w.workspace.clone()));
+            (
+                state.exit_guard.is_proceeding(),
+                state.windows.iter().filter(|w| !w.hidden).count(),
+                state.windows.len(),
+                state.tray.is_some(),
+                state.tray_keep_alive,
+                win_info,
+            )
+        };
+        let Some((window_id, was_hidden, cached_hwnd, weak_ws)) = win_info else {
+            return true;
+        };
+        if is_proceeding {
+            let _ = weak_ws.update(cx, |ws, cx| ws.shutdown_cleanup(cx));
+            self.inner
+                .borrow_mut()
+                .windows
+                .retain(|w| w.handle != any_handle);
+            return true;
+        }
+        let keep_alive = weak_ws
+            .read_with(cx, |ws, _| ws.data.preferences.tray_keep_alive)
+            .unwrap_or(fallback_keep_alive);
+        match exit_guard::ExitCoordinator::route_window_close(
+            keep_alive,
+            has_tray,
+            visible_count,
+            total_windows,
+            window_id,
+        ) {
+            exit_guard::WindowCloseRouting::MinimizeToTray => {
+                if let Some(hwnd) = cached_hwnd
+                    .or(fallback_hwnd)
+                    .or_else(|| window_hwnd(window))
+                {
+                    tray::hide_window(hwnd);
+                    if let Some(entry) = self
+                        .inner
+                        .borrow_mut()
+                        .windows
+                        .iter_mut()
+                        .find(|w| w.handle == any_handle)
+                    {
+                        entry.hidden = true;
+                    }
+                    let _ = weak_ws.update(cx, |ws, cx| ws.set_window_hidden(true, cx));
+                    return false;
+                }
+                // 无原生 HWND 的平台（如非 Windows 托盘不可隐藏时）走正常关闭流程。
+                let dirty_editor = weak_ws
+                    .read_with(cx, |ws, cx| {
+                        ws.dirty_remote_editor_info(window_id, was_hidden, cx)
+                    })
+                    .ok()
+                    .flatten();
+                let decision = self
+                    .inner
+                    .borrow_mut()
+                    .exit_guard
+                    .begin_single_window_close(window_id, dirty_editor);
+                self.finish_close_decision(decision, any_handle, &weak_ws, cx)
+            }
+            exit_guard::WindowCloseRouting::CloseSingleWindow { window_id } => {
+                let dirty_editor = weak_ws
+                    .read_with(cx, |ws, cx| {
+                        ws.dirty_remote_editor_info(window_id, was_hidden, cx)
+                    })
+                    .ok()
+                    .flatten();
+                let decision = self
+                    .inner
+                    .borrow_mut()
+                    .exit_guard
+                    .begin_single_window_close(window_id, dirty_editor);
+                self.finish_close_decision(decision, any_handle, &weak_ws, cx)
+            }
+            exit_guard::WindowCloseRouting::QuitApp => {
+                let dirty_editors = self.collect_dirty_editors(cx);
+                let decision = self.inner.borrow_mut().exit_guard.begin_app_exit(
+                    exit_guard::ExitTrigger::WindowClose { window_id },
+                    dirty_editors,
+                );
+                self.finish_close_decision(decision, any_handle, &weak_ws, cx)
+            }
+        }
+    }
+
+    fn finish_close_decision(
+        &self,
+        decision: exit_guard::ExitDecision,
+        any_handle: AnyWindowHandle,
+        weak_ws: &WeakEntity<shell::Workspace>,
+        cx: &mut App,
+    ) -> bool {
+        match decision {
+            exit_guard::ExitDecision::Proceed => {
+                let _ = weak_ws.update(cx, |ws, cx| ws.shutdown_cleanup(cx));
+                self.inner
+                    .borrow_mut()
+                    .windows
+                    .retain(|w| w.handle != any_handle);
+                true
+            }
+            exit_guard::ExitDecision::PromptUser { .. } => {
+                let ctrl = self.clone();
+                cx.defer(move |cx| ctrl.sync_exit_prompt_ui(cx));
+                false
+            }
+            exit_guard::ExitDecision::Busy => {
+                let ctrl = self.clone();
+                cx.defer(move |cx| ctrl.focus_active_exit_window(cx));
+                false
+            }
+        }
+    }
+
+    pub fn should_close_window_from_ui(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.handle_window_should_close(window.window_handle(), None, window, cx)
+    }
+
+    /// 统一应用退出入口（覆盖托盘菜单退出与更新安装前退出）。
+    pub fn request_app_exit(
+        &self,
+        trigger: exit_guard::ExitTrigger,
+        pending_installer: Option<updater::VerifiedDownload>,
+        cx: &mut App,
+    ) {
+        if let Some(installer) = pending_installer {
+            let mut state = self.inner.borrow_mut();
+            if !state.exit_guard.is_busy() {
+                state.pending_update_installer = Some(installer);
+            }
+        }
+        let dirty_editors = self.collect_dirty_editors(cx);
+        let decision = self
+            .inner
+            .borrow_mut()
+            .exit_guard
+            .begin_app_exit(trigger, dirty_editors);
+        match decision {
+            exit_guard::ExitDecision::Proceed => {
+                self.execute_exit_target(exit_guard::ExitTarget::AllWindows { trigger }, cx);
+            }
+            exit_guard::ExitDecision::PromptUser { .. } => {
+                self.sync_exit_prompt_ui(cx);
+            }
+            exit_guard::ExitDecision::Busy => {
+                self.focus_active_exit_window(cx);
+            }
+        }
+    }
+
+    pub fn resolve_exit_choice(&self, choice: exit_guard::ExitChoice, cx: &mut App) {
+        let step = self.inner.borrow_mut().exit_guard.handle_choice(choice);
+        if let Some(step) = step {
+            self.apply_exit_step(step, cx);
+        }
+    }
+
+    pub fn on_exit_editor_save_finished(
+        &self,
+        ws_entity: EntityId,
+        result: Result<(), String>,
+        cx: &mut App,
+    ) {
+        let window_id = self
+            .inner
+            .borrow()
+            .windows
+            .iter()
+            .find(|w| w.workspace.entity_id() == ws_entity)
+            .map(|w| w.id);
+        let Some(window_id) = window_id else {
+            return;
+        };
+        let step = self
+            .inner
+            .borrow_mut()
+            .exit_guard
+            .on_save_finished(window_id, result);
+        if let Some(step) = step {
+            self.apply_exit_step(step, cx);
+        }
+    }
+
+    fn apply_exit_step(&self, step: exit_guard::ExitStep, cx: &mut App) {
+        match step {
+            exit_guard::ExitStep::Proceed(target) => {
+                self.clear_exit_prompts(cx);
+                self.execute_exit_target(target, cx);
+            }
+            exit_guard::ExitStep::SaveWindow {
+                window_id,
+                restore_hidden: _,
+            } => {
+                self.restore_and_focus_window(window_id, cx);
+                let windows: Vec<_> = self
+                    .inner
+                    .borrow()
+                    .windows
+                    .iter()
+                    .map(|w| (w.id, w.workspace.clone()))
+                    .collect();
+                let mut target_ws = None;
+                for (id, ws) in windows {
+                    if id == window_id {
+                        target_ws = Some(ws.clone());
+                        let _ = ws.update(cx, |ws, cx| {
+                            if let Some(prompt) = &mut ws.exit_prompt {
+                                prompt.saving = true;
+                            } else {
+                                ws.exit_prompt = Some(shell::ExitPromptState {
+                                    dirty_count: 1,
+                                    file_name: String::new(),
+                                    host_label: String::new(),
+                                    remote_path: String::new(),
+                                    is_single_window: false,
+                                    is_update_install: false,
+                                    saving: true,
+                                });
+                            }
+                            cx.notify();
+                        });
+                    } else {
+                        let _ = ws.update(cx, |ws, cx| ws.set_exit_prompt(None, cx));
+                    }
+                }
+                if let Some(ws) = target_ws {
+                    let started = ws
+                        .update(cx, |ws, cx| ws.trigger_exit_editor_save(cx))
+                        .unwrap_or(false);
+                    if !started {
+                        let next = self
+                            .inner
+                            .borrow_mut()
+                            .exit_guard
+                            .on_save_finished(window_id, Ok(()));
+                        if let Some(next_step) = next {
+                            self.apply_exit_step(next_step, cx);
+                        }
+                    }
+                }
+            }
+            exit_guard::ExitStep::Aborted {
+                focus_window_id,
+                error,
+            } => {
+                self.inner.borrow_mut().pending_update_installer = None;
+                self.clear_exit_prompts(cx);
+                if let Some(window_id) = focus_window_id {
+                    self.restore_and_focus_window(window_id, cx);
+                    if let Some(err_msg) = error
+                        && let Some(ws) = self
+                            .inner
+                            .borrow()
+                            .windows
+                            .iter()
+                            .find(|w| w.id == window_id)
+                            .map(|w| w.workspace.clone())
+                    {
+                        let _ = ws.update(cx, |ws, cx| {
+                            let lang = ws.lang();
+                            ws.message(
+                                match lang {
+                                    Lang::Zh => format!("保存失败，已中止退出：{err_msg}"),
+                                    Lang::En => format!("Save failed; exit aborted: {err_msg}"),
+                                },
+                                true,
+                                cx,
+                            );
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn execute_exit_target(&self, target: exit_guard::ExitTarget, cx: &mut App) {
+        match target {
+            exit_guard::ExitTarget::SingleWindow { window_id } => {
+                let removed = {
+                    let mut state = self.inner.borrow_mut();
+                    state
+                        .windows
+                        .iter()
+                        .position(|w| w.id == window_id)
+                        .map(|idx| state.windows.remove(idx))
+                };
+                if let Some(win) = removed {
+                    let _ = win.workspace.update(cx, |ws, cx| {
+                        ws.force_close_remote_file_editor(cx);
+                        ws.shutdown_cleanup(cx);
+                    });
+                    let _ = win.handle.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                }
+            }
+            exit_guard::ExitTarget::AllWindows { trigger } => {
+                if trigger == exit_guard::ExitTrigger::UpdateInstall {
+                    let verified = self.inner.borrow_mut().pending_update_installer.take();
+                    if let Some(verified) = verified
+                        && let Err(err) = updater::launch_verified_installer(&verified)
+                    {
+                        let active_ws = {
+                            let mut state = self.inner.borrow_mut();
+                            state.exit_guard.reset();
+                            state.windows.first().map(|w| w.workspace.clone())
+                        };
+                        if let Some(ws) = active_ws {
+                            let _ = ws.update(cx, |ws, cx| {
+                                ws.message(format!("{err:#}"), true, cx);
+                            });
+                        }
+                        return;
+                    }
+                } else {
+                    self.inner.borrow_mut().pending_update_installer = None;
+                }
+                self.quit_app(cx);
+            }
+        }
+    }
+
     pub fn quit_app(&self, cx: &mut App) {
         let (workspaces, tray) = {
-            let mut state = self.inner.borrow_mut();
-            state.quit_requested = true;
+            let state = self.inner.borrow();
             let workspaces: Vec<_> = state.windows.iter().map(|w| w.workspace.clone()).collect();
             (workspaces, state.tray.clone())
         };
         for ws in workspaces {
-            let _ = ws.update(cx, |ws, cx| ws.shutdown_cleanup(cx));
+            let _ = ws.update(cx, |ws, cx| {
+                ws.force_close_remote_file_editor(cx);
+                ws.shutdown_cleanup(cx);
+            });
         }
         if let Some(tray) = tray {
             tray.shutdown();
@@ -190,55 +726,14 @@ fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> a
             *workspace_for_init.borrow_mut() = Some(weak_ws.clone());
 
             let any_handle = window.window_handle();
-            let weak_close = weak_ws;
             let shared_close = Rc::clone(&shared_for_close);
             let hwnd_close = Rc::clone(&hwnd_for_close);
 
             window.on_window_should_close(cx, move |window, cx| {
-                let (quit_requested, visible_count, has_tray, fallback_keep_alive) = {
-                    let state = shared_close.borrow();
-                    (
-                        state.quit_requested,
-                        state.windows.iter().filter(|w| !w.hidden).count(),
-                        state.tray.is_some(),
-                        state.tray_keep_alive,
-                    )
+                let ctrl = AppShellController {
+                    inner: Rc::clone(&shared_close),
                 };
-                if quit_requested {
-                    let _ = weak_close.update(cx, |ws, cx| ws.shutdown_cleanup(cx));
-                    shared_close
-                        .borrow_mut()
-                        .windows
-                        .retain(|w| w.handle != any_handle);
-                    return true;
-                }
-                let keep_alive = weak_close
-                    .read_with(cx, |ws, _| ws.data.preferences.tray_keep_alive)
-                    .unwrap_or(fallback_keep_alive);
-                let target_hwnd = hwnd_close.get().or_else(|| window_hwnd(window));
-                if keep_alive
-                    && has_tray
-                    && visible_count <= 1
-                    && let Some(hwnd) = target_hwnd
-                {
-                    tray::hide_window(hwnd);
-                    if let Some(entry) = shared_close
-                        .borrow_mut()
-                        .windows
-                        .iter_mut()
-                        .find(|w| w.handle == any_handle)
-                    {
-                        entry.hidden = true;
-                    }
-                    let _ = weak_close.update(cx, |ws, cx| ws.set_window_hidden(true, cx));
-                    return false;
-                }
-                let _ = weak_close.update(cx, |ws, cx| ws.shutdown_cleanup(cx));
-                shared_close
-                    .borrow_mut()
-                    .windows
-                    .retain(|w| w.handle != any_handle);
-                true
+                ctrl.handle_window_should_close(any_handle, hwnd_close.get(), window, cx)
             });
 
             cx.new(|cx| Root::new(view, window, cx))
@@ -256,7 +751,11 @@ fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> a
     hwnd_cell.set(captured_hwnd);
 
     if let Some(workspace) = workspace_cell.borrow_mut().take() {
-        shared.borrow_mut().windows.push(ManagedWindow {
+        let mut state = shared.borrow_mut();
+        let id = state.next_window_id;
+        state.next_window_id = state.next_window_id.saturating_add(1);
+        state.windows.push(ManagedWindow {
+            id,
             handle: window_handle.into(),
             hwnd: captured_hwnd,
             workspace,
@@ -490,51 +989,15 @@ pub fn save_configured_data_dir(target_dir: &std::path::Path) -> anyhow::Result<
     save_configured_data_dir_in(&default_data_dir(), target_dir)
 }
 
-/// 将当前工作区数据无损迁移至新目录；若目标目录已存在有效的 `workspace.db`，则直接校验并复用而不覆盖。
+/// 将当前工作区数据无损迁移至新目录；若目标目录已存在完整的既有 `workspace.db`（非上次失败残留），则校验并复用而不覆盖。
 /// 返回 `Ok(true)` 表示执行了数据迁移，返回 `Ok(false)` 表示复用目标目录已有工作区。
 pub fn migrate_workspace_data_dir(
     store: &Store,
     source_dir: &std::path::Path,
     target_dir: &std::path::Path,
 ) -> anyhow::Result<bool> {
-    std::fs::create_dir_all(target_dir)?;
-    let target_db = target_dir.join("workspace.db");
-    if target_db.exists() {
-        // 目标目录已有数据库时仅验证其完整性，绝不静默覆盖。
-        let existing = Store::open(&target_db)?;
-        let _ = existing.load()?;
-        return Ok(false);
-    }
-
-    store.backup_to(&target_db)?;
-    // 校验新库完整性与数据结构，失败时清理半成品文件。
-    if let Err(err) = Store::open(&target_db).and_then(|s| s.load()) {
-        let _ = std::fs::remove_file(&target_db);
-        return Err(err);
-    }
-
-    let known_hosts_src = source_dir.join("known_hosts");
-    let known_hosts_dst = target_dir.join("known_hosts");
-    if !known_hosts_dst.exists()
-        && std::fs::symlink_metadata(&known_hosts_src)
-            .map(|m| m.file_type().is_file())
-            .unwrap_or(false)
-    {
-        std::fs::copy(&known_hosts_src, &known_hosts_dst)?;
-    }
-
-    for dir_name in ["ai", "logs", "tools", "twemoji", "wallpapers", "updates"] {
-        let src = source_dir.join(dir_name);
-        let dst = target_dir.join(dir_name);
-        if std::fs::symlink_metadata(&src)
-            .map(|m| m.file_type().is_dir())
-            .unwrap_or(false)
-        {
-            copy_dir_non_destructive(&src, &dst)?;
-        }
-    }
-
-    Ok(true)
+    let outcome = migration::migrate_workspace_data_dir_staged(store, source_dir, target_dir)?;
+    Ok(matches!(outcome, migration::MigrationOutcome::Migrated))
 }
 
 /// 解析 NebulaTerm 用户数据目录，优先尊重环境变量与用户自定义迁移目录，并在首次升级时无损迁移旧版 `AI-SSH` 目录数据。
@@ -604,29 +1067,11 @@ fn migrate_legacy_data_dir_if_needed(
             .map(|m| m.file_type().is_dir())
             .unwrap_or(false)
         {
-            copy_dir_non_destructive(&src, &dst)?;
+            migration::copy_dir_non_destructive(&src, &dst)?;
         }
     }
 
     Ok(true)
-}
-
-fn copy_dir_non_destructive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        let target_path = dst.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_dir_non_destructive(&entry.path(), &target_path)?;
-        } else if file_type.is_file() && !target_path.exists() {
-            std::fs::copy(entry.path(), target_path)?;
-        }
-    }
-    Ok(())
 }
 
 fn run() -> anyhow::Result<()> {
@@ -642,8 +1087,11 @@ fn run() -> anyhow::Result<()> {
         data_dir,
         tray: tray.clone(),
         windows: Vec::new(),
+        next_window_id: 1,
         tray_keep_alive: initial_data.preferences.tray_keep_alive,
-        quit_requested: false,
+        exit_guard: exit_guard::ExitCoordinator::default(),
+        pending_update_installer: None,
+        migration: migration::MigrationCoordinator::default(),
     }));
 
     Application::new()
@@ -657,12 +1105,29 @@ fn run() -> anyhow::Result<()> {
             let shared_closed = Rc::clone(&shared);
             cx.on_window_closed(move |cx| {
                 let open = cx.windows();
-                let should_quit = {
+                let (should_quit, reset_orphaned_prompt) = {
                     let mut state = shared_closed.borrow_mut();
                     state.windows.retain(|w| open.contains(&w.handle));
-                    open.is_empty()
-                        && (state.quit_requested || !state.tray_keep_alive || state.tray.is_none())
+                    let prompt_missing = state
+                        .exit_guard
+                        .prompt_window_id()
+                        .is_some_and(|id| !state.windows.iter().any(|w| w.id == id));
+                    if prompt_missing && !state.exit_guard.is_proceeding() {
+                        state.exit_guard.reset();
+                        state.pending_update_installer = None;
+                    }
+                    let quit = open.is_empty()
+                        && (state.exit_guard.is_proceeding()
+                            || !state.tray_keep_alive
+                            || state.tray.is_none());
+                    (quit, prompt_missing)
                 };
+                if reset_orphaned_prompt {
+                    AppShellController {
+                        inner: Rc::clone(&shared_closed),
+                    }
+                    .clear_exit_prompts(cx);
+                }
                 if should_quit {
                     if let Some(tray) = &shared_closed.borrow().tray {
                         tray.shutdown();
@@ -679,7 +1144,7 @@ fn run() -> anyhow::Result<()> {
                 cx.spawn(async move |cx| {
                     loop {
                         smol::Timer::after(std::time::Duration::from_millis(80)).await;
-                        let mut quit_now = false;
+                        let mut exit_triggered = false;
                         while let Some(cmd) = tray.try_recv() {
                             match cmd {
                                 TrayCommand::Show => {
@@ -693,25 +1158,21 @@ fn run() -> anyhow::Result<()> {
                                     });
                                 }
                                 TrayCommand::Quit => {
-                                    quit_now = true;
+                                    exit_triggered = true;
                                     break;
                                 }
                             }
                         }
-                        if quit_now {
+                        if exit_triggered {
+                            let ctrl = AppShellController {
+                                inner: Rc::clone(&shared_tray),
+                            };
                             let _ = cx.update(|cx| {
-                                let workspaces: Vec<_> = {
-                                    let mut state = shared_tray.borrow_mut();
-                                    state.quit_requested = true;
-                                    state.windows.iter().map(|w| w.workspace.clone()).collect()
-                                };
-                                for ws in workspaces {
-                                    let _ = ws.update(cx, |ws, cx| ws.shutdown_cleanup(cx));
-                                }
-                                tray.shutdown();
-                                cx.quit();
+                                ctrl.request_app_exit(exit_guard::ExitTrigger::TrayQuit, None, cx);
                             });
-                            break;
+                            if shared_tray.borrow().exit_guard.is_proceeding() {
+                                break;
+                            }
                         }
                     }
                 })
@@ -904,6 +1365,57 @@ mod tests {
         // 5. 恢复默认目录时自动清除 data-dir.json。
         save_configured_data_dir_in(&default_dir, &default_dir).unwrap();
         assert_eq!(load_configured_data_dir_from(&default_dir), None);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r09_failed_subdir_copy_retry_completes_all_data_without_misreporting_reuse() {
+        let base =
+            std::env::temp_dir().join(format!("nebulaterm-r09-repro-{}", core_model::new_id()));
+        let source_dir = base.join("Source");
+        let target_dir = base.join("Target");
+        std::fs::create_dir_all(source_dir.join("logs")).unwrap();
+        std::fs::create_dir_all(source_dir.join("ai")).unwrap();
+        std::fs::write(source_dir.join("known_hosts"), b"host ssh-ed25519 AAAA\n").unwrap();
+        std::fs::write(source_dir.join("logs").join("s1.log"), b"session-log").unwrap();
+        std::fs::write(source_dir.join("ai").join("history.json"), b"[]").unwrap();
+
+        let mut store = Store::open(source_dir.join("workspace.db")).unwrap();
+        let mut ws = WorkspaceData::default();
+        ws.hosts.push(Host {
+            id: "h-r09".into(),
+            label: "R09 Host".into(),
+            address: "10.0.0.9".into(),
+            ..Host::default()
+        });
+        store.save(&ws).unwrap();
+
+        // 注入障碍：在目标目录放置与 logs 同名的普通文件阻断子目录迁移。
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join("logs"), b"blocking-file").unwrap();
+        assert!(migrate_workspace_data_dir(&store, &source_dir, &target_dir).is_err());
+
+        // 排除障碍后重试迁移：绝不能误报“复用已有工作区”，且必须补齐所有数据。
+        std::fs::remove_file(target_dir.join("logs")).unwrap();
+        let did_migrate = migrate_workspace_data_dir(&store, &source_dir, &target_dir).unwrap();
+        assert!(
+            did_migrate,
+            "Retry after failed migration must report migrated=true, not reuse existing"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("logs").join("s1.log")).unwrap(),
+            b"session-log"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("ai").join("history.json")).unwrap(),
+            b"[]"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("known_hosts")).unwrap(),
+            b"host ssh-ed25519 AAAA\n"
+        );
 
         drop(store);
         let _ = std::fs::remove_dir_all(&base);

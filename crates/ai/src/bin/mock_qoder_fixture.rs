@@ -8,12 +8,15 @@ use std::time::Duration;
 #[derive(Default)]
 struct FixtureConfig {
     probe_delay_ms: Option<u64>,
+    probe_barrier_entered_file: Option<PathBuf>,
+    probe_barrier_release_file: Option<PathBuf>,
     record_file: Option<PathBuf>,
     mode: Option<String>,
     missing_help_flag: Option<String>,
     env_dump_file: Option<PathBuf>,
     args_dump_file: Option<PathBuf>,
     decoy_file: Option<PathBuf>,
+    exit_code: Option<i32>,
 }
 
 fn load_config() -> FixtureConfig {
@@ -54,6 +57,12 @@ fn parse_config(contents: &str) -> FixtureConfig {
                     config.probe_delay_ms = Some(ms);
                 }
             }
+            "probe_barrier_entered_file" if !value.is_empty() => {
+                config.probe_barrier_entered_file = Some(PathBuf::from(value));
+            }
+            "probe_barrier_release_file" if !value.is_empty() => {
+                config.probe_barrier_release_file = Some(PathBuf::from(value));
+            }
             "record_file" if !value.is_empty() => {
                 config.record_file = Some(PathBuf::from(value));
             }
@@ -72,6 +81,11 @@ fn parse_config(contents: &str) -> FixtureConfig {
             "decoy_file" if !value.is_empty() => {
                 config.decoy_file = Some(PathBuf::from(value));
             }
+            "exit_code" => {
+                if let Ok(code) = value.parse::<i32>() {
+                    config.exit_code = Some(code);
+                }
+            }
             _ => {}
         }
     }
@@ -79,6 +93,20 @@ fn parse_config(contents: &str) -> FixtureConfig {
 }
 
 fn maybe_delay_probe(config: &FixtureConfig) {
+    if let Some(entered_path) = &config.probe_barrier_entered_file {
+        if let Some(parent) = entered_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp_path = entered_path.with_extension("tmp");
+        let _ = std::fs::write(&tmp_path, std::process::id().to_string());
+        let _ = std::fs::rename(&tmp_path, entered_path);
+    }
+    if let Some(release_path) = &config.probe_barrier_release_file {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !release_path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     if let Some(ms) = config.probe_delay_ms {
         std::thread::sleep(Duration::from_millis(ms));
     }
@@ -218,6 +246,18 @@ fn main() {
                 let _ = out.flush();
             }
         }
+        Some("gemini_late_error") => {
+            let records = [
+                serde_json::json!({"type":"init","session_id":"gem-mock","model":"gemini-2.5-pro"}),
+                serde_json::json!({"type":"message","role":"assistant","content":answer}),
+                serde_json::json!({"type":"result","status":"success","response":answer}),
+                serde_json::json!({"type":"error","error":{"message":"late error after result"}}),
+            ];
+            for record in records {
+                let _ = writeln!(out, "{record}");
+                let _ = out.flush();
+            }
+        }
         Some("plaintext") => {
             let _ = writeln!(out, "{answer}");
             let _ = out.flush();
@@ -233,5 +273,8 @@ fn main() {
                 let _ = out.flush();
             }
         }
+    }
+    if let Some(code) = config.exit_code {
+        std::process::exit(code);
     }
 }

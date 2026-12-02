@@ -6,13 +6,15 @@ use crate::terminal::TerminalViewport;
 #[cfg(not(windows))]
 use anyhow::bail;
 use anyhow::{Context, Result, ensure};
+use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::process::Child;
 #[cfg(windows)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tempfile::TempPath;
@@ -1190,8 +1192,310 @@ impl Drop for TelnetSession {
 }
 
 // ============================================================================
-// RDP Launcher (`mstsc.exe` + ephemeral `.rdp` + optional `cmdkey`)
+// RDP Launcher (`mstsc.exe` + ephemeral `.rdp` + Win32 Credential Manager)
 // ============================================================================
+
+const NEBULATERM_RDP_CRED_COMMENT: &str = "NebulaTerm-RDP-Managed-v1";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistingRdpCredential {
+    pub target: String,
+    pub comment: Option<String>,
+    pub username: Option<String>,
+}
+
+/// Windows 凭据库访问抽象：默认走 Win32 `CredReadW`/`CredWriteW`/`CredDeleteW`，单测可注入 mock 实现。
+pub trait RdpCredentialBackend: Send + Sync {
+    fn read(&self, target: &str) -> Result<Option<ExistingRdpCredential>>;
+    fn write(
+        &self,
+        target: &str,
+        username: &str,
+        secret: &AskpassSecret,
+        comment: &str,
+    ) -> Result<()>;
+    fn delete(&self, target: &str) -> Result<()>;
+}
+
+fn is_owned_rdp_credential(existing: &ExistingRdpCredential) -> bool {
+    existing
+        .comment
+        .as_deref()
+        .is_some_and(|comment| comment == NEBULATERM_RDP_CRED_COMMENT)
+}
+
+#[cfg(windows)]
+struct Win32RdpCredentialBackend;
+
+#[cfg(windows)]
+impl Win32RdpCredentialBackend {
+    fn to_wide_null(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn wide_ptr_to_string(ptr: *const u16) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        // SAFETY: Win32 CredReadW 返回的字段均为 NUL 结尾 UTF-16 字符串，设 65536 上界防异常指针越界。
+        while len < 65_536 && unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: len 范围内均为有效只读 UTF-16 码元。
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        Some(String::from_utf16_lossy(slice))
+    }
+}
+
+#[cfg(windows)]
+struct ZeroizedUtf16Bytes(Vec<u8>);
+
+#[cfg(windows)]
+impl Drop for ZeroizedUtf16Bytes {
+    fn drop(&mut self) {
+        for byte in &mut self.0 {
+            // SAFETY: volatile 写入确保编译器不优化掉敏感凭据缓冲清零。
+            unsafe {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+}
+
+#[cfg(windows)]
+struct CredFreeGuard(*mut windows_sys::Win32::Security::Credentials::CREDENTIALW);
+
+#[cfg(windows)]
+impl Drop for CredFreeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: self.0 来自 CredReadW 分配，由 CredFree 唯一释放。
+            unsafe {
+                windows_sys::Win32::Security::Credentials::CredFree(self.0.cast());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl RdpCredentialBackend for Win32RdpCredentialBackend {
+    fn read(&self, target: &str) -> Result<Option<ExistingRdpCredential>> {
+        use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+        use windows_sys::Win32::Security::Credentials::{
+            CRED_TYPE_GENERIC, CREDENTIALW, CredReadW,
+        };
+
+        let target_w = Self::to_wide_null(target);
+        let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
+        // SAFETY: target_w 为有效 NUL 结尾 UTF-16 字符串，cred_ptr 由 CredReadW 填充并由 CredFreeGuard 释放。
+        let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+                return Ok(None);
+            }
+            return Err(err).with_context(|| format!("CredReadW failed for {target}"));
+        }
+        let _guard = CredFreeGuard(cred_ptr);
+        // SAFETY: CredReadW 成功时 cred_ptr 指向有效 CREDENTIALW 结构。
+        let cred = unsafe { &*cred_ptr };
+        Ok(Some(ExistingRdpCredential {
+            target: target.to_owned(),
+            comment: Self::wide_ptr_to_string(cred.Comment),
+            username: Self::wide_ptr_to_string(cred.UserName),
+        }))
+    }
+
+    fn write(
+        &self,
+        target: &str,
+        username: &str,
+        secret: &AskpassSecret,
+        comment: &str,
+    ) -> Result<()> {
+        use windows_sys::Win32::Security::Credentials::{
+            CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredWriteW,
+        };
+
+        let pass =
+            std::str::from_utf8(secret.as_bytes()).context("RDP password must be valid UTF-8")?;
+        let mut target_w = Self::to_wide_null(target);
+        let mut user_w = Self::to_wide_null(username);
+        let mut comment_w = Self::to_wide_null(comment);
+        // mstsc.exe 要求 TERMSRV/* 通用凭据的 CredentialBlob 为不带尾部 NUL 的 UTF-16LE 字节流。
+        let mut pass_bytes =
+            ZeroizedUtf16Bytes(pass.encode_utf16().flat_map(u16::to_le_bytes).collect());
+        let blob_size = u32::try_from(pass_bytes.0.len())
+            .context("RDP password exceeds Win32 CredWriteW size")?;
+        let cred = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: target_w.as_mut_ptr(),
+            Comment: comment_w.as_mut_ptr(),
+            CredentialBlobSize: blob_size,
+            CredentialBlob: if blob_size == 0 {
+                std::ptr::null_mut()
+            } else {
+                pass_bytes.0.as_mut_ptr()
+            },
+            Persist: CRED_PERSIST_SESSION,
+            UserName: user_w.as_mut_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: cred 内各指针均指向本栈帧中活跃的缓冲区，直至 CredWriteW 返回后才释放。
+        let ok = unsafe { CredWriteW(&cred, 0) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("CredWriteW failed for {target}"));
+        }
+        Ok(())
+    }
+
+    fn delete(&self, target: &str) -> Result<()> {
+        use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+        use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW};
+
+        let target_w = Self::to_wide_null(target);
+        // SAFETY: target_w 为有效 NUL 结尾 UTF-16 字符串。
+        let ok = unsafe { CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+                return Ok(());
+            }
+            return Err(err).with_context(|| format!("CredDeleteW failed for {target}"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+struct NonWindowsRdpCredentialBackend;
+
+#[cfg(not(windows))]
+impl RdpCredentialBackend for NonWindowsRdpCredentialBackend {
+    fn read(&self, _target: &str) -> Result<Option<ExistingRdpCredential>> {
+        Ok(None)
+    }
+
+    fn write(
+        &self,
+        _target: &str,
+        _username: &str,
+        _secret: &AskpassSecret,
+        _comment: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn delete(&self, _target: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+enum RdpCredentialAcquisition {
+    Managed(ManagedRdpCredentialLease),
+    ExternalPreserved,
+}
+
+struct ManagedRdpCredentialLease {
+    manager: Arc<RdpCredentialManager>,
+    target: Option<String>,
+}
+
+impl ManagedRdpCredentialLease {
+    fn release(&mut self) {
+        if let Some(target) = self.target.take() {
+            let _ = self.manager.release(&target);
+        }
+    }
+}
+
+impl Drop for ManagedRdpCredentialLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// 进程内按规范化 `TERMSRV/<address>` 维护引用计数的 RDP 凭据生命周期管理器。
+pub struct RdpCredentialManager {
+    backend: Arc<dyn RdpCredentialBackend>,
+    refcounts: Mutex<HashMap<String, usize>>,
+}
+
+impl RdpCredentialManager {
+    pub fn with_backend(backend: Arc<dyn RdpCredentialBackend>) -> Self {
+        Self {
+            backend,
+            refcounts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn normalize_target(target: &str) -> String {
+        target.to_ascii_lowercase()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn acquire(
+        self: &Arc<Self>,
+        target: &str,
+        username: &str,
+        secret: &AskpassSecret,
+    ) -> Result<RdpCredentialAcquisition> {
+        let mut counts = lock(&self.refcounts);
+        if let Some(existing) = self.backend.read(target)?
+            && !is_owned_rdp_credential(&existing)
+        {
+            // 严禁覆盖用户在 Windows 凭据管理器中已配置的非 NebulaTerm 条目。
+            return Ok(RdpCredentialAcquisition::ExternalPreserved);
+        }
+        self.backend
+            .write(target, username, secret, NEBULATERM_RDP_CRED_COMMENT)?;
+        let key = Self::normalize_target(target);
+        let entry = counts.entry(key).or_insert(0);
+        *entry = entry.saturating_add(1);
+        Ok(RdpCredentialAcquisition::Managed(
+            ManagedRdpCredentialLease {
+                manager: Arc::clone(self),
+                target: Some(target.to_owned()),
+            },
+        ))
+    }
+
+    fn release(&self, target: &str) -> Result<()> {
+        let mut counts = lock(&self.refcounts);
+        let key = Self::normalize_target(target);
+        match counts.get_mut(&key) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                return Ok(());
+            }
+            Some(_) => {
+                counts.remove(&key);
+            }
+            None => return Ok(()),
+        }
+        if let Some(existing) = self.backend.read(target)?
+            && is_owned_rdp_credential(&existing)
+        {
+            self.backend.delete(target)?;
+        }
+        Ok(())
+    }
+}
+
+fn global_rdp_credential_manager() -> &'static Arc<RdpCredentialManager> {
+    static MANAGER: OnceLock<Arc<RdpCredentialManager>> = OnceLock::new();
+    MANAGER.get_or_init(|| {
+        #[cfg(windows)]
+        let backend: Arc<dyn RdpCredentialBackend> = Arc::new(Win32RdpCredentialBackend);
+        #[cfg(not(windows))]
+        let backend: Arc<dyn RdpCredentialBackend> = Arc::new(NonWindowsRdpCredentialBackend);
+        Arc::new(RdpCredentialManager::with_backend(backend))
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RdpStatus {
@@ -1203,7 +1507,8 @@ pub struct RdpSessionHandle {
     child: Child,
     pid: u32,
     _rdp_file: TempPath,
-    cmdkey_target: Option<String>,
+    cred_lease: Option<ManagedRdpCredentialLease>,
+    preserved_external_credential: bool,
 }
 
 impl RdpSessionHandle {
@@ -1211,11 +1516,16 @@ impl RdpSessionHandle {
         self.pid
     }
 
+    /// 若因检测到非本应用既有 `TERMSRV/<address>` 凭据而跳过写入并回退交互弹窗，返回 `true`。
+    pub fn preserved_external_credential(&self) -> bool {
+        self.preserved_external_credential
+    }
+
     pub fn status(&mut self) -> Result<RdpStatus> {
         match self.child.try_wait().context("Query mstsc.exe status")? {
             None => Ok(RdpStatus::Running { pid: self.pid }),
             Some(exit) => {
-                self.cleanup_cmdkey();
+                self.cleanup_credentials();
                 Ok(RdpStatus::Exited { code: exit.code() })
             }
         }
@@ -1230,28 +1540,40 @@ impl RdpSessionHandle {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        self.cleanup_cmdkey();
+        self.cleanup_credentials();
         Ok(())
     }
 
-    fn cleanup_cmdkey(&mut self) {
-        if let Some(target) = self.cmdkey_target.take() {
-            let _ = delete_cmdkey(&target);
+    fn cleanup_credentials(&mut self) {
+        if let Some(mut lease) = self.cred_lease.take() {
+            lease.release();
         }
     }
 }
 
 impl Drop for RdpSessionHandle {
     fn drop(&mut self) {
-        self.cleanup_cmdkey();
+        self.cleanup_credentials();
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_rdp_file_contents(
     address: &str,
     port: u16,
     username: Option<&str>,
     domain: Option<&str>,
+) -> Result<String> {
+    build_rdp_file_contents_with_prompt(address, port, username, domain, false)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_rdp_file_contents_with_prompt(
+    address: &str,
+    port: u16,
+    username: Option<&str>,
+    domain: Option<&str>,
+    force_prompt_for_credentials: bool,
 ) -> Result<String> {
     ensure!(
         !address.trim().is_empty() && !address.chars().any(|c| c.is_control() || c.is_whitespace()),
@@ -1288,21 +1610,58 @@ pub(crate) fn build_rdp_file_contents(
             None => user.to_owned(),
         };
         content.push_str(&format!("username:s:{qualified}\r\n"));
-        content.push_str("prompt for credentials:i:0\r\n");
+        let prompt_flag = if force_prompt_for_credentials { 1 } else { 0 };
+        content.push_str(&format!("prompt for credentials:i:{prompt_flag}\r\n"));
     } else {
         content.push_str("prompt for credentials:i:1\r\n");
     }
     Ok(content)
 }
 
-pub fn launch_rdp_session(
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn launch_rdp_session_with<F>(
     address: &str,
     port: u16,
     username: Option<&str>,
     domain: Option<&str>,
     password: Option<&AskpassSecret>,
-) -> Result<RdpSessionHandle> {
-    let contents = build_rdp_file_contents(address, port, username, domain)?;
+    cred_manager: &Arc<RdpCredentialManager>,
+    spawn_process: F,
+) -> Result<RdpSessionHandle>
+where
+    F: FnOnce(&Path) -> Result<Child>,
+{
+    let trimmed_address = address.trim();
+    let _validate =
+        build_rdp_file_contents_with_prompt(trimmed_address, port, username, domain, false)?;
+
+    let mut cred_lease = None;
+    let mut preserved_external_credential = false;
+    if let Some(secret) = password
+        && let Some(user) = username.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let qualified = match domain.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dom) => format!("{dom}\\{user}"),
+            None => user.to_owned(),
+        };
+        let target = format!("TERMSRV/{trimmed_address}");
+        match cred_manager.acquire(&target, &qualified, secret)? {
+            RdpCredentialAcquisition::Managed(lease) => {
+                cred_lease = Some(lease);
+            }
+            RdpCredentialAcquisition::ExternalPreserved => {
+                preserved_external_credential = true;
+            }
+        }
+    }
+
+    let contents = build_rdp_file_contents_with_prompt(
+        trimmed_address,
+        port,
+        username,
+        domain,
+        preserved_external_credential,
+    )?;
     let mut rdp_file = tempfile::Builder::new()
         .prefix("qshell-")
         .suffix(".rdp")
@@ -1314,96 +1673,57 @@ pub fn launch_rdp_session(
     rdp_file.flush()?;
     let rdp_path = rdp_file.into_temp_path();
 
-    let mut cmdkey_target = None;
-    if let Some(secret) = password
-        && let Some(user) = username.map(str::trim).filter(|s| !s.is_empty())
-    {
-        let qualified = match domain.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(dom) => format!("{dom}\\{user}"),
-            None => user.to_owned(),
-        };
-        let target = format!("TERMSRV/{}", address.trim());
-        register_cmdkey(&target, &qualified, secret)?;
-        cmdkey_target = Some(target);
-    }
+    let child = spawn_process(rdp_path.as_ref())?;
+    let pid = child.id();
+    Ok(RdpSessionHandle {
+        child,
+        pid,
+        _rdp_file: rdp_path,
+        cred_lease,
+        preserved_external_credential,
+    })
+}
 
+pub fn launch_rdp_session(
+    address: &str,
+    port: u16,
+    username: Option<&str>,
+    domain: Option<&str>,
+    password: Option<&AskpassSecret>,
+) -> Result<RdpSessionHandle> {
     #[cfg(windows)]
     {
-        let child = Command::new("mstsc.exe")
-            .arg(rdp_path.as_os_str())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .inspect_err(|_| {
-                if let Some(target) = &cmdkey_target {
-                    let _ = delete_cmdkey(target);
-                }
-            })
-            .context("Launch mstsc.exe for RDP session")?;
-
-        let pid = child.id();
-        Ok(RdpSessionHandle {
-            child,
-            pid,
-            _rdp_file: rdp_path,
-            cmdkey_target,
-        })
+        launch_rdp_session_with(
+            address,
+            port,
+            username,
+            domain,
+            password,
+            global_rdp_credential_manager(),
+            |rdp_path| {
+                Command::new("mstsc.exe")
+                    .arg(rdp_path.as_os_str())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("Launch mstsc.exe for RDP session")
+            },
+        )
     }
 
     #[cfg(not(windows))]
     {
-        let _ = (&rdp_path, &cmdkey_target);
+        let _ = (
+            address,
+            port,
+            username,
+            domain,
+            password,
+            global_rdp_credential_manager(),
+        );
         bail!("Native mstsc.exe RDP launch is only supported on Windows")
     }
-}
-
-fn register_cmdkey(target: &str, user: &str, secret: &AskpassSecret) -> Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let pass =
-            std::str::from_utf8(secret.as_bytes()).context("RDP password must be valid UTF-8")?;
-        let mut cmd = Command::new("cmdkey.exe");
-        cmd.arg(format!("/generic:{target}"))
-            .arg(format!("/user:{user}"))
-            .arg(format!("/pass:{pass}"))
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let out = cmd.output().context("Execute cmdkey.exe")?;
-        ensure!(
-            out.status.success(),
-            "cmdkey credential registration failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (target, user, secret);
-        Ok(())
-    }
-}
-
-fn delete_cmdkey(target: &str) -> Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new("cmdkey.exe")
-            .arg(format!("/delete:{target}"))
-            .creation_flags(0x0800_0000)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = target;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1507,5 +1827,280 @@ mod tests {
         assert!(build_rdp_file_contents("bad\nhost", 3389, None, None).is_err());
         assert!(build_rdp_file_contents("10.0.0.5", 0, None, None).is_err());
         assert!(build_rdp_file_contents("10.0.0.5", 3389, Some("a\nb"), None).is_err());
+    }
+
+    #[derive(Clone, Debug)]
+    struct MockStoredCred {
+        username: String,
+        password: String,
+        comment: Option<String>,
+        persist_session: bool,
+    }
+
+    #[derive(Default)]
+    struct MockRdpCredentialBackend {
+        entries: std::sync::Mutex<std::collections::HashMap<String, MockStoredCred>>,
+        writes: std::sync::Mutex<Vec<String>>,
+        deletes: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl MockRdpCredentialBackend {
+        fn key(target: &str) -> String {
+            target.to_ascii_lowercase()
+        }
+
+        fn insert_external(&self, target: &str, username: &str, password: &str) {
+            self.entries.lock().unwrap().insert(
+                Self::key(target),
+                MockStoredCred {
+                    username: username.to_owned(),
+                    password: password.to_owned(),
+                    comment: Some("User-created Windows credential".to_owned()),
+                    persist_session: false,
+                },
+            );
+        }
+
+        fn get(&self, target: &str) -> Option<MockStoredCred> {
+            self.entries
+                .lock()
+                .unwrap()
+                .get(&Self::key(target))
+                .cloned()
+        }
+    }
+
+    impl RdpCredentialBackend for MockRdpCredentialBackend {
+        fn read(&self, target: &str) -> Result<Option<ExistingRdpCredential>> {
+            Ok(self.get(target).map(|item| ExistingRdpCredential {
+                target: target.to_owned(),
+                comment: item.comment,
+                username: Some(item.username),
+            }))
+        }
+
+        fn write(
+            &self,
+            target: &str,
+            username: &str,
+            secret: &AskpassSecret,
+            comment: &str,
+        ) -> Result<()> {
+            let pass = std::str::from_utf8(secret.as_bytes())?.to_owned();
+            self.writes.lock().unwrap().push(target.to_owned());
+            self.entries.lock().unwrap().insert(
+                Self::key(target),
+                MockStoredCred {
+                    username: username.to_owned(),
+                    password: pass,
+                    comment: Some(comment.to_owned()),
+                    persist_session: true,
+                },
+            );
+            Ok(())
+        }
+
+        fn delete(&self, target: &str) -> Result<()> {
+            self.deletes.lock().unwrap().push(target.to_owned());
+            self.entries.lock().unwrap().remove(&Self::key(target));
+            Ok(())
+        }
+    }
+
+    fn spawn_dummy_rdp_child(
+        recorded_args: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> impl FnMut(&std::path::Path, &[&str]) -> Result<Child> + '_ {
+        use std::process::{Command, Stdio};
+        move |rdp_path, args| {
+            let mut recorded = recorded_args.lock().unwrap();
+            recorded.clear();
+            recorded.push(rdp_path.to_string_lossy().into_owned());
+            recorded.extend(args.iter().map(|s| (*s).to_owned()));
+            #[cfg(windows)]
+            {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.args(["/C", "exit 0"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                Ok(cmd.spawn()?)
+            }
+            #[cfg(not(windows))]
+            {
+                let mut cmd = Command::new("true");
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                Ok(cmd.spawn()?)
+            }
+        }
+    }
+
+    #[test]
+    fn r11_rdp_credentials_preserve_external_refcount_concurrent_sessions_and_hide_password_from_argv()
+     {
+        let backend = std::sync::Arc::new(MockRdpCredentialBackend::default());
+        let manager = std::sync::Arc::new(RdpCredentialManager::with_backend(
+            std::sync::Arc::clone(&backend) as std::sync::Arc<dyn RdpCredentialBackend>,
+        ));
+        let secret = AskpassSecret::new("RdpSuperSecret!99").unwrap();
+        let captured_argv = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        // 1. 既存在非 NebulaTerm 的用户条目时，必须拒绝覆盖并回退交互登录。
+        backend.insert_external("TERMSRV/10.0.0.50", "corp\\existing", "KeepMe!");
+        let mut handle_ext = launch_rdp_session_with(
+            "10.0.0.50",
+            3389,
+            Some("alice"),
+            Some("CORP"),
+            Some(&secret),
+            &manager,
+            |rdp_path| {
+                let rdp_text = std::fs::read_to_string(rdp_path).unwrap();
+                assert!(rdp_text.contains("prompt for credentials:i:1\r\n"));
+                assert!(!rdp_text.contains("RdpSuperSecret!99"));
+                spawn_dummy_rdp_child(&captured_argv)(rdp_path, &[rdp_path.to_str().unwrap()])
+            },
+        )
+        .unwrap();
+        assert!(handle_ext.preserved_external_credential());
+        assert_eq!(
+            backend.get("TERMSRV/10.0.0.50").unwrap().password,
+            "KeepMe!"
+        );
+        assert!(backend.writes.lock().unwrap().is_empty());
+        let argv = captured_argv.lock().unwrap().clone();
+        assert!(!argv.iter().any(|arg| arg.contains("RdpSuperSecret!99")));
+        assert!(!argv.iter().any(|arg| arg.contains("/pass")));
+        handle_ext.close().unwrap();
+        // 关闭回退会话后，外部条目绝不可被删除。
+        assert_eq!(
+            backend.get("TERMSRV/10.0.0.50").unwrap().password,
+            "KeepMe!"
+        );
+        assert!(backend.deletes.lock().unwrap().is_empty());
+
+        // 2. 同地址并发双会话：写入 CRED_PERSIST_SESSION + 归属标识；关闭其一时另一会话凭据存活；全部关闭后清理。
+        let mut s1 = launch_rdp_session_with(
+            "10.0.0.60",
+            3389,
+            Some("alice"),
+            Some("CORP"),
+            Some(&secret),
+            &manager,
+            |rdp_path| {
+                let rdp_text = std::fs::read_to_string(rdp_path).unwrap();
+                assert!(rdp_text.contains("prompt for credentials:i:0\r\n"));
+                spawn_dummy_rdp_child(&captured_argv)(rdp_path, &[rdp_path.to_str().unwrap()])
+            },
+        )
+        .unwrap();
+        assert!(!s1.preserved_external_credential());
+        let stored = backend.get("TERMSRV/10.0.0.60").unwrap();
+        assert!(stored.persist_session);
+        assert_eq!(stored.comment.as_deref(), Some(NEBULATERM_RDP_CRED_COMMENT));
+        assert_eq!(stored.password, "RdpSuperSecret!99");
+
+        let s2 = launch_rdp_session_with(
+            "10.0.0.60",
+            3390,
+            Some("alice"),
+            Some("CORP"),
+            Some(&secret),
+            &manager,
+            |rdp_path| {
+                spawn_dummy_rdp_child(&captured_argv)(rdp_path, &[rdp_path.to_str().unwrap()])
+            },
+        )
+        .unwrap();
+        assert!(!s2.preserved_external_credential());
+        let argv2 = captured_argv.lock().unwrap().clone();
+        assert!(!argv2.iter().any(|arg| arg.contains("RdpSuperSecret!99")));
+
+        // 关闭 s1 后，s2 仍在使用同一地址凭据，必须保留。
+        s1.close().unwrap();
+        assert!(backend.get("TERMSRV/10.0.0.60").is_some());
+        assert!(backend.deletes.lock().unwrap().is_empty());
+
+        // Drop s2（最后一个受管会话）后，应执行清理删除。
+        drop(s2);
+        assert!(backend.get("TERMSRV/10.0.0.60").is_none());
+        assert_eq!(
+            backend.deletes.lock().unwrap().as_slice(),
+            &["TERMSRV/10.0.0.60"]
+        );
+
+        // 3. 若会话启动失败（spawn 报错），凭据租约必须立即回滚删除，不得泄露残留凭据。
+        let err = launch_rdp_session_with(
+            "10.0.0.70",
+            3389,
+            Some("alice"),
+            None,
+            Some(&secret),
+            &manager,
+            |_rdp_path| anyhow::bail!("simulated mstsc spawn failure"),
+        );
+        assert!(err.is_err());
+        assert!(backend.get("TERMSRV/10.0.0.70").is_none());
+
+        // 4. 若会话期间外部覆盖了归属标识，则关闭会话时不得误删外部凭据。
+        let s3 = launch_rdp_session_with(
+            "RdpHost.Example",
+            3389,
+            Some("alice"),
+            None,
+            Some(&secret),
+            &manager,
+            |rdp_path| {
+                spawn_dummy_rdp_child(&captured_argv)(rdp_path, &[rdp_path.to_str().unwrap()])
+            },
+        )
+        .unwrap();
+        backend.insert_external("TERMSRV/rdphost.example", "external", "ExtPw");
+        drop(s3);
+        assert_eq!(
+            backend.get("TERMSRV/rdphost.example").unwrap().password,
+            "ExtPw"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn r11_win32_credential_api_round_trips_comment_and_cleans_up() {
+        let backend = Win32RdpCredentialBackend;
+        let unique = format!(
+            "TERMSRV/nebulaterm-r11-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        struct Cleanup<'a>(&'a Win32RdpCredentialBackend, &'a str);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.delete(self.1);
+            }
+        }
+        let _cleanup = Cleanup(&backend, &unique);
+
+        assert_eq!(backend.read(&unique).unwrap(), None);
+        let secret = AskpassSecret::new("Win32CredSecret!").unwrap();
+        backend
+            .write(&unique, "CORP\\alice", &secret, NEBULATERM_RDP_CRED_COMMENT)
+            .unwrap();
+        let read_back = backend
+            .read(&unique)
+            .unwrap()
+            .expect("written cred missing");
+        assert_eq!(
+            read_back.comment.as_deref(),
+            Some(NEBULATERM_RDP_CRED_COMMENT)
+        );
+        assert_eq!(read_back.username.as_deref(), Some("CORP\\alice"));
+        assert!(is_owned_rdp_credential(&read_back));
+
+        backend.delete(&unique).unwrap();
+        assert_eq!(backend.read(&unique).unwrap(), None);
     }
 }

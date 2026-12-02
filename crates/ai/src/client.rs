@@ -268,8 +268,24 @@ impl AiClient {
 
     /// Probes the configured CLI and returns both its version string and verified [`CliIsolationLevel`].
     pub fn probe_isolation(&self) -> Result<(String, CliIsolationLevel)> {
+        self.probe_isolation_internal(None)
+    }
+
+    /// 支持取消令牌的 CLI 探测接口（在准备目录、`--version` 与 `--help` 探测阶段响应取消）。
+    pub fn probe_isolation_cancellable(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<(String, CliIsolationLevel)> {
+        self.probe_isolation_internal(Some(cancel))
+    }
+
+    fn probe_isolation_internal(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(String, CliIsolationLevel)> {
+        ensure!(!is_cancelled(cancel), "AI CLI request cancelled");
         let directories = self.prepare()?;
-        let outcome = self.probe_in(&directories, None, true)?;
+        let outcome = self.probe_in(&directories, cancel, true)?;
         if outcome.isolation_level == CliIsolationLevel::Unisolated
             && self.adapter.baseline_isolation_level() == CliIsolationLevel::VerifiedReadOnly
             && !self.allow_unisolated

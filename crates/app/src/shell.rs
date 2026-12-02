@@ -23,7 +23,7 @@ use ssh_transport::{
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
-use workspace_store::Store;
+use workspace_store::{CredentialAction, OwnedCredentialAction, Store};
 
 /// 主页面顶部提示消息自动消失时长（30 秒）。
 const NOTICE_AUTO_DISMISS_AFTER: Duration = Duration::from_secs(30);
@@ -90,6 +90,17 @@ enum PendingConnectResult {
     },
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExitPromptState {
+    pub dirty_count: usize,
+    pub file_name: String,
+    pub host_label: String,
+    pub remote_path: String,
+    pub is_single_window: bool,
+    pub is_update_install: bool,
+    pub saving: bool,
+}
+
 struct DropUploadResult {
     host_id: String,
     host_label: String,
@@ -104,6 +115,7 @@ pub struct Workspace {
     pub data: WorkspaceData,
     pub base_data: WorkspaceData,
     pub conflict_pending: Option<WorkspaceData>,
+    conflict_pending_credential: Option<OwnedCredentialAction>,
     stale_after_failed_merge: bool,
     pub data_dir: PathBuf,
     pub page: Page,
@@ -147,6 +159,8 @@ pub struct Workspace {
     drop_upload_rx: Vec<Receiver<DropUploadResult>>,
     rdp_handles: Vec<(String, RdpSessionHandle)>,
     window_hidden: bool,
+    pub migration_in_progress: bool,
+    pub exit_prompt: Option<ExitPromptState>,
     titlebar_drag_pending: bool,
     _subscriptions: Vec<Subscription>,
     _refresh: Task<()>,
@@ -327,23 +341,26 @@ fn import_confirmation_description(
     import_confirmation_description_for_lang(source, import, Lang::En)
 }
 
-enum PersistOutcome {
+pub(crate) enum PersistOutcome {
     Saved,
     Conflict(String),
     Failed(String),
 }
 
-/// 持久化工作区数据；检测到并发写入冲突时保留待保存快照并返回冲突提示。
-fn persist_workspace_for_lang(
+#[allow(clippy::too_many_arguments)]
+fn persist_workspace_with_credential_for_lang(
     store: &mut Store,
     data: &WorkspaceData,
+    credential: CredentialAction<'_>,
     base_data: &mut WorkspaceData,
     conflict_pending: &mut Option<WorkspaceData>,
+    conflict_pending_credential: &mut Option<OwnedCredentialAction>,
     stale_after_failed_merge: bool,
     lang: Lang,
 ) -> PersistOutcome {
     if stale_after_failed_merge {
         *conflict_pending = Some(data.clone());
+        *conflict_pending_credential = OwnedCredentialAction::from_action(credential);
         return PersistOutcome::Conflict(match lang {
             Lang::Zh => {
                 "保存冲突：磁盘工作区已发生变化且上次自动合并失败。请选择“从磁盘重新加载”或“合并并保存”。"
@@ -355,15 +372,17 @@ fn persist_workspace_for_lang(
             }
         });
     }
-    match store.save(data) {
+    match store.save_workspace_with_credential_action(data, credential.clone()) {
         Ok(()) => {
             *base_data = data.clone();
             *conflict_pending = None;
+            *conflict_pending_credential = None;
             PersistOutcome::Saved
         }
         Err(error) => {
             if workspace_store::is_save_conflict(&error) {
                 *conflict_pending = Some(data.clone());
+                *conflict_pending_credential = OwnedCredentialAction::from_action(credential);
                 PersistOutcome::Conflict(match lang {
                     Lang::Zh => format!(
                         "保存冲突：{error:#}。待保存修改已保留，请选择“从磁盘重新加载”或“合并并保存”。"
@@ -373,13 +392,36 @@ fn persist_workspace_for_lang(
                     ),
                 })
             } else {
+                let detail = crate::hosts::format_vault_error(lang, &error);
                 PersistOutcome::Failed(match lang {
-                    Lang::Zh => format!("保存失败：{error:#}"),
-                    Lang::En => format!("Could not save: {error:#}"),
+                    Lang::Zh => format!("保存失败：{detail}"),
+                    Lang::En => format!("Could not save: {detail}"),
                 })
             }
         }
     }
+}
+
+/// 持久化工作区数据；检测到并发写入冲突时保留待保存快照并返回冲突提示。
+fn persist_workspace_for_lang(
+    store: &mut Store,
+    data: &WorkspaceData,
+    base_data: &mut WorkspaceData,
+    conflict_pending: &mut Option<WorkspaceData>,
+    stale_after_failed_merge: bool,
+    lang: Lang,
+) -> PersistOutcome {
+    let mut ignored_cred = None;
+    persist_workspace_with_credential_for_lang(
+        store,
+        data,
+        CredentialAction::None,
+        base_data,
+        conflict_pending,
+        &mut ignored_cred,
+        stale_after_failed_merge,
+        lang,
+    )
 }
 
 #[allow(dead_code)]
@@ -407,27 +449,66 @@ enum MergeOutcome {
     Failed(String),
 }
 
+fn resolved_merged_credential_action<'a>(
+    merged: &WorkspaceData,
+    pending_cred: Option<&'a OwnedCredentialAction>,
+) -> CredentialAction<'a> {
+    match pending_cred {
+        None => CredentialAction::None,
+        Some(OwnedCredentialAction::Save { host_id, password }) => {
+            if merged
+                .hosts
+                .iter()
+                .any(|host| host.id == *host_id && host.has_saved_password)
+            {
+                CredentialAction::Save {
+                    host_id,
+                    password: password.as_str(),
+                }
+            } else {
+                CredentialAction::None
+            }
+        }
+        Some(OwnedCredentialAction::Delete { host_id }) => {
+            if merged
+                .hosts
+                .iter()
+                .any(|host| host.id == *host_id && host.has_saved_password)
+            {
+                CredentialAction::None
+            } else {
+                CredentialAction::Delete { host_id }
+            }
+        }
+    }
+}
+
 /// 执行工作区三方合并并保存；若自动合并冲突则保留 `conflict_pending` 以便用户改用磁盘版本或重试。
-fn merge_and_save_workspace_for_lang(
+#[allow(clippy::too_many_arguments)]
+fn merge_and_save_workspace_with_credential_for_lang(
     store: &mut Store,
     db_path: Option<&Path>,
     data: &mut WorkspaceData,
     base_data: &mut WorkspaceData,
     conflict_pending: &mut Option<WorkspaceData>,
+    conflict_pending_credential: &mut Option<OwnedCredentialAction>,
     stale_after_failed_merge: &mut bool,
     lang: Lang,
 ) -> MergeOutcome {
     let Some(pending) = conflict_pending.take() else {
+        *conflict_pending_credential = None;
         return MergeOutcome::Failed(match lang {
             Lang::Zh => "没有待合并的冲突变更。".into(),
             Lang::En => "No pending conflict to merge.".into(),
         });
     };
+    let pending_cred = conflict_pending_credential.take();
     let peeked_remote = match db_path.filter(|path| path.is_file()) {
         Some(path) => match Store::open(path).and_then(|s| s.load()) {
             Ok(remote) => Some(remote),
             Err(error) => {
                 *conflict_pending = Some(pending);
+                *conflict_pending_credential = pending_cred;
                 return MergeOutcome::Failed(match lang {
                     Lang::Zh => format!("无法从磁盘加载工作区：{error:#}"),
                     Lang::En => format!("Could not load workspace from disk: {error:#}"),
@@ -440,6 +521,7 @@ fn merge_and_save_workspace_for_lang(
         && let Err(error) = workspace_store::merge_workspace(base_data, &pending, remote)
     {
         *conflict_pending = Some(pending);
+        *conflict_pending_credential = pending_cred;
         return MergeOutcome::MergeConflict(match lang {
             Lang::Zh => {
                 format!("无法自动合并冲突：{error:#}。请点击“从磁盘重新加载”以放弃本地未保存更改。")
@@ -453,6 +535,7 @@ fn merge_and_save_workspace_for_lang(
         Ok(remote) => remote,
         Err(error) => {
             *conflict_pending = Some(pending);
+            *conflict_pending_credential = pending_cred;
             return MergeOutcome::Failed(match lang {
                 Lang::Zh => format!("无法从磁盘加载工作区：{error:#}"),
                 Lang::En => format!("Could not load workspace from disk: {error:#}"),
@@ -463,6 +546,7 @@ fn merge_and_save_workspace_for_lang(
         Ok(merged) => merged,
         Err(error) => {
             *conflict_pending = Some(pending);
+            *conflict_pending_credential = pending_cred;
             *stale_after_failed_merge = true;
             return MergeOutcome::MergeConflict(match lang {
                 Lang::Zh => format!(
@@ -475,10 +559,12 @@ fn merge_and_save_workspace_for_lang(
         }
     };
     let previous = std::mem::replace(data, merged);
-    match store.save(data) {
+    let cred_action = resolved_merged_credential_action(data, pending_cred.as_ref());
+    match store.save_workspace_with_credential_action(data, cred_action) {
         Ok(()) => {
             *base_data = data.clone();
             *conflict_pending = None;
+            *conflict_pending_credential = None;
             *stale_after_failed_merge = false;
             MergeOutcome::Merged
         }
@@ -486,6 +572,7 @@ fn merge_and_save_workspace_for_lang(
             *data = previous;
             if workspace_store::is_save_conflict(&error) {
                 *conflict_pending = Some(pending);
+                *conflict_pending_credential = pending_cred;
                 MergeOutcome::SaveConflict(match lang {
                     Lang::Zh => format!(
                         "合并保存时工作区再次发生变化：{error:#}。请重试“合并并保存”或选择“从磁盘重新加载”。"
@@ -496,13 +583,38 @@ fn merge_and_save_workspace_for_lang(
                 })
             } else {
                 *conflict_pending = Some(pending);
+                *conflict_pending_credential = pending_cred;
+                let detail = crate::hosts::format_vault_error(lang, &error);
                 MergeOutcome::Failed(match lang {
-                    Lang::Zh => format!("保存合并后的工作区失败：{error:#}"),
-                    Lang::En => format!("Could not save merged workspace: {error:#}"),
+                    Lang::Zh => format!("保存合并后的工作区失败：{detail}"),
+                    Lang::En => format!("Could not save merged workspace: {detail}"),
                 })
             }
         }
     }
+}
+
+#[allow(dead_code)]
+fn merge_and_save_workspace_for_lang(
+    store: &mut Store,
+    db_path: Option<&Path>,
+    data: &mut WorkspaceData,
+    base_data: &mut WorkspaceData,
+    conflict_pending: &mut Option<WorkspaceData>,
+    stale_after_failed_merge: &mut bool,
+    lang: Lang,
+) -> MergeOutcome {
+    let mut ignored_cred = None;
+    merge_and_save_workspace_with_credential_for_lang(
+        store,
+        db_path,
+        data,
+        base_data,
+        conflict_pending,
+        &mut ignored_cred,
+        stale_after_failed_merge,
+        lang,
+    )
 }
 
 #[allow(dead_code)]
@@ -784,6 +896,7 @@ impl Workspace {
             data,
             base_data,
             conflict_pending: None,
+            conflict_pending_credential: None,
             stale_after_failed_merge: false,
             data_dir,
             page: Page::Hosts,
@@ -827,6 +940,8 @@ impl Workspace {
             drop_upload_rx: Vec::new(),
             rdp_handles: Vec::new(),
             window_hidden: false,
+            migration_in_progress: false,
+            exit_prompt: None,
             titlebar_drag_pending: false,
             _subscriptions: vec![cmd_sub, new_group_sub],
             _refresh: refresh,
@@ -848,7 +963,15 @@ impl Workspace {
         }
     }
 
+    pub fn set_exit_prompt(&mut self, prompt: Option<ExitPromptState>, cx: &mut Context<Self>) {
+        if self.exit_prompt != prompt {
+            self.exit_prompt = prompt;
+            cx.notify();
+        }
+    }
+
     pub fn shutdown_cleanup(&mut self, cx: &mut Context<Self>) {
+        self.assistant.cancel_all();
         for tab in &self.sessions {
             tab.terminal.update(cx, |view, _| {
                 if view.is_recording() {
@@ -1072,28 +1195,56 @@ impl Workspace {
         }
     }
 
-    pub fn persist(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn persist_with_credential(
+        &mut self,
+        credential: CredentialAction<'_>,
+        cx: &mut Context<Self>,
+    ) -> PersistOutcome {
         let lang = self.lang();
-        match persist_workspace_for_lang(
+        if self.migration_in_progress
+            || cx
+                .try_global::<AppShellController>()
+                .is_some_and(|ctrl| ctrl.is_migration_in_progress())
+        {
+            let notice: String = match lang {
+                Lang::Zh => "数据目录正在迁移中，迁移完成前暂禁修改配置。".into(),
+                Lang::En => {
+                    "Data directory migration is in progress; workspace writes are temporarily paused."
+                        .into()
+                }
+            };
+            self.message(notice.clone(), true, cx);
+            return PersistOutcome::Failed(notice);
+        }
+        let outcome = persist_workspace_with_credential_for_lang(
             &mut self.store,
             &self.data,
+            credential,
             &mut self.base_data,
             &mut self.conflict_pending,
+            &mut self.conflict_pending_credential,
             self.stale_after_failed_merge,
             lang,
-        ) {
+        );
+        match &outcome {
             PersistOutcome::Saved => {
                 if let Some(ctrl) = cx.try_global::<AppShellController>() {
                     ctrl.set_tray_keep_alive(self.data.preferences.tray_keep_alive);
                 }
                 cx.notify();
-                true
             }
             PersistOutcome::Conflict(notice) | PersistOutcome::Failed(notice) => {
-                self.message(notice, true, cx);
-                false
+                self.message(notice.clone(), true, cx);
             }
         }
+        outcome
+    }
+
+    pub fn persist(&mut self, cx: &mut Context<Self>) -> bool {
+        matches!(
+            self.persist_with_credential(CredentialAction::None, cx),
+            PersistOutcome::Saved
+        )
     }
 
     fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1103,6 +1254,7 @@ impl Workspace {
                 self.data = loaded.clone();
                 self.base_data = loaded;
                 self.conflict_pending = None;
+                self.conflict_pending_credential = None;
                 self.stale_after_failed_merge = false;
                 self.sync_settings_inputs(window, cx);
                 self.sync_sftp_host_config();
@@ -1135,12 +1287,13 @@ impl Workspace {
     fn merge_and_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.lang();
         let db_path = self.data_dir.join("workspace.db");
-        match merge_and_save_workspace_for_lang(
+        match merge_and_save_workspace_with_credential_for_lang(
             &mut self.store,
             Some(&db_path),
             &mut self.data,
             &mut self.base_data,
             &mut self.conflict_pending,
+            &mut self.conflict_pending_credential,
             &mut self.stale_after_failed_merge,
             lang,
         ) {
@@ -1262,11 +1415,75 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn migration_activity_snapshot(
+        &self,
+        cx: &App,
+    ) -> crate::migration::WindowActivitySnapshot {
+        let active_recordings = self
+            .sessions
+            .iter()
+            .filter(|tab| tab.terminal.read(cx).is_recording())
+            .count();
+        let active_sftp_transfers = self.files.active_transfer_count() + self.drop_upload_rx.len();
+        let active_ai_tasks = self.assistant.active_task_count();
+        let dirty_remote_editors = usize::from(
+            self.files
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.is_dirty(cx)),
+        );
+        crate::migration::WindowActivitySnapshot {
+            active_recordings,
+            active_sftp_transfers,
+            active_ai_tasks,
+            dirty_remote_editors,
+        }
+    }
+
+    pub(crate) fn set_migration_in_progress(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.migration_in_progress = active;
+        cx.notify();
+    }
+
+    fn current_migration_activity(&self, cx: &App) -> crate::migration::MigrationActivityReport {
+        if let Some(ctrl) = cx.try_global::<AppShellController>() {
+            ctrl.collect_migration_activity(cx)
+        } else {
+            let mut report = crate::migration::MigrationActivityReport::default();
+            report.record_window(self.migration_activity_snapshot(cx));
+            report
+        }
+    }
+
     fn request_data_dir_migration(&mut self, target_dir: PathBuf, cx: &mut Context<Self>) {
         let lang = self.lang();
+        if self.migration_in_progress
+            || cx
+                .try_global::<AppShellController>()
+                .is_some_and(|ctrl| ctrl.is_migration_in_progress())
+        {
+            self.message(
+                match lang {
+                    Lang::Zh => "数据目录正在后台执行迁移，请等待当前迁移完成。",
+                    Lang::En => {
+                        "A data directory migration is already in progress. Wait for it to finish."
+                    }
+                },
+                true,
+                cx,
+            );
+            return;
+        }
+        let activity = self.current_migration_activity(cx);
+        if activity.has_blockers() {
+            self.confirmation = None;
+            self.message(activity.format_blocker_message(lang), true, cx);
+            return;
+        }
         match crate::validate_data_dir_target(&self.data_dir, &target_dir) {
             Ok(normalized) => {
-                let target_has_existing_db = normalized.join("workspace.db").exists();
+                let target_has_existing_db = crate::migration::inspect_target_dir(&normalized)
+                    == crate::migration::TargetWorkspaceState::ExistingWorkspace;
                 self.confirmation = Some(Confirmation::MigrateDataDir {
                     target_dir: normalized,
                     target_has_existing_db,
@@ -1319,126 +1536,234 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let lang = self.lang();
-        let old_dir = self.data_dir.clone();
-        let migrated = match crate::migrate_workspace_data_dir(&self.store, &old_dir, &target_dir) {
-            Ok(migrated) => migrated,
-            Err(error) => {
-                self.message(
-                    match lang {
-                        Lang::Zh => format!("迁移数据存储目录失败：{error:#}"),
-                        Lang::En => format!("Data directory migration failed: {error:#}"),
-                    },
-                    true,
-                    cx,
-                );
+        let ctrl = cx.try_global::<AppShellController>().cloned();
+        let guard = if let Some(ctrl_ref) = ctrl.as_ref() {
+            match ctrl_ref.try_begin_migration(lang, cx) {
+                Ok(guard) => Some(guard),
+                Err(msg) => {
+                    self.message(msg, true, cx);
+                    return;
+                }
+            }
+        } else {
+            let activity = self.current_migration_activity(cx);
+            if activity.has_blockers() {
+                self.message(activity.format_blocker_message(lang), true, cx);
                 return;
             }
+            None
         };
 
-        let new_store = match Store::open(target_dir.join("workspace.db")) {
-            Ok(store) => store,
-            Err(error) => {
-                self.message(
-                    match lang {
-                        Lang::Zh => format!("打开新目录工作区数据库失败：{error:#}"),
-                        Lang::En => {
-                            format!("Could not open migrated workspace database: {error:#}")
-                        }
-                    },
-                    true,
-                    cx,
-                );
-                return;
-            }
-        };
-        let mut new_data = match new_store.load() {
-            Ok(data) => data,
-            Err(error) => {
-                self.message(
-                    match lang {
-                        Lang::Zh => format!("加载新目录工作区数据失败：{error:#}"),
-                        Lang::En => format!("Could not load migrated workspace data: {error:#}"),
-                    },
-                    true,
-                    cx,
-                );
-                return;
-            }
-        };
-        if new_data.groups.is_empty() {
-            new_data.groups.push("Personal".into());
-        }
-        let new_audit = new_store.audit_events(200).unwrap_or_default();
-
-        if let Err(error) = crate::save_configured_data_dir(&target_dir) {
-            self.message(
-                match lang {
-                    Lang::Zh => format!("保存新数据目录配置失败：{error:#}"),
-                    Lang::En => format!("Could not persist data directory setting: {error:#}"),
-                },
-                true,
-                cx,
-            );
-            return;
-        }
-
-        self.store = new_store;
-        self.data_dir = target_dir.clone();
-        self.data = new_data.clone();
-        self.base_data = new_data;
-        self.conflict_pending = None;
-        self.stale_after_failed_merge = false;
-        self.audit = new_audit;
-        self.host_editor = None;
-        self.library_editor = None;
-        self.sync_settings_inputs(window, cx);
-        let log_placeholder = self.data_dir.join("logs").to_string_lossy().into_owned();
-        self.setting_log_dir.update(cx, |state, cx| {
-            state.set_placeholder(log_placeholder, window, cx);
-        });
-        self.sync_sftp_host_config();
-        self.apply_wallpaper_theme_state();
-        theme::apply_theme(self.data.preferences.theme_mode, Some(window), cx);
-        self.scan_ai_clis(cx);
-
-        let detail = format!("{} -> {}", old_dir.display(), target_dir.display());
-        self.record(
-            None,
-            "workspace.migrate_dir",
-            &detail,
-            if migrated { "migrated" } else { "switched" },
+        self.migration_in_progress = true;
+        self.message(
+            match lang {
+                Lang::Zh => "正在后台迁移数据目录，请等待校验完成（迁移期间暂禁修改配置）...",
+                Lang::En => {
+                    "Migrating data directory in background; writes are paused until verification completes..."
+                }
+            },
+            false,
+            cx,
         );
 
+        let old_dir = self.data_dir.clone();
+        let source_db = old_dir.join("workspace.db");
         let source_handle = window.window_handle();
-        let sync_dir = target_dir.clone();
-        cx.defer(move |cx| {
-            if let Some(ctrl) = cx.try_global::<AppShellController>().cloned() {
-                ctrl.update_data_dir(sync_dir, source_handle, cx);
-            }
-        });
+        let ctrl_for_task = ctrl.clone();
 
-        let mut notice = match (lang, migrated) {
-            (Lang::Zh, true) => format!(
-                "已自动迁移数据并切换至新目录：{}（原目录数据已安全保留作为备份）。",
-                target_dir.display()
-            ),
-            (Lang::Zh, false) => {
-                format!("已切换至目标目录中的现有工作区：{}。", target_dir.display())
-            }
-            (Lang::En, true) => format!(
-                "Workspace data migrated and switched to {} (original folder preserved as backup).",
-                target_dir.display()
-            ),
-            (Lang::En, false) => format!(
-                "Switched to existing workspace in {}.",
-                target_dir.display()
-            ),
-        };
-        if crate::data_dir_env_override_active() {
-            notice.push(' ');
-            notice.push_str(tr(lang, "settings.data_dir_env_notice"));
-        }
-        self.message(notice, false, cx);
+        cx.spawn(async move |this, cx| {
+            let old_dir_bg = old_dir.clone();
+            let target_dir_bg = target_dir.clone();
+            let migration_result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::migration::migrate_workspace_data_dir_from_db_path(
+                        &source_db,
+                        &old_dir_bg,
+                        &target_dir_bg,
+                    )
+                })
+                .await;
+
+            let mut guard = guard;
+            let _ = cx.update(|cx| {
+                let release_lock = |guard: &mut Option<crate::migration::MigrationWriteGuard>,
+                                    switched: Option<(PathBuf, AnyWindowHandle)>,
+                                    cx: &mut App| {
+                    if let (Some(ctrl_ref), Some(g)) = (ctrl_for_task.as_ref(), guard.take()) {
+                        ctrl_ref.finish_migration(g, switched, cx);
+                    }
+                };
+
+                let migrated = match migration_result {
+                    Ok(outcome) => {
+                        matches!(outcome, crate::migration::MigrationOutcome::Migrated)
+                    }
+                    Err(error) => {
+                        release_lock(&mut guard, None, cx);
+                        let _ = this.update(cx, |this, cx| {
+                            let lang = this.lang();
+                            this.migration_in_progress = false;
+                            this.message(
+                                match lang {
+                                    Lang::Zh => format!("迁移数据存储目录失败：{error:#}"),
+                                    Lang::En => {
+                                        format!("Data directory migration failed: {error:#}")
+                                    }
+                                },
+                                true,
+                                cx,
+                            );
+                        });
+                        return;
+                    }
+                };
+
+                let new_store = match Store::open(target_dir.join("workspace.db")) {
+                    Ok(store) => store,
+                    Err(error) => {
+                        release_lock(&mut guard, None, cx);
+                        let _ = this.update(cx, |this, cx| {
+                            let lang = this.lang();
+                            this.migration_in_progress = false;
+                            this.message(
+                                match lang {
+                                    Lang::Zh => format!("打开新目录工作区数据库失败：{error:#}"),
+                                    Lang::En => {
+                                        format!(
+                                            "Could not open migrated workspace database: {error:#}"
+                                        )
+                                    }
+                                },
+                                true,
+                                cx,
+                            );
+                        });
+                        return;
+                    }
+                };
+                let mut new_data = match new_store.load() {
+                    Ok(data) => data,
+                    Err(error) => {
+                        release_lock(&mut guard, None, cx);
+                        let _ = this.update(cx, |this, cx| {
+                            let lang = this.lang();
+                            this.migration_in_progress = false;
+                            this.message(
+                                match lang {
+                                    Lang::Zh => format!("加载新目录工作区数据失败：{error:#}"),
+                                    Lang::En => {
+                                        format!(
+                                            "Could not load migrated workspace data: {error:#}"
+                                        )
+                                    }
+                                },
+                                true,
+                                cx,
+                            );
+                        });
+                        return;
+                    }
+                };
+                if new_data.groups.is_empty() {
+                    new_data.groups.push("Personal".into());
+                }
+                let new_audit = new_store.audit_events(200).unwrap_or_default();
+
+                if let Err(error) = crate::save_configured_data_dir(&target_dir) {
+                    release_lock(&mut guard, None, cx);
+                    let _ = this.update(cx, |this, cx| {
+                        let lang = this.lang();
+                        this.migration_in_progress = false;
+                        this.message(
+                            match lang {
+                                Lang::Zh => format!("保存新数据目录配置失败：{error:#}"),
+                                Lang::En => {
+                                    format!("Could not persist data directory setting: {error:#}")
+                                }
+                            },
+                            true,
+                            cx,
+                        );
+                    });
+                    return;
+                }
+
+                let theme_mode = new_data.preferences.theme_mode;
+                let _ = this.update(cx, |this, cx| {
+                    this.store = new_store;
+                    this.data_dir = target_dir.clone();
+                    this.data = new_data.clone();
+                    this.base_data = new_data;
+                    this.conflict_pending = None;
+                    this.conflict_pending_credential = None;
+                    this.stale_after_failed_merge = false;
+                    this.audit = new_audit;
+                    this.host_editor = None;
+                    this.library_editor = None;
+                    this.sync_sftp_host_config();
+                    this.apply_wallpaper_theme_state();
+                    this.scan_ai_clis(cx);
+                });
+
+                let _ = source_handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.sync_settings_inputs(window, cx);
+                        let log_placeholder =
+                            this.data_dir.join("logs").to_string_lossy().into_owned();
+                        this.setting_log_dir.update(cx, |state, cx| {
+                            state.set_placeholder(log_placeholder, window, cx);
+                        });
+                        theme::apply_theme(theme_mode, Some(window), cx);
+                    });
+                });
+
+                release_lock(
+                    &mut guard,
+                    Some((target_dir.clone(), source_handle)),
+                    cx,
+                );
+
+                let _ = this.update(cx, |this, cx| {
+                    let lang = this.lang();
+                    this.migration_in_progress = false;
+                    let detail = format!("{} -> {}", old_dir.display(), target_dir.display());
+                    this.record(
+                        None,
+                        "workspace.migrate_dir",
+                        &detail,
+                        if migrated { "migrated" } else { "switched" },
+                    );
+
+                    let mut notice = match (lang, migrated) {
+                        (Lang::Zh, true) => format!(
+                            "已自动迁移数据并切换至新目录：{}（原目录数据已安全保留作为备份）。",
+                            target_dir.display()
+                        ),
+                        (Lang::Zh, false) => {
+                            format!(
+                                "已切换至目标目录中的现有工作区：{}。",
+                                target_dir.display()
+                            )
+                        }
+                        (Lang::En, true) => format!(
+                            "Workspace data migrated and switched to {} (original folder preserved as backup).",
+                            target_dir.display()
+                        ),
+                        (Lang::En, false) => format!(
+                            "Switched to existing workspace in {}.",
+                            target_dir.display()
+                        ),
+                    };
+                    if crate::data_dir_env_override_active() {
+                        notice.push(' ');
+                        notice.push_str(tr(lang, "settings.data_dir_env_notice"));
+                    }
+                    this.message(notice, false, cx);
+                });
+            });
+        })
+        .detach();
     }
 
     /// 供其他已打开窗口响应数据目录切换事件，刷新存储连接与内存快照。
@@ -1455,6 +1780,7 @@ impl Workspace {
             self.data = loaded.clone();
             self.base_data = loaded;
             self.conflict_pending = None;
+            self.conflict_pending_credential = None;
             self.stale_after_failed_merge = false;
             self.audit = new_audit;
             self.sync_sftp_host_config();
@@ -1464,6 +1790,11 @@ impl Workspace {
 
     pub fn record(&mut self, host: Option<String>, action: &str, detail: &str, outcome: &str) {
         let event = AuditEvent::new(host, action, qoder_ai::redact_context(detail), outcome);
+        if self.migration_in_progress {
+            self.audit.insert(0, event);
+            self.audit.truncate(200);
+            return;
+        }
         if let Err(error) = self.store.append_audit(&event) {
             let lang = self.lang();
             self.notice = match lang {
@@ -1742,20 +2073,39 @@ impl Workspace {
                 Ok(PendingConnectResult::Rdp { host, result }) => match result {
                     Ok(handle) => {
                         let pid = handle.pid();
+                        let preserved_external = handle.preserved_external_credential();
                         let label = host.label.clone();
+                        let address = host.address.clone();
                         let host_id = host.id.clone();
                         self.rdp_handles.push((host_id.clone(), handle));
                         self.record(
                             Some(host_id),
                             "rdp.launch",
                             &format!("{label} ({}:{})", host.address, host.port),
-                            &format!("mstsc pid={pid}"),
+                            if preserved_external {
+                                "mstsc started; preserved existing Windows credential (interactive login)"
+                            } else {
+                                "mstsc started"
+                            },
                         );
                         self.message(
-                            match lang {
-                                Lang::Zh => format!("已启动 {label} 的 RDP 远程桌面 (PID {pid})。"),
-                                Lang::En => {
-                                    format!("Launched RDP desktop for {label} (PID {pid}).")
+                            if preserved_external {
+                                match lang {
+                                    Lang::Zh => format!(
+                                        "检测到 Windows 凭据管理器已存在 {address} 的非 NebulaTerm 条目，已保留原凭据未覆盖，mstsc 将弹窗交互登录 (PID {pid})。"
+                                    ),
+                                    Lang::En => format!(
+                                        "Preserved existing non-NebulaTerm Windows credential for {address}; mstsc will prompt interactively (PID {pid})."
+                                    ),
+                                }
+                            } else {
+                                match lang {
+                                    Lang::Zh => {
+                                        format!("已启动 {label} 的 RDP 远程桌面 (PID {pid})。")
+                                    }
+                                    Lang::En => {
+                                        format!("Launched RDP desktop for {label} (PID {pid}).")
+                                    }
                                 }
                             },
                             false,
@@ -2222,8 +2572,10 @@ impl Workspace {
                 let previous = self.data.clone();
                 self.data.hosts.retain(|host| host.id != id);
                 self.data.forwards.retain(|forward| forward.host_id != id);
-                if self.persist(cx) {
-                    self.cleanup_host_credentials(&id);
+                if matches!(
+                    self.persist_with_credential(CredentialAction::Delete { host_id: &id }, cx),
+                    PersistOutcome::Saved
+                ) {
                     self.host_editor = None;
                     self.sync_sftp_host_config();
                     self.record(
@@ -2923,7 +3275,7 @@ impl Workspace {
                                 compact_icon_button(
                                     "settings-rescan-clis",
                                     AppIcon::RefreshCw,
-                                    if self.assistant.scanning_clis {
+                                    if self.assistant.is_scanning() {
                                         tr(lang, "common.scanning").to_owned()
                                     } else {
                                         tr(lang, "common.refresh").to_owned()
@@ -3298,25 +3650,21 @@ impl Workspace {
                                             tr(lang, "updater.install").to_owned(),
                                         )
                                         .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                match updater::launch_verified_installer(
-                                                    &verified_dl,
-                                                ) {
-                                                    Ok(()) => {
-                                                        let controller = cx
-                                                            .global::<crate::AppShellController>()
-                                                            .clone();
-                                                        cx.spawn(async move |_, cx| {
-                                                            let _ = cx.update(|cx| {
-                                                                controller.quit_app(cx);
-                                                            });
-                                                        })
-                                                        .detach();
-                                                    }
-                                                    Err(err) => {
-                                                        this.message(format!("{err:#}"), true, cx);
-                                                    }
-                                                }
+                                            cx.listener(move |_, _, _, cx| {
+                                                let installer = verified_dl.clone();
+                                                let controller = cx
+                                                    .global::<crate::AppShellController>()
+                                                    .clone();
+                                                cx.spawn(async move |_, cx| {
+                                                    let _ = cx.update(|cx| {
+                                                        controller.request_app_exit(
+                                                            crate::exit_guard::ExitTrigger::UpdateInstall,
+                                                            Some(installer),
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                                .detach();
                                             }),
                                         ),
                                     )
@@ -3356,11 +3704,12 @@ impl Workspace {
                                     AppIcon::FolderOpen,
                                     tr(lang, "settings.change_data_dir").to_owned(),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
+                                .when(self.migration_in_progress, |b| b.opacity(0.5))
+                                .when(!self.migration_in_progress, |b| {
+                                    b.on_click(cx.listener(|this, _, window, cx| {
                                         this.choose_data_dir_for_migration(window, cx);
-                                    },
-                                )),
+                                    }))
+                                }),
                             )
                             .child(
                                 icon_button(
@@ -3386,15 +3735,36 @@ impl Workspace {
                                         AppIcon::RefreshCw,
                                         tr(lang, "settings.reset_data_dir").to_owned(),
                                     )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
+                                    .when(self.migration_in_progress, |b| b.opacity(0.5))
+                                    .when(!self.migration_in_progress, |b| {
+                                        b.on_click(cx.listener(|this, _, _, cx| {
                                             let default_dir = crate::default_data_dir();
                                             this.request_data_dir_migration(default_dir, cx);
-                                        },
-                                    )),
+                                        }))
+                                    }),
                                 )
                             }),
                     )
+                    .when(self.migration_in_progress, |box_div| {
+                        box_div.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(theme::accent().opacity(0.12))
+                                .border_1()
+                                .border_color(theme::accent().opacity(0.35))
+                                .text_xs()
+                                .text_color(theme::accent())
+                                .child(icon(AppIcon::RefreshCw, 13.))
+                                .child(match lang {
+                                    Lang::Zh => "数据目录正在后台异步迁移与校验，完成前已跨窗口暂停配置写入。",
+                                    Lang::En => "Migrating and verifying data directory in background; workspace writes are paused across windows.",
+                                }),
+                        )
+                    })
                     .child(hint(tr(lang, "settings.data_dir_migrate_hint").to_owned()))
                     .child(hint(tr(lang, "settings.data_dir_hint").to_owned()))
                     .when(env_data_dir_override, |box_div| {
@@ -4200,6 +4570,12 @@ impl Workspace {
                                 WindowControlArea::Close => {
                                     if let Some(hwnd) = crate::window_hwnd(window) {
                                         crate::tray::request_close_window(hwnd);
+                                    } else if let Some(ctrl) =
+                                        cx.try_global::<crate::AppShellController>().cloned()
+                                    {
+                                        if ctrl.should_close_window_from_ui(window, cx) {
+                                            window.remove_window();
+                                        }
                                     } else {
                                         window.remove_window();
                                     }
@@ -4210,7 +4586,17 @@ impl Workspace {
                             match area {
                                 WindowControlArea::Min => window.minimize_window(),
                                 WindowControlArea::Max => window.zoom_window(),
-                                WindowControlArea::Close => window.remove_window(),
+                                WindowControlArea::Close => {
+                                    if let Some(ctrl) =
+                                        cx.try_global::<crate::AppShellController>().cloned()
+                                    {
+                                        if ctrl.should_close_window_from_ui(window, cx) {
+                                            window.remove_window();
+                                        }
+                                    } else {
+                                        window.remove_window();
+                                    }
+                                }
                                 WindowControlArea::Drag => {}
                             }
                         }
@@ -5160,6 +5546,200 @@ impl Render for Workspace {
             .when_some(self.confirmation.clone(), |body, action| {
                 body.child(self.render_confirmation(&action, cx))
             })
+            .when_some(self.exit_prompt.clone(), |body, prompt| {
+                body.child(self.render_exit_prompt(&prompt, cx))
+            })
+    }
+}
+
+impl Workspace {
+    fn render_exit_prompt(
+        &self,
+        prompt: &ExitPromptState,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let lang = self.lang();
+        let title = match (lang, prompt.is_single_window, prompt.is_update_install) {
+            (Lang::Zh, true, _) => "关闭前存在未保存的远程文件编辑",
+            (Lang::En, true, _) => "Unsaved Remote File Changes",
+            (Lang::Zh, false, true) => "安装更新并退出前存在未保存编辑",
+            (Lang::En, false, true) => "Save Before Installing Update",
+            (Lang::Zh, false, false) => "退出前存在未保存的远程文件编辑",
+            (Lang::En, false, false) => "Save Remote Edits Before Exiting",
+        };
+        let description = match lang {
+            Lang::Zh => {
+                if prompt.dirty_count > 1 {
+                    format!(
+                        "共有 {} 个窗口存在未保存的远程文件修改。\n当前窗口：{} · {}（{}）\n\n选择“保存并退出”将依次保存所有未保存文件；任一保存失败将中止退出并保留编辑现场。",
+                        prompt.dirty_count, prompt.file_name, prompt.host_label, prompt.remote_path
+                    )
+                } else if !prompt.file_name.is_empty() {
+                    format!(
+                        "远程文件 {}（{} · {}）尚有未保存修改。\n\n选择“保存并继续”将先写回远端服务器；若保存失败将中止关闭/退出。",
+                        prompt.file_name, prompt.host_label, prompt.remote_path
+                    )
+                } else {
+                    "检测到存在未保存的远程文件修改，正在保存...".into()
+                }
+            }
+            Lang::En => {
+                if prompt.dirty_count > 1 {
+                    format!(
+                        "{} windows have unsaved remote file edits.\nCurrent window: {} · {} ({})\n\nSaving will upload all pending edits before exiting; any save error aborts exit and keeps your edits.",
+                        prompt.dirty_count, prompt.file_name, prompt.host_label, prompt.remote_path
+                    )
+                } else if !prompt.file_name.is_empty() {
+                    format!(
+                        "Remote file {} ({} · {}) has unsaved changes.\n\nChoose Save to upload changes first; if saving fails, closing/exiting is aborted.",
+                        prompt.file_name, prompt.host_label, prompt.remote_path
+                    )
+                } else {
+                    "Saving unsaved remote file changes...".into()
+                }
+            }
+        };
+        let cancel_label = tr(lang, "common.cancel").to_owned();
+        let discard_label = match (lang, prompt.is_single_window, prompt.is_update_install) {
+            (Lang::Zh, true, _) => "放弃更改并关闭",
+            (Lang::En, true, _) => "Discard & Close",
+            (Lang::Zh, false, true) => "放弃更改并安装更新",
+            (Lang::En, false, true) => "Discard & Install Update",
+            (Lang::Zh, false, false) => "放弃更改并退出",
+            (Lang::En, false, false) => "Discard & Exit",
+        };
+        let save_label = if prompt.saving {
+            match lang {
+                Lang::Zh => "正在保存...",
+                Lang::En => "Saving...",
+            }
+        } else {
+            match (lang, prompt.is_single_window, prompt.is_update_install) {
+                (Lang::Zh, true, _) => "保存并关闭",
+                (Lang::En, true, _) => "Save & Close",
+                (Lang::Zh, false, true) => "保存并安装更新",
+                (Lang::En, false, true) => "Save & Install Update",
+                (Lang::Zh, false, false) => "保存并退出",
+                (Lang::En, false, false) => "Save & Exit",
+            }
+        };
+
+        div()
+            .id("exit-guard-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x000000b8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w(px(580.))
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .bg(theme::panel())
+                    .border_1()
+                    .border_color(theme::border())
+                    .rounded_xl()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .size(px(32.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_lg()
+                                    .bg(theme::amber_soft())
+                                    .text_color(theme::amber())
+                                    .child(icon(AppIcon::TriangleAlert, 16.)),
+                            )
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            ),
+                    )
+                    .child(div().text_sm().child(description))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2p5()
+                            .justify_end()
+                            .pt_2()
+                            .child(
+                                icon_button("exit-guard-cancel", AppIcon::Close, cancel_label)
+                                    .when(prompt.saving, |b| b.opacity(0.5))
+                                    .when(!prompt.saving, |b| {
+                                        b.on_click(cx.listener(|_, _, _, cx| {
+                                            if let Some(ctrl) =
+                                                cx.try_global::<crate::AppShellController>().cloned()
+                                            {
+                                                cx.defer(move |cx| {
+                                                    ctrl.resolve_exit_choice(
+                                                        crate::exit_guard::ExitChoice::Cancel,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        }))
+                                    }),
+                            )
+                            .child(
+                                compact_danger_button(
+                                    "exit-guard-discard",
+                                    AppIcon::Trash2,
+                                    discard_label.to_owned(),
+                                )
+                                .when(prompt.saving, |b| b.opacity(0.5))
+                                .when(!prompt.saving, |b| {
+                                    b.on_click(cx.listener(|_, _, _, cx| {
+                                        if let Some(ctrl) =
+                                            cx.try_global::<crate::AppShellController>().cloned()
+                                        {
+                                            cx.defer(move |cx| {
+                                                ctrl.resolve_exit_choice(
+                                                    crate::exit_guard::ExitChoice::DiscardAndProceed,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    }))
+                                }),
+                            )
+                            .child(
+                                primary_icon_button(
+                                    "exit-guard-save",
+                                    AppIcon::Save,
+                                    save_label.to_owned(),
+                                )
+                                .when(prompt.saving, |b| b.opacity(0.5))
+                                .when(!prompt.saving, |b| {
+                                    b.on_click(cx.listener(|_, _, _, cx| {
+                                        if let Some(ctrl) =
+                                            cx.try_global::<crate::AppShellController>().cloned()
+                                        {
+                                            cx.defer(move |cx| {
+                                                ctrl.resolve_exit_choice(
+                                                    crate::exit_guard::ExitChoice::SaveAndProceed,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    }))
+                                }),
+                            ),
+                    ),
+            )
     }
 }
 
@@ -5184,7 +5764,8 @@ mod tests {
         Confirmation, GroupInputResolution, MergeOutcome, NOTICE_AUTO_DISMISS_AFTER, Page,
         PersistOutcome, active_after_close, command_audit_detail, import_confirmation_description,
         import_confirmation_description_for_lang, is_terminal_visible, make_session_log_filename,
-        merge_and_save_workspace, persist_workspace, resolve_group_input,
+        merge_and_save_workspace, merge_and_save_workspace_with_credential_for_lang,
+        persist_workspace, persist_workspace_with_credential_for_lang, resolve_group_input,
         should_auto_dismiss_notice, validate_new_group_only, validate_settings_preferences,
     };
     use core_model::{AuditEvent, Host, Preferences, WorkspaceData, i18n::Lang};
@@ -5193,7 +5774,7 @@ mod tests {
         prelude::v1::test,
         time::{Duration, Instant},
     };
-    use workspace_store::{Store, WorkspaceImport};
+    use workspace_store::{CredentialAction, Store, WorkspaceImport};
 
     struct TempDb(PathBuf);
 
@@ -5559,6 +6140,124 @@ mod tests {
         assert_eq!(
             validate_new_group_only("测试环境", &existing, Lang::Zh),
             Ok("测试环境".into())
+        );
+    }
+
+    #[derive(Default)]
+    struct TestKeyProvider {
+        key: std::sync::Mutex<Option<workspace_store::MasterKey>>,
+    }
+
+    impl workspace_store::MasterKeyProvider for TestKeyProvider {
+        fn load_key(&self) -> anyhow::Result<workspace_store::KeyLookup> {
+            match self.key.lock().unwrap().as_ref() {
+                Some(k) => Ok(workspace_store::KeyLookup::Found(k.clone())),
+                None => Ok(workspace_store::KeyLookup::NotFound),
+            }
+        }
+
+        fn store_key(&self, key: &workspace_store::MasterKey) -> anyhow::Result<()> {
+            *self.key.lock().unwrap() = Some(key.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn r08_credential_conflict_preserves_disk_and_merges_atomically() {
+        let db = TempDb(
+            std::env::temp_dir().join(format!("qshell-r08-test-{}.db", core_model::new_id())),
+        );
+        let provider: std::sync::Arc<dyn workspace_store::MasterKeyProvider> =
+            std::sync::Arc::new(TestKeyProvider::default());
+        let mut store_a = Store::open(&db.0)
+            .unwrap()
+            .with_key_provider(std::sync::Arc::clone(&provider));
+        let mut store_b = Store::open(&db.0)
+            .unwrap()
+            .with_key_provider(std::sync::Arc::clone(&provider));
+
+        let mut data_a = store_a.load().unwrap();
+        let mut base_a = data_a.clone();
+        let mut pending_a = None;
+        let mut pending_cred_a = None;
+
+        let mut data_b = store_b.load().unwrap();
+        let mut base_b = data_b.clone();
+        let mut pending_b = None;
+        let mut pending_cred_b = None;
+        let mut stale_b = false;
+
+        let mut host_a = Host {
+            id: "host-a".into(),
+            label: "Host A".into(),
+            address: "10.0.0.1".into(),
+            has_saved_password: true,
+            ..Host::default()
+        };
+        data_a.hosts.push(host_a.clone());
+        assert!(matches!(
+            persist_workspace_with_credential_for_lang(
+                &mut store_a,
+                &data_a,
+                CredentialAction::Save {
+                    host_id: "host-a",
+                    password: "pw-a"
+                },
+                &mut base_a,
+                &mut pending_a,
+                &mut pending_cred_a,
+                false,
+                Lang::En,
+            ),
+            PersistOutcome::Saved
+        ));
+        assert_eq!(
+            store_a.load_host_password("host-a").unwrap(),
+            Some("pw-a".into())
+        );
+
+        // store_b 在旧 revision 上新增 host-b + 密码：必须冲突且不得写入 host_credentials。
+        let previous_b = data_b.clone();
+        host_a.id = "host-b".into();
+        host_a.label = "Host B".into();
+        host_a.address = "10.0.0.2".into();
+        data_b.hosts.push(host_a);
+        let outcome = persist_workspace_with_credential_for_lang(
+            &mut store_b,
+            &data_b,
+            CredentialAction::Save {
+                host_id: "host-b",
+                password: "pw-b",
+            },
+            &mut base_b,
+            &mut pending_b,
+            &mut pending_cred_b,
+            false,
+            Lang::En,
+        );
+        assert!(matches!(outcome, PersistOutcome::Conflict(_)));
+        data_b = previous_b;
+        assert!(!store_a.has_host_password("host-b").unwrap());
+        assert!(pending_cred_b.is_some());
+
+        // 通过三方合并解决冲突后，host-b 配置与密码应原子落盘。
+        let merge_result = merge_and_save_workspace_with_credential_for_lang(
+            &mut store_b,
+            Some(&db.0),
+            &mut data_b,
+            &mut base_b,
+            &mut pending_b,
+            &mut pending_cred_b,
+            &mut stale_b,
+            Lang::En,
+        );
+        assert!(matches!(merge_result, MergeOutcome::Merged));
+        assert!(pending_b.is_none());
+        assert!(pending_cred_b.is_none());
+        assert_eq!(store_a.load().unwrap().hosts.len(), 2);
+        assert_eq!(
+            store_a.load_host_password("host-b").unwrap(),
+            Some("pw-b".into())
         );
     }
 }

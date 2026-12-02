@@ -1,5 +1,5 @@
-use anyhow::{Context, Result, ensure};
-use core_model::{WorkspaceData, new_id, validate_key, validate_snippet};
+use anyhow::{Context, Result, bail, ensure};
+use core_model::{HostProtocol, WorkspaceData, new_id, validate_key, validate_snippet};
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -8,7 +8,7 @@ use std::{
 };
 
 pub const MAX_IMPORT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_RECORDS: usize = 10_000;
+pub(crate) const MAX_RECORDS: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImportCounts {
@@ -63,7 +63,7 @@ impl WorkspaceImport {
             records
         } else {
             WorkspaceData {
-                hosts: crate::import_ssh_config(text),
+                hosts: crate::try_import_ssh_config(text)?,
                 ..WorkspaceData::default()
             }
         };
@@ -97,7 +97,12 @@ impl WorkspaceImport {
             validate_key(&key.name, &key.private_key_path)
                 .context("Invalid imported key reference")?;
         }
-        let hosts = unique_ids(records.hosts.iter().map(|host| host.id.as_str()), "host")?;
+        let _hosts = unique_ids(records.hosts.iter().map(|host| host.id.as_str()), "host")?;
+        let host_protocols: HashMap<&str, HostProtocol> = records
+            .hosts
+            .iter()
+            .map(|host| (host.id.as_str(), host.protocol))
+            .collect();
         unique_ids(
             records.snippets.iter().map(|item| item.id.as_str()),
             "snippet",
@@ -112,10 +117,16 @@ impl WorkspaceImport {
                 .validate()
                 .context("Invalid imported forwarding definition")?;
             clean_text(&forward.name, "Forward name")?;
-            ensure!(
-                hosts.contains(forward.host_id.as_str()),
-                "Forwarding definition references a host missing from the import"
-            );
+            match host_protocols.get(forward.host_id.as_str()) {
+                None => bail!("Forwarding definition references a host missing from the import"),
+                Some(&protocol) if protocol != HostProtocol::Ssh => bail!(
+                    "Forwarding definition '{}' targets non-SSH host '{}' ({})",
+                    forward.name,
+                    forward.host_id,
+                    protocol.label()
+                ),
+                Some(_) => {}
+            }
         }
         let mut groups = HashSet::new();
         for group in &records.groups {
@@ -374,5 +385,19 @@ mod tests {
         assert_eq!(actual.groups, existing.groups);
         assert_eq!(actual.preferences, existing.preferences);
         Ok(())
+    }
+
+    #[test]
+    fn task23_import_rejects_forward_targeting_non_ssh_host() {
+        let mut ws = source();
+        ws.hosts[0].protocol = core_model::HostProtocol::Telnet;
+        ws.hosts[0].port = 23;
+        let json = serde_json::to_string(&ws).unwrap();
+        let err = WorkspaceImport::parse(&json)
+            .expect_err("Import containing a forward targeting a non-SSH host must fail");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("ssh"),
+            "unexpected error: {err:#}"
+        );
     }
 }

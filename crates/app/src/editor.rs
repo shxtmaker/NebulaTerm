@@ -38,6 +38,10 @@ impl RemoteFileEditor {
         !self.loading && self.content.read(cx).value().as_ref() != self.saved_content
     }
 
+    pub fn has_unsaved_or_saving(&self, cx: &App) -> bool {
+        self.is_dirty(cx) || self.saving
+    }
+
     pub fn line_count(&self, cx: &App) -> usize {
         let text = self.content.read(cx).value();
         if text.is_empty() {
@@ -299,16 +303,23 @@ impl Workspace {
         };
         cx.notify();
 
+        let ws_entity = cx.entity_id();
         let askpass = match self.host_askpass(&host) {
             Ok(secret) => secret,
             Err(error) => {
+                let err_msg = format!("{error:#}");
                 if let Some(editor) = &mut self.files.editor
                     && editor.request_id == request_id
                 {
                     editor.saving = false;
-                    editor.error = Some(format!("{error:#}"));
+                    editor.error = Some(err_msg.clone());
                     editor.status = tr(ui_lang, "files.editor_load_cred_failed").into();
                 }
+                cx.defer(move |cx| {
+                    if let Some(ctrl) = cx.try_global::<crate::AppShellController>().cloned() {
+                        ctrl.on_exit_editor_save_finished(ws_entity, Err(err_msg), cx);
+                    }
+                });
                 cx.notify();
                 return;
             }
@@ -333,9 +344,19 @@ impl Workspace {
                 })
                 .await;
 
-            let _ = this.update(cx, |this, cx| {
+            let save_outcome = match &result {
+                Ok(()) => Ok(()),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            let update_res = this.update(cx, |this, cx| {
                 let ui_lang = this.lang();
                 let Some(editor) = &mut this.files.editor else {
+                    let notify_outcome = save_outcome.clone();
+                    cx.defer(move |cx| {
+                        if let Some(ctrl) = cx.try_global::<crate::AppShellController>().cloned() {
+                            ctrl.on_exit_editor_save_finished(ws_entity, notify_outcome, cx);
+                        }
+                    });
                     return;
                 };
                 if editor.request_id != request_id {
@@ -364,10 +385,57 @@ impl Workspace {
                         this.record(Some(host_id), "sftp.edit_save", &remote_path, "failed");
                     }
                 }
+                let notify_outcome = save_outcome.clone();
+                cx.defer(move |cx| {
+                    if let Some(ctrl) = cx.try_global::<crate::AppShellController>().cloned() {
+                        ctrl.on_exit_editor_save_finished(ws_entity, notify_outcome, cx);
+                    }
+                });
                 cx.notify();
             });
+            if update_res.is_err() {
+                let _ = cx.update(|cx| {
+                    if let Some(ctrl) = cx.try_global::<crate::AppShellController>().cloned() {
+                        ctrl.on_exit_editor_save_finished(ws_entity, save_outcome, cx);
+                    }
+                });
+            }
         })
         .detach();
+    }
+
+    pub(crate) fn dirty_remote_editor_info(
+        &self,
+        window_id: u64,
+        was_hidden: bool,
+        cx: &App,
+    ) -> Option<crate::exit_guard::DirtyEditorRef> {
+        let editor = self.files.editor.as_ref()?;
+        if !editor.has_unsaved_or_saving(cx) {
+            return None;
+        }
+        Some(crate::exit_guard::DirtyEditorRef {
+            window_id,
+            was_hidden,
+            file_name: editor.file_name.clone(),
+            remote_path: editor.remote_path.clone(),
+            host_label: editor.host.label.clone(),
+        })
+    }
+
+    /// 触发或等待当前脏远程编辑器保存；返回 `true` 表示正在异步保存并将在完成后回调，返回 `false` 表示已无需保存。
+    pub(crate) fn trigger_exit_editor_save(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(editor) = &self.files.editor else {
+            return false;
+        };
+        if editor.saving {
+            return true;
+        }
+        if !editor.is_dirty(cx) {
+            return false;
+        }
+        self.save_remote_file_editor(cx);
+        true
     }
 
     pub fn request_close_remote_file_editor(&mut self, cx: &mut Context<Self>) {
@@ -383,10 +451,23 @@ impl Workspace {
     }
 
     pub fn force_close_remote_file_editor(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self.files.editor.take()
-            && let Some(cancel) = editor.cancel
-        {
-            cancel.store(true, Ordering::Release);
+        let ws_entity = cx.entity_id();
+        if let Some(editor) = self.files.editor.take() {
+            let was_saving = editor.saving;
+            if let Some(cancel) = editor.cancel {
+                cancel.store(true, Ordering::Release);
+            }
+            if was_saving {
+                cx.defer(move |cx| {
+                    if let Some(ctrl) = cx.try_global::<crate::AppShellController>().cloned() {
+                        ctrl.on_exit_editor_save_finished(
+                            ws_entity,
+                            Err("Remote file editor was closed before saving completed".into()),
+                            cx,
+                        );
+                    }
+                });
+            }
         }
         cx.notify();
     }

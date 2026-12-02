@@ -1,4 +1,9 @@
 //! Sole ownership of a spawned process tree: kill and reap never leak descendants.
+//!
+//! - On Windows, the leader is spawned suspended and attached to a kill-on-close Job Object.
+//! - On Unix, `pre_exec` calls `setsid()` so the leader and its descendants share a dedicated
+//!   process group (`pgid = child.id()`). POSIX boundary: if a descendant explicitly calls
+//!   `setsid()` or `setpgid()` to leave that process group, it detaches from `-pgid` cleanup.
 
 use anyhow::{Context, Result, ensure};
 use std::process::{Child, Command, ExitStatus};
@@ -7,24 +12,47 @@ use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(10);
 const KILL_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(unix)]
+const UNIX_TERM_GRACE: Duration = Duration::from_millis(150);
 
 pub struct TreeChild {
     child: Child,
     cleaned: bool,
     #[cfg(windows)]
     job: Option<windows_job::Job>,
+    #[cfg(unix)]
+    pgid: libc::pid_t,
 }
 
 impl TreeChild {
     /// Spawns with stdout/stderr/stdin exactly as configured by the caller.
-    /// On Windows the leader starts suspended inside a kill-on-close job, so
-    /// no descendant can escape ownership before the job assignment lands.
+    ///
+    /// - On Windows the leader starts suspended inside a kill-on-close job, so
+    ///   no descendant can escape ownership before the job assignment lands.
+    /// - On Unix `pre_exec` calls `setsid()` to place the leader in a dedicated
+    ///   session and process group (`pgid = child.id()`). Note the POSIX boundary:
+    ///   any descendant that explicitly calls `setsid()` or `setpgid()` leaves
+    ///   this group and is outside `-pgid` cleanup.
     pub fn spawn(command: &mut Command) -> Result<Self> {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             // CREATE_NO_WINDOW | CREATE_SUSPENDED
             command.creation_flags(0x0800_0000 | 0x0000_0004);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: pre_exec runs in the forked child right before exec; setsid()
+            // is async-signal-safe and isolates the child into its own session/process group.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
         }
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut child = command.spawn().context("Could not spawn owned process")?;
@@ -46,7 +74,23 @@ impl TreeChild {
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            let pgid = match libc::pid_t::try_from(child.id()) {
+                Ok(pgid) if pgid > 0 => pgid,
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!("Owned child PID {} exceeds valid pid_t range", child.id());
+                }
+            };
+            Ok(Self {
+                child,
+                cleaned: false,
+                pgid,
+            })
+        }
+        #[cfg(not(any(windows, unix)))]
         Ok(Self {
             child,
             cleaned: false,
@@ -113,6 +157,9 @@ impl TreeChild {
     }
 
     /// Idempotent. Terminates the whole owned tree and reaps the leader.
+    ///
+    /// On Unix, sends `SIGTERM` → brief grace wait → `SIGKILL` to `-pgid` regardless of
+    /// whether the leader has already exited, then reaps the leader if needed.
     pub fn kill_tree(&mut self) -> Result<()> {
         if self.cleaned {
             return Ok(());
@@ -123,12 +170,23 @@ impl TreeChild {
             .job
             .as_ref()
             .map_or(Ok(()), windows_job::Job::terminate);
+        #[cfg(unix)]
+        let mut tree = unix_group::terminate_group(self.pgid, UNIX_TERM_GRACE, &mut self.child);
+        #[cfg(unix)]
+        if running || self.child.try_wait()?.is_none() {
+            let reap =
+                wait_bounded(&mut self.child, KILL_TIMEOUT).context("Could not reap owned process");
+            if tree.is_ok() {
+                tree = reap.map(|_| ());
+            }
+        }
+        #[cfg(not(unix))]
         if running {
             let _ = self.child.kill();
             wait_bounded(&mut self.child, KILL_TIMEOUT).context("Could not reap owned process")?;
         }
         self.cleaned = true;
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         tree?;
         Ok(())
     }
@@ -151,6 +209,113 @@ fn wait_bounded(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
             "Process did not exit before cleanup deadline"
         );
         thread::sleep(POLL);
+    }
+}
+
+#[cfg(unix)]
+mod unix_group {
+    use super::{KILL_TIMEOUT, POLL};
+    use anyhow::{Context, Result, ensure};
+    use std::process::Child;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn send_group_signal(pgid: libc::pid_t, signal: libc::c_int) -> Result<bool> {
+        ensure!(pgid > 0, "Invalid owned process group ID {pgid}");
+        // SAFETY: pgid > 0, so `-pgid` targets our dedicated process group rather than
+        // special values `0` or `-1`.
+        let rc = unsafe { libc::kill(-pgid, signal) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(false);
+        }
+        Err(err).with_context(|| format!("Signal Unix process group -{pgid} with {signal}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_live_non_zombie_member(pgid: libc::pid_t) -> bool {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return true;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some(rest) = stat.rsplit_once(") ").map(|(_, rest)| rest) else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let Some(state) = fields.next() else {
+                continue;
+            };
+            let _ppid = fields.next();
+            let Some(proc_pgrp) = fields.next().and_then(|s| s.parse::<libc::pid_t>().ok()) else {
+                continue;
+            };
+            if proc_pgrp == pgid && !state.starts_with('Z') && !state.starts_with('X') {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn group_still_active(pgid: libc::pid_t) -> Result<bool> {
+        if !send_group_signal(pgid, 0)? {
+            return Ok(false);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Ok(has_live_non_zombie_member(pgid))
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(true)
+    }
+
+    pub(super) fn terminate_group(
+        pgid: libc::pid_t,
+        grace: Duration,
+        child: &mut Child,
+    ) -> Result<()> {
+        if !send_group_signal(pgid, libc::SIGTERM)? {
+            return Ok(());
+        }
+        let grace_deadline = Instant::now() + grace;
+        loop {
+            let _ = child.try_wait();
+            if !group_still_active(pgid)? {
+                return Ok(());
+            }
+            if Instant::now() >= grace_deadline {
+                break;
+            }
+            thread::sleep(POLL);
+        }
+
+        if send_group_signal(pgid, libc::SIGKILL)? {
+            let kill_deadline = Instant::now() + KILL_TIMEOUT;
+            loop {
+                let _ = child.try_wait();
+                if !group_still_active(pgid)? {
+                    return Ok(());
+                }
+                ensure!(
+                    Instant::now() < kill_deadline,
+                    "Unix process group -{pgid} did not exit after SIGKILL"
+                );
+                thread::sleep(POLL);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -303,9 +468,7 @@ mod windows_job {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
-    #[cfg(windows)]
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
     use std::process::Stdio;
     use std::sync::mpsc;
 
@@ -342,6 +505,33 @@ mod tests {
                 let grandchild = command.spawn().expect("fixture grandchild");
                 println!("GRANDCHILD {}", grandchild.id());
                 std::process::exit(0);
+            }
+            #[allow(clippy::zombie_processes)]
+            Ok("tree_alive") => {
+                #[cfg(unix)]
+                let child_mode = "hold_ignore_term";
+                #[cfg(not(unix))]
+                let child_mode = "hold";
+                let mut command = fixture(child_mode);
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit());
+                let grandchild = command.spawn().expect("fixture grandchild");
+                println!("GRANDCHILD {}", grandchild.id());
+                loop {
+                    thread::sleep(Duration::from_secs(60));
+                }
+            }
+            #[cfg(unix)]
+            Ok("hold_ignore_term") => {
+                // SAFETY: 仅在测试夹具子进程中忽略 SIGTERM，用于验证 SIGKILL 兜底升级链路。
+                unsafe {
+                    libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                }
+                loop {
+                    thread::sleep(Duration::from_secs(60));
+                }
             }
             Ok("hold") => loop {
                 thread::sleep(Duration::from_secs(60));
@@ -420,7 +610,43 @@ mod tests {
         ok && code == 259 // STILL_ACTIVE
     }
 
-    #[cfg(windows)]
+    #[cfg(unix)]
+    fn alive(pid: u32) -> bool {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: kill(..., 0) 仅探测进程是否存在，不发送实际信号。
+        let res = unsafe { libc::kill(raw_pid, 0) };
+        let exists =
+            res == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !exists {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => {
+                    if let Some(after_comm) = stat.rsplit_once(") ").map(|(_, rest)| rest)
+                        && (after_comm.starts_with('Z') || after_comm.starts_with('X'))
+                    {
+                        return false;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+                Err(_) => {
+                    // 二次探测避免读取 /proc 间隙发生进程退出导致误判。
+                    if unsafe { libc::kill(raw_pid, 0) } != 0
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(any(windows, unix))]
     fn tree_fixture() -> (TreeChild, u32, std::process::ChildStdout) {
         let mut child = piped("tree");
         let stdout = child.child_mut().stdout.take().unwrap();
@@ -442,7 +668,7 @@ mod tests {
         (child, pid, reader.into_inner())
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[test]
     fn kill_tree_reaps_descendant_and_closes_inherited_pipes() {
         let (mut child, pid, stdout) = tree_fixture();
@@ -451,9 +677,10 @@ mod tests {
         assert!(!alive(pid), "descendant survived kill_tree");
         eof_within(stderr, Duration::from_secs(5));
         eof_within(stdout, Duration::from_secs(5));
+        child.kill_tree().unwrap();
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[test]
     fn drop_reaps_descendant_after_leader_exits_first() {
         let (mut child, pid, stdout) = tree_fixture();
@@ -462,5 +689,42 @@ mod tests {
         assert!(!alive(pid), "descendant survived Drop");
         eof_within(stderr, Duration::from_secs(5));
         eof_within(stdout, Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_kill_tree_kills_alive_leader_and_sigterm_ignoring_descendant_idempotently() {
+        let mut child = piped("tree_alive");
+        let leader_pid = child.id();
+        let stdout = child.child_mut().stdout.take().unwrap();
+        let stderr = child.child_mut().stderr.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let grandchild_pid = (&mut reader)
+            .lines()
+            .find_map(|line| {
+                line.ok()?
+                    .trim()
+                    .strip_prefix("GRANDCHILD ")
+                    .and_then(|pid| pid.parse::<u32>().ok())
+            })
+            .expect("grandchild pid line");
+        let stdout = reader.into_inner();
+
+        assert!(alive(leader_pid), "leader should still be alive");
+        assert!(alive(grandchild_pid), "grandchild should be alive");
+
+        // 验证 leader 确实位于以自身 PID 为组长的专属进程组中。
+        // SAFETY: getpgid 仅读取目标进程当前进程组 ID。
+        let leader_pgid = unsafe { libc::getpgid(leader_pid as libc::pid_t) };
+        assert_eq!(leader_pgid, leader_pid as libc::pid_t);
+
+        child.kill_tree().unwrap();
+        assert!(!alive(leader_pid), "leader survived kill_tree");
+        assert!(!alive(grandchild_pid), "descendant survived kill_tree");
+        eof_within(stderr, Duration::from_secs(5));
+        eof_within(stdout, Duration::from_secs(5));
+
+        // 幂等重复调用必须成功。
+        child.kill_tree().unwrap();
     }
 }

@@ -1,6 +1,7 @@
 use qoder_ai::{
     AiClient, AiEvent, AiRequest, CliAdapterKind, CliIsolationLevel, PromptDeliveryMode,
-    QoderClient, resolve_cli_selection, resolve_controlled_qoder_cli, validate_cli_executable,
+    QoderClient, resolve_cli_selection, resolve_cli_selection_cancellable,
+    resolve_controlled_qoder_cli, validate_cli_executable,
 };
 use std::ffi::OsString;
 use std::fs;
@@ -532,4 +533,184 @@ fn unlocked_qoder_resolution_works_without_pinned_manifest_and_rejects_relative_
             "{relative}: {start_err}"
         );
     }
+}
+
+#[test]
+fn task23_gemini_late_error_after_success_fails_for_zero_and_nonzero_exit_codes() {
+    let dir = TempDir::new("gemini-late-err");
+    let source = PathBuf::from(env!("CARGO_BIN_EXE_mock_qoder_fixture"));
+    #[cfg(windows)]
+    let bin_name = "gemini.exe";
+    #[cfg(not(windows))]
+    let bin_name = "gemini";
+
+    for (label, exit_code) in [("zero", 0), ("nonzero", 1)] {
+        let sub = dir.path().join(label);
+        fs::create_dir_all(&sub).unwrap();
+        let exe = sub.join(bin_name);
+        fs::copy(&source, &exe).unwrap();
+        let mut cfg_path = OsString::from(exe.as_os_str());
+        cfg_path.push(".cfg");
+        fs::write(
+            PathBuf::from(cfg_path),
+            format!("mode=gemini_late_error\nexit_code={exit_code}\n"),
+        )
+        .unwrap();
+
+        let client =
+            AiClient::new(exe, dir.path().join(format!("iso-{label}"))).with_allow_unisolated(true);
+        let (_, finished_success, events) = drain_job(&client);
+        assert_eq!(
+            finished_success,
+            Some(false),
+            "exit_code={exit_code} must still fail when error event follows success result; events={events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, AiEvent::Error(_))),
+            "expected error event for exit_code={exit_code}; events={events:?}"
+        );
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output();
+        match output {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                text.split_whitespace().any(|tok| tok == pid.to_string())
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+}
+
+#[test]
+fn task23_sync_barrier_cancels_discovery_and_probe_with_zero_bytes_and_no_lingering_process() {
+    let dir = TempDir::new("sync-barrier-cancel");
+    let source = PathBuf::from(env!("CARGO_BIN_EXE_mock_qoder_fixture"));
+    #[cfg(windows)]
+    let bin_name = "qodercli.exe";
+    #[cfg(not(windows))]
+    let bin_name = "qodercli";
+
+    // 1. 在 CLI 发现（resolve_cli_selection_cancellable）期间触发屏障取消：
+    let disc_dir = dir.path().join("discovery");
+    let tools_dir = disc_dir.join("tools").join("qoder");
+    fs::create_dir_all(&tools_dir).unwrap();
+    let disc_exe = tools_dir.join(bin_name);
+    fs::copy(&source, &disc_exe).unwrap();
+    let disc_entered = disc_dir.join("entered.pid");
+    let disc_release = disc_dir.join("release.flag");
+    let disc_record = disc_dir.join("prompt_bytes.txt");
+    let mut disc_cfg = OsString::from(disc_exe.as_os_str());
+    disc_cfg.push(".cfg");
+    fs::write(
+        PathBuf::from(disc_cfg),
+        format!(
+            "mode=qoder\nprobe_barrier_entered_file={}\nprobe_barrier_release_file={}\nrecord_file={}\n",
+            disc_entered.display(),
+            disc_release.display(),
+            disc_record.display()
+        ),
+    )
+    .unwrap();
+
+    let disc_cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&disc_cancel);
+    let data_dir_for_worker = disc_dir.clone();
+    let worker = thread::spawn(move || {
+        resolve_cli_selection_cancellable("qoder", None, Some(&data_dir_for_worker), &worker_cancel)
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !disc_entered.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "discovery probe barrier never entered"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let child_pid: u32 = fs::read_to_string(&disc_entered)
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("barrier child pid");
+
+    disc_cancel.store(true, Ordering::Release);
+    fs::write(&disc_release, b"go").unwrap();
+    let res = worker.join().unwrap();
+    assert!(
+        res.as_ref()
+            .is_err_and(|e| e.to_string().to_ascii_lowercase().contains("cancelled")),
+        "expected cancellation during discovery, got: {res:?}"
+    );
+    assert!(!disc_record.exists(), "must write zero prompt bytes");
+    assert!(
+        !process_alive(child_pid),
+        "discovery barrier child pid {child_pid} lingered after cancellation"
+    );
+
+    // 2. 在 start_cancellable（--help 探测阶段）触发屏障取消：
+    let start_dir = dir.path().join("startup");
+    fs::create_dir_all(&start_dir).unwrap();
+    let start_exe = start_dir.join(bin_name);
+    fs::copy(&source, &start_exe).unwrap();
+    let start_entered = start_dir.join("entered.pid");
+    let start_release = start_dir.join("release.flag");
+    let start_record = start_dir.join("prompt_bytes.txt");
+    let mut start_cfg = OsString::from(start_exe.as_os_str());
+    start_cfg.push(".cfg");
+    fs::write(
+        PathBuf::from(start_cfg),
+        format!(
+            "mode=qoder\nprobe_barrier_entered_file={}\nprobe_barrier_release_file={}\nrecord_file={}\n",
+            start_entered.display(),
+            start_release.display(),
+            start_record.display()
+        ),
+    )
+    .unwrap();
+
+    let client = AiClient::new(start_exe, start_dir.join("iso"));
+    let start_cancel = Arc::new(AtomicBool::new(false));
+    let worker_start_cancel = Arc::clone(&start_cancel);
+    let worker2 =
+        thread::spawn(move || client.start_cancellable(sample_request(), worker_start_cancel));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !start_entered.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "startup probe barrier never entered"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let start_pid: u32 = fs::read_to_string(&start_entered)
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("startup barrier child pid");
+
+    start_cancel.store(true, Ordering::Release);
+    fs::write(&start_release, b"go").unwrap();
+    let res2 = worker2.join().unwrap();
+    assert!(
+        res2.as_ref()
+            .err()
+            .is_some_and(|e| e.to_string().to_ascii_lowercase().contains("cancelled")),
+        "expected cancellation during startup probe"
+    );
+    assert!(!start_record.exists(), "must write zero prompt bytes");
+    assert!(
+        !process_alive(start_pid),
+        "startup barrier child pid {start_pid} lingered after cancellation"
+    );
 }
