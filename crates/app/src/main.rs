@@ -1400,9 +1400,10 @@ mod tests {
         // 2. 引导配置持久化：保存自定义目录、加载回读、恢复默认后清理引导文件。
         assert_eq!(load_configured_data_dir_from(&default_dir), None);
         save_configured_data_dir_in(&default_dir, &target_dir).unwrap();
+        let expected_target = super::normalize_path_for_compare(&target_dir);
         assert_eq!(
             load_configured_data_dir_from(&default_dir).as_deref(),
-            Some(target_dir.as_path())
+            Some(expected_target.as_path())
         );
 
         // 3. 完整自动迁移：数据库、凭据、审计记录、known_hosts 与子目录无损复制，不复制 data-dir.json。
@@ -1763,11 +1764,12 @@ mod tests {
         std::fs::create_dir_all(&existing_custom).unwrap();
         std::fs::create_dir_all(&isolated_dir).unwrap();
 
-        // 预设普通启动时的自定义目录引导文件
+        // 预设普通启动时的自定义目录引导文件（使用规范化路径比对，兼容 Windows 8.3 短路径 TEMP 如 NEBULA~1）
+        let expected_custom = super::normalize_path_for_compare(&existing_custom);
         save_configured_data_dir_in(&default_dir, &existing_custom).unwrap();
         assert_eq!(
             load_configured_data_dir_from(&default_dir).as_deref(),
-            Some(existing_custom.as_path())
+            Some(expected_custom.as_path())
         );
 
         // 隔离模式（env_override_active = true）下严禁改写或清除默认目录的 data-dir.json
@@ -1781,7 +1783,7 @@ mod tests {
         );
         assert_eq!(
             load_configured_data_dir_from(&default_dir).as_deref(),
-            Some(existing_custom.as_path()),
+            Some(expected_custom.as_path()),
             "default data-dir.json must remain untouched"
         );
 

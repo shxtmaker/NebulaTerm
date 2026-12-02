@@ -231,12 +231,105 @@ pub struct TerminalSession {
     _askpass: Option<Box<AskpassSession>>,
 }
 
+#[cfg(unix)]
+const UNIX_FALLBACK_SHELLS: &[&str] = &[
+    "/bin/bash",
+    "/usr/bin/bash",
+    "/bin/zsh",
+    "/usr/bin/zsh",
+    "/bin/sh",
+];
+
+#[cfg(unix)]
+fn is_usable_unix_shell(path: &std::path::Path) -> bool {
+    if !path.is_absolute() || !path.is_file() {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if matches!(name, "nologin" | "false" | "true") {
+        return false;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn passwd_login_shell() -> Option<String> {
+    // SAFETY: geteuid/getpwuid_r 仅读写栈/局部缓冲，线程安全且检查返回值与空指针。
+    unsafe {
+        let uid = libc::geteuid();
+        let mut pwd = std::mem::zeroed::<libc::passwd>();
+        let mut buf = vec![0u8; 4096];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = libc::getpwuid_r(
+            uid,
+            &mut pwd,
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut result,
+        );
+        if rc != 0 || result.is_null() || pwd.pw_shell.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(pwd.pw_shell)
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+    }
+}
+
+#[cfg(unix)]
+fn resolve_unix_local_shell(
+    shell_env: Option<&str>,
+    passwd_shell: Option<&str>,
+    fallbacks: &[&str],
+) -> Option<PathBuf> {
+    for candidate in shell_env.into_iter().chain(passwd_shell) {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = std::path::Path::new(trimmed);
+        if is_usable_unix_shell(path) {
+            return Some(path.to_path_buf());
+        }
+    }
+    for fallback in fallbacks {
+        let path = std::path::Path::new(fallback);
+        if is_usable_unix_shell(path) {
+            return Some(path.to_path_buf());
+        }
+    }
+    None
+}
+
+fn local_shell_command() -> CommandBuilder {
+    #[cfg(unix)]
+    {
+        let shell_env = std::env::var("SHELL").ok();
+        let passwd_shell = passwd_login_shell();
+        if let Some(shell) = resolve_unix_local_shell(
+            shell_env.as_deref(),
+            passwd_shell.as_deref(),
+            UNIX_FALLBACK_SHELLS,
+        ) {
+            return CommandBuilder::new(shell);
+        }
+    }
+    CommandBuilder::new_default_prog()
+}
+
 impl TerminalSession {
-    /// Uses the platform's default shell (SHELL/login shell on Unix, ComSpec
-    /// on Windows). Windows requires Windows 10 1809+ with ConPTY available.
+    /// Uses the platform's default interactive shell (skipping non-login shells
+    /// such as `nologin`/`false` on Unix, using ComSpec on Windows).
+    /// Windows requires Windows 10 1809+ with ConPTY available.
     pub fn local(rows: u16, cols: u16, scrollback: usize) -> Result<Self> {
         Self::spawn(
-            CommandBuilder::new_default_prog(),
+            local_shell_command(),
             rows,
             cols,
             scrollback,
@@ -952,6 +1045,31 @@ mod tests {
         assert_eq!(session.selection_contents((0, 4), (1, 3)), "cd\nsec");
         // 越界坐标应安全钳制而不发生算术下溢 panic。
         assert_eq!(session.selection_contents((0, 999), (1, 999)), "\nsecond");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_local_shell_skips_nologin_and_falls_back_to_interactive_shell() {
+        let resolved = resolve_unix_local_shell(
+            Some("/usr/sbin/nologin"),
+            Some("/bin/false"),
+            UNIX_FALLBACK_SHELLS,
+        )
+        .expect("fallback interactive shell must be found on Unix");
+        let name = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(
+            matches!(name, "bash" | "zsh" | "sh"),
+            "expected interactive fallback shell, got {}",
+            resolved.display()
+        );
+        assert!(
+            !is_usable_unix_shell(std::path::Path::new("/usr/sbin/nologin")),
+            "nologin must never be treated as an interactive shell"
+        );
+        assert!(
+            !is_usable_unix_shell(std::path::Path::new("/bin/false")),
+            "false must never be treated as an interactive shell"
+        );
     }
 
     #[cfg(any(unix, windows))]
