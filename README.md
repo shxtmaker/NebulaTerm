@@ -6,7 +6,7 @@
 
 **基于 Rust 与 GPUI 构建的 GPU 加速多协议远程终端与 AI 运维工作台**
 
-[![Version](https://img.shields.io/badge/version-v0.4.6-9474f4?style=flat-square)](https://github.com/shxtmaker/NebulaTerm/tags)
+[![Version](https://img.shields.io/badge/version-v0.4.7-9474f4?style=flat-square)](https://github.com/shxtmaker/NebulaTerm/tags)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-GPUI%200.2-5bc0de?style=flat-square)](https://www.gpui.rs/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-6bd4a2?style=flat-square)](#平台支持矩阵)
@@ -101,7 +101,7 @@ NebulaTerm 仅将 AI 助手定位于**建议式诊断工作台**（绝不自动�
 
 ```text
 NebulaTerm/
-├── Cargo.toml                      # Workspace 清单（v0.4.6，Rust Edition 2024）
+├── Cargo.toml                      # Workspace 清单（v0.4.7，Rust Edition 2024）
 ├── rust-toolchain.toml             # 固定 Rust stable 工具链及 rustfmt / clippy 组件
 ├── LICENSE                         # MIT 开源许可证
 ├── THIRD-PARTY-NOTICES.md          # 第三方依赖许可汇总（源自 Cargo.lock 元数据）
@@ -177,15 +177,15 @@ cargo build --release -p nebulaterm --locked
 
 ```powershell
 # Windows x86_64（生成图形化向导 setup.exe 与 portable.zip）
-.\scripts\package-windows.ps1 -Version 0.4.6 -OutDir dist\v0.4.6
+.\scripts\package-windows.ps1 -Version 0.4.7 -OutDir dist\v0.4.7
 
 # 使用仓库外离线 Ed25519 私钥签发 SHA256SUMS.txt.sig 并发布 Release
-.\scripts\publish-release.ps1 -Tag v0.4.6 -DistDir dist\v0.4.6 -SigningKeyPath "$env:USERPROFILE\.nebulaterm-release-keys\release-signing.key"
+.\scripts\publish-release.ps1 -Tag v0.4.7 -DistDir dist\v0.4.7 -SigningKeyPath "$env:USERPROFILE\.nebulaterm-release-keys\release-signing.key"
 ```
 
 ```bash
 # Linux x86_64（生成 .deb 与 .tar.gz，内含支持 --prefix / --interactive 的 install.sh）
-bash scripts/package-linux.sh --version 0.4.6 --out-dir dist/v0.4.6
+bash scripts/package-linux.sh --version 0.4.7 --out-dir dist/v0.4.7
 ```
 
 ---
