@@ -505,6 +505,7 @@ pub fn field(label: impl Into<SharedString>, state: &Entity<InputState>) -> Div 
         .flex_col()
         .gap_1p5()
         .w_full()
+        .min_w_0()
         .child(
             div()
                 .text_xs()
@@ -512,7 +513,12 @@ pub fn field(label: impl Into<SharedString>, state: &Entity<InputState>) -> Div 
                 .text_color(theme::muted())
                 .child(label.into()),
         )
-        .child(Input::new(state))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .child(Input::new(state).flex_1().min_w_0()),
+        )
 }
 
 pub fn text_area(label: impl Into<SharedString>, state: &Entity<InputState>, height: f32) -> Div {
@@ -521,6 +527,7 @@ pub fn text_area(label: impl Into<SharedString>, state: &Entity<InputState>, hei
         .flex_col()
         .gap_1p5()
         .w_full()
+        .min_w_0()
         .child(
             div()
                 .text_xs()
@@ -528,7 +535,12 @@ pub fn text_area(label: impl Into<SharedString>, state: &Entity<InputState>, hei
                 .text_color(theme::muted())
                 .child(label.into()),
         )
-        .child(Input::new(state).h(px(height)))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .child(Input::new(state).flex_1().min_w_0().h(px(height))),
+        )
 }
 
 pub fn input(

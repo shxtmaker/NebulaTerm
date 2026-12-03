@@ -1635,6 +1635,29 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
         "This sends the exact command to the selected terminal. Confirm it is at a shell prompt. Commands may change or delete remote data; AI output is not trusted.",
         "该操作将把上述完整命令直接发送至选定终端并执行。请确认终端处于 Shell 提示符状态，命令可能会修改或删除远程数据，切勿盲信 AI 输出。",
     ),
+    (
+        "confirm.host_key_title",
+        "Verify SSH Host Fingerprint",
+        "确认 SSH 主机公钥指纹",
+    ),
+    ("confirm.host_key_host", "Target Host", "目标主机"),
+    (
+        "confirm.host_key_hint",
+        "This host is not yet in your local known_hosts file. Verify the fingerprint below before trusting it.",
+        "本地 known_hosts 中尚无该主机记录。请核对下方主机指纹后再决定是否信任并继续连接。",
+    ),
+    ("confirm.host_key_trust", "Trust & Connect", "信任并连接"),
+    ("confirm.host_key_reject", "Reject", "拒绝连接"),
+    (
+        "confirm.host_key_trusted_notice",
+        "Host key trusted; continuing SSH authentication...",
+        "已信任主机公钥，正在继续 SSH 身份验证...",
+    ),
+    (
+        "confirm.host_key_rejected_notice",
+        "Host key rejected; connection aborted.",
+        "已拒绝未知主机公钥，连接已中止。",
+    ),
     ("conflict.reload", "Reload from Disk", "从磁盘重新加载"),
     ("conflict.merge", "Merge & Save", "合并并保存"),
 ];
@@ -1677,6 +1700,7 @@ pub fn audit_action_label<'a>(lang: Lang, action: &'a str) -> Cow<'a, str> {
     }
     let label = match action {
         "session.open" => "会话打开",
+        "host_key.trust" => "信任主机指纹",
         "rdp.launch" => "启动 RDP",
         "command.send" => "发送命令",
         "command.broadcast" => "广播命令",
@@ -1731,6 +1755,8 @@ pub fn audit_outcome_label<'a>(lang: Lang, outcome: &'a str) -> Cow<'a, str> {
         "loaded" => "已加载",
         "migrated" => "已迁移",
         "switched" => "已切换",
+        "trusted" => "已信任",
+        "rejected" => "已拒绝",
         "failed or cancelled" => "失败或已取消",
         "process started; authentication pending" => "进程已启动；等待认证",
         "process started; readiness unverified" => "进程已启动；监听状态未验证",

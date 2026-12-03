@@ -1200,7 +1200,9 @@ impl Workspace {
                                     .flex()
                                     .flex_col()
                                     .gap_2()
-                                    .child(Input::new(&editor.new_group_input).w_full())
+                                    .child(div().w_full().flex().child(
+                                        Input::new(&editor.new_group_input).flex_1().min_w_0(),
+                                    ))
                                     .when(!editor.new_group_error.is_empty(), |box_div| {
                                         box_div.child(
                                             div()
@@ -1348,13 +1350,23 @@ impl Workspace {
                         | PasswordUiStatus::None => div(),
                     }),
             )
-            .child(
-                div().w_full().child(
+            .child({
+                let row = div().w_full().flex().child(
                     Input::new(&editor.password)
-                        .w_full()
+                        .flex_1()
+                        .min_w_0()
                         .suffix(mask_toggle_btn),
-                ),
-            )
+                );
+                #[cfg(test)]
+                let row = row.on_children_prepainted(|bounds, _, _| {
+                    if let Some(first) = bounds.first() {
+                        crate::shell::layout_probe::record_host_password_width(f32::from(
+                            first.size.width,
+                        ));
+                    }
+                });
+                row
+            })
             .child(
                 div()
                     .w_full()
@@ -1729,7 +1741,12 @@ impl Workspace {
             .any(|host| host.id == editor.original.id);
         let id = editor.original.id.clone();
 
-        let mut fields = div()
+        let fields_base = div();
+        #[cfg(test)]
+        let fields_base = fields_base.on_children_prepainted(|bounds, _, _| {
+            crate::shell::layout_probe::record_host_editor_fields(&bounds);
+        });
+        let mut fields = fields_base
             .id("host-editor-fields")
             .overflow_y_scroll()
             .flex_1()
@@ -1845,12 +1862,16 @@ impl Workspace {
                             .gap_3()
                             .child(
                                 div()
+                                    .flex()
+                                    .flex_col()
                                     .flex_1()
                                     .min_w_0()
                                     .child(field(tr_code(lang, "host.username"), &editor.username)),
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .flex_col()
                                     .w(px(96.))
                                     .flex_shrink_0()
                                     .child(field(tr_code(lang, "host.port"), &editor.port)),
@@ -1949,43 +1970,46 @@ impl Workspace {
                     );
             }
             HostProtocol::Telnet => {
-                fields = fields
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(field(tr_code(lang, "host.address"), &editor.address)),
-                            )
-                            .child(
-                                div()
-                                    .w(px(96.))
-                                    .flex_shrink_0()
-                                    .child(field(tr_code(lang, "host.port"), &editor.port)),
-                            ),
-                    )
-                    .child(self.render_group_selector(editor, cx))
-                    .child(field(tr_code(lang, "host.tags"), &editor.tags))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_start()
-                            .gap_2()
-                            .p_3()
-                            .rounded_md()
-                            .bg(theme::amber_soft())
-                            .border_1()
-                            .border_color(theme::amber().opacity(0.35))
-                            .text_xs()
-                            .text_color(theme::amber())
-                            .child(icon(AppIcon::TriangleAlert, 14.))
-                            .child(tr_code(lang, "host.telnet_warning")),
-                    );
+                fields =
+                    fields
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .gap_3()
+                                .child(
+                                    div().flex().flex_col().flex_1().min_w_0().child(field(
+                                        tr_code(lang, "host.address"),
+                                        &editor.address,
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .w(px(96.))
+                                        .flex_shrink_0()
+                                        .child(field(tr_code(lang, "host.port"), &editor.port)),
+                                ),
+                        )
+                        .child(self.render_group_selector(editor, cx))
+                        .child(field(tr_code(lang, "host.tags"), &editor.tags))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .p_3()
+                                .rounded_md()
+                                .bg(theme::amber_soft())
+                                .border_1()
+                                .border_color(theme::amber().opacity(0.35))
+                                .text_xs()
+                                .text_color(theme::amber())
+                                .child(icon(AppIcon::TriangleAlert, 14.))
+                                .child(tr_code(lang, "host.telnet_warning")),
+                        );
             }
             HostProtocol::Serial => {
                 fields = fields
@@ -1994,33 +2018,36 @@ impl Workspace {
                     .child(field(tr_code(lang, "host.tags"), &editor.tags));
             }
             HostProtocol::Rdp => {
-                fields = fields
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(field(tr_code(lang, "host.address"), &editor.address)),
-                            )
-                            .child(
-                                div()
-                                    .w(px(96.))
-                                    .flex_shrink_0()
-                                    .child(field(tr_code(lang, "host.port"), &editor.port)),
-                            ),
-                    )
-                    .child(field(tr_code(lang, "host.username"), &editor.username))
-                    .child(field(
-                        tr_code(lang, "protocol.rdp_domain"),
-                        &editor.rdp_domain,
-                    ))
-                    .child(self.render_group_selector(editor, cx))
-                    .child(field(tr_code(lang, "host.tags"), &editor.tags))
-                    .child(self.render_password_section(editor, cx));
+                fields =
+                    fields
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .gap_3()
+                                .child(
+                                    div().flex().flex_col().flex_1().min_w_0().child(field(
+                                        tr_code(lang, "host.address"),
+                                        &editor.address,
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .w(px(96.))
+                                        .flex_shrink_0()
+                                        .child(field(tr_code(lang, "host.port"), &editor.port)),
+                                ),
+                        )
+                        .child(field(tr_code(lang, "host.username"), &editor.username))
+                        .child(field(
+                            tr_code(lang, "protocol.rdp_domain"),
+                            &editor.rdp_domain,
+                        ))
+                        .child(self.render_group_selector(editor, cx))
+                        .child(field(tr_code(lang, "host.tags"), &editor.tags))
+                        .child(self.render_password_section(editor, cx));
             }
         }
 
@@ -2254,8 +2281,10 @@ impl Workspace {
                             .pt_4()
                             .pb_3()
                             .child(
-                                div().flex_1().min_w(px(220.)).child(
+                                div().flex().flex_1().min_w(px(220.)).child(
                                     Input::new(&self.search)
+                                        .flex_1()
+                                        .min_w_0()
                                         .prefix(
                                             div()
                                                 .text_color(theme::muted())

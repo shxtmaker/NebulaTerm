@@ -17,9 +17,10 @@ use core_model::{
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
 use ssh_transport::{
-    AskpassSecret, RdpSessionHandle, SerialParams, SerialSession, SftpClient, TelnetSession,
-    TerminalSession,
+    AskpassSecret, PendingHostKeyPrompt, RdpSessionHandle, SerialParams, SerialSession, SftpClient,
+    TelnetSession, TerminalSession,
 };
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -78,6 +79,14 @@ pub enum Confirmation {
         label: String,
         command: String,
         snippet_id: Option<String>,
+    },
+    TrustHostKey {
+        request_id: String,
+        session_id: String,
+        host_id: Option<String>,
+        host_label: String,
+        target: String,
+        prompt: String,
     },
 }
 
@@ -145,6 +154,8 @@ pub struct Workspace {
     pub active_session: Option<usize>,
     pub split_session: Option<usize>,
     pub confirmation: Option<Confirmation>,
+    host_key_responders: HashMap<String, PendingHostKeyPrompt>,
+    queued_host_key_prompts: VecDeque<Confirmation>,
     pub notice: String,
     pub notice_error: bool,
     notice_expires_at: Option<Instant>,
@@ -929,6 +940,7 @@ impl Workspace {
                         this.poll_files(cx);
                         this.poll_updater(cx);
                         this.poll_drop_uploads(cx);
+                        this.poll_host_key_prompts(cx);
                         this.poll_rdp_handles();
                         this.poll_notice_expiry(cx);
                         if !this.tunnels.is_empty() && this.page == Page::Forwards {
@@ -966,6 +978,8 @@ impl Workspace {
             active_session: None,
             split_session: None,
             confirmation: None,
+            host_key_responders: HashMap::new(),
+            queued_host_key_prompts: VecDeque::new(),
             notice: String::new(),
             notice_error: false,
             notice_expires_at: None,
@@ -1039,6 +1053,7 @@ impl Workspace {
 
     pub fn shutdown_cleanup(&mut self, cx: &mut Context<Self>) {
         self.assistant.cancel_all();
+        self.reject_all_host_key_prompts();
         for tab in &self.sessions {
             tab.terminal.update(cx, |view, _| {
                 if view.is_recording() {
@@ -2580,23 +2595,179 @@ impl Workspace {
         }
     }
 
+    fn poll_host_key_prompts(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+
+        // 清理任何因外部替换/清空 confirmation 而脱管的 responder，确保 fail-closed 不阻塞子进程。
+        let active_id = match &self.confirmation {
+            Some(Confirmation::TrustHostKey { request_id, .. }) => Some(request_id.as_str()),
+            _ => None,
+        };
+        let queued_ids: Vec<String> = self
+            .queued_host_key_prompts
+            .iter()
+            .filter_map(|item| match item {
+                Confirmation::TrustHostKey { request_id, .. } => Some(request_id.clone()),
+                _ => None,
+            })
+            .collect();
+        self.host_key_responders
+            .retain(|id, _| active_id == Some(id.as_str()) || queued_ids.iter().any(|q| q == id));
+
+        for tab in &self.sessions {
+            while let Some(pending) = tab.terminal.read(cx).take_host_key_prompt() {
+                let request_id = core_model::new_id();
+                let host_id = tab.host.as_ref().map(|h| h.id.clone());
+                let target = tab
+                    .host
+                    .as_ref()
+                    .map(|h| format!("{}:{}", h.destination(), h.port))
+                    .unwrap_or_else(|| tab.label.clone());
+                let prompt = pending.prompt().to_owned();
+                self.host_key_responders.insert(request_id.clone(), pending);
+                self.queued_host_key_prompts
+                    .push_back(Confirmation::TrustHostKey {
+                        request_id,
+                        session_id: tab.id.clone(),
+                        host_id,
+                        host_label: tab.label.clone(),
+                        target,
+                        prompt,
+                    });
+                changed = true;
+            }
+        }
+
+        if self.confirmation.is_none() && self.promote_next_host_key_prompt() {
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn promote_next_host_key_prompt(&mut self) -> bool {
+        if self.confirmation.is_some() {
+            return false;
+        }
+        while let Some(next) = self.queued_host_key_prompts.pop_front() {
+            let valid = match &next {
+                Confirmation::TrustHostKey {
+                    request_id,
+                    session_id,
+                    ..
+                } => {
+                    self.sessions.iter().any(|tab| &tab.id == session_id)
+                        && self.host_key_responders.contains_key(request_id)
+                }
+                _ => true,
+            };
+            if valid {
+                self.confirmation = Some(next);
+                return true;
+            }
+            if let Confirmation::TrustHostKey { request_id, .. } = next
+                && let Some(responder) = self.host_key_responders.remove(&request_id)
+            {
+                responder.reject();
+            }
+        }
+        false
+    }
+
+    fn reject_host_key_prompts_for_session(&mut self, session_id: &str) {
+        let mut removed_active = false;
+        if let Some(Confirmation::TrustHostKey {
+            request_id,
+            session_id: active_sid,
+            ..
+        }) = &self.confirmation
+            && active_sid == session_id
+        {
+            let id = request_id.clone();
+            self.confirmation = None;
+            if let Some(responder) = self.host_key_responders.remove(&id) {
+                responder.reject();
+            }
+            removed_active = true;
+        }
+        let mut remaining = VecDeque::new();
+        while let Some(item) = self.queued_host_key_prompts.pop_front() {
+            match &item {
+                Confirmation::TrustHostKey {
+                    request_id,
+                    session_id: queued_sid,
+                    ..
+                } if queued_sid == session_id => {
+                    if let Some(responder) = self.host_key_responders.remove(request_id) {
+                        responder.reject();
+                    }
+                }
+                _ => remaining.push_back(item),
+            }
+        }
+        self.queued_host_key_prompts = remaining;
+        if removed_active {
+            let _ = self.promote_next_host_key_prompt();
+        }
+    }
+
+    fn reject_all_host_key_prompts(&mut self) {
+        if matches!(self.confirmation, Some(Confirmation::TrustHostKey { .. })) {
+            self.confirmation = None;
+        }
+        self.queued_host_key_prompts.clear();
+        for (_, responder) in self.host_key_responders.drain() {
+            responder.reject();
+        }
+    }
+
+    fn cancel_confirmation(&mut self, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        if let Some(Confirmation::TrustHostKey {
+            request_id,
+            host_id,
+            host_label,
+            target,
+            ..
+        }) = self.confirmation.take()
+        {
+            if let Some(responder) = self.host_key_responders.remove(&request_id) {
+                responder.reject();
+            }
+            self.record(
+                host_id,
+                "host_key.trust",
+                &format!("{host_label} ({target})"),
+                "rejected",
+            );
+            self.message(tr(lang, "confirm.host_key_rejected_notice"), true, cx);
+        }
+        let _ = self.promote_next_host_key_prompt();
+        cx.notify();
+    }
+
     fn close_session(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.sessions.len() {
             return;
         }
-        let closed_host_id = {
+        let (closed_session_id, closed_host_id) = {
             let tab = &self.sessions[index];
             tab.terminal.update(cx, |view, _| {
                 if view.is_recording() {
                     let _ = view.stop_recording();
                 }
             });
-            tab.host
-                .as_ref()
-                .filter(|h| h.protocol == HostProtocol::Ssh)
-                .map(|h| h.id.clone())
+            (
+                tab.id.clone(),
+                tab.host
+                    .as_ref()
+                    .filter(|h| h.protocol == HostProtocol::Ssh)
+                    .map(|h| h.id.clone()),
+            )
         };
 
+        self.reject_host_key_prompts_for_session(&closed_session_id);
         self.sessions.remove(index);
         if let Some(host_id) = closed_host_id {
             self.stop_auto_tunnels_for_host(&host_id, cx);
@@ -2860,7 +3031,28 @@ impl Workspace {
                     self.message(tr(lang, "terminal.session_closed_err"), true, cx);
                 }
             }
+            Confirmation::TrustHostKey {
+                request_id,
+                host_id,
+                host_label,
+                target,
+                ..
+            } => {
+                if let Some(responder) = self.host_key_responders.remove(&request_id) {
+                    responder.approve();
+                    self.record(
+                        host_id,
+                        "host_key.trust",
+                        &format!("{host_label} ({target})"),
+                        "trusted",
+                    );
+                    self.message(tr(lang, "confirm.host_key_trusted_notice"), false, cx);
+                } else {
+                    self.message(tr(lang, "terminal.session_closed_err"), true, cx);
+                }
+            }
         }
+        let _ = self.promote_next_host_key_prompt();
         cx.notify();
     }
 
@@ -3096,6 +3288,7 @@ impl Workspace {
                 .gap_3p5()
                 .p_5()
                 .w_full()
+                .min_w_0()
                 .rounded_xl()
                 .bg(theme::panel())
                 .border_1()
@@ -3139,11 +3332,12 @@ impl Workspace {
                 )
         };
 
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .max_w(px(880.))
+        let body = div().flex().flex_col().w_full().min_w_0().gap_5();
+        #[cfg(test)]
+        let body = body.on_children_prepainted(|bounds, _, _| {
+            layout_probe::record_settings_cards(&bounds);
+        });
+        let body = body
             // 1. 外观与主题 + 背景图 + 界面语言
             .child(
                 card()
@@ -3309,16 +3503,31 @@ impl Workspace {
                     ))
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .gap_4()
-                            .child(field(
-                                format!("{} (8–32 px)", tr(lang, "terminal.font_size")),
-                                &self.setting_font,
-                            ))
-                            .child(field(
-                                format!("{} (100–100000)", tr(lang, "terminal.scrollback")),
-                                &self.setting_scrollback,
-                            )),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(field(
+                                        format!("{} (8–32 px)", tr(lang, "terminal.font_size")),
+                                        &self.setting_font,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(field(
+                                        format!("{} (100–100000)", tr(lang, "terminal.scrollback")),
+                                        &self.setting_scrollback,
+                                    )),
+                            ),
                     )
                     .child(
                         div()
@@ -3394,13 +3603,30 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_end()
                             .gap_2()
-                            .child(div().flex_1().min_w_0().child(field(
-                                tr(lang, "terminal.log_dir").to_owned(),
-                                &self.setting_log_dir,
-                            )))
+                            .child({
+                                let wrap = div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(field(
+                                        tr(lang, "terminal.log_dir").to_owned(),
+                                        &self.setting_log_dir,
+                                    ));
+                                #[cfg(test)]
+                                let wrap = wrap.on_children_prepainted(|bounds, _, _| {
+                                    if let Some(first) = bounds.first() {
+                                        layout_probe::record_settings_log_input(f32::from(
+                                            first.size.width,
+                                        ));
+                                    }
+                                });
+                                wrap
+                            })
                             .child(
                                 icon_button(
                                     "choose-log-dir",
@@ -3470,6 +3696,7 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .w_full()
                             .grid()
                             .grid_cols(2)
                             .gap_2()
@@ -3504,6 +3731,7 @@ impl Workspace {
                 card()
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
@@ -3583,13 +3811,30 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_end()
                             .gap_2()
-                            .child(div().flex_1().min_w_0().child(field(
-                                tr(lang, "ai.cli_executable").to_owned(),
-                                &self.setting_cli,
-                            )))
+                            .child({
+                                let wrap = div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(field(
+                                        tr(lang, "ai.cli_executable").to_owned(),
+                                        &self.setting_cli,
+                                    ));
+                                #[cfg(test)]
+                                let wrap = wrap.on_children_prepainted(|bounds, _, _| {
+                                    if let Some(first) = bounds.first() {
+                                        layout_probe::record_settings_cli_input(f32::from(
+                                            first.size.width,
+                                        ));
+                                    }
+                                });
+                                wrap
+                            })
                             .child(
                                 icon_button(
                                     "choose-custom-cli-path",
@@ -3603,6 +3848,7 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .flex_col()
                             .gap_1p5()
@@ -3651,6 +3897,7 @@ impl Workspace {
                 card()
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
@@ -3669,13 +3916,30 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_end()
                             .gap_2()
-                            .child(div().flex_1().min_w_0().child(field(
-                                tr(lang, "updater.repo_url").to_owned(),
-                                &self.setting_update_url,
-                            )))
+                            .child({
+                                let wrap = div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(field(
+                                        tr(lang, "updater.repo_url").to_owned(),
+                                        &self.setting_update_url,
+                                    ));
+                                #[cfg(test)]
+                                let wrap = wrap.on_children_prepainted(|bounds, _, _| {
+                                    if let Some(first) = bounds.first() {
+                                        layout_probe::record_settings_update_input(f32::from(
+                                            first.size.width,
+                                        ));
+                                    }
+                                });
+                                wrap
+                            })
                             .child(
                                 primary_icon_button(
                                     "check-updates-btn",
@@ -3694,6 +3958,7 @@ impl Workspace {
                         |box_div, outcome| match outcome {
                             Ok(UpdateCheckOutcome::UpToDate { latest, .. }) => box_div.child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
@@ -3735,6 +4000,7 @@ impl Workspace {
                                 let release_url = latest.html_url.clone();
                                 box_div.child(
                                     div()
+                                        .w_full()
                                         .flex()
                                         .flex_col()
                                         .gap_2p5()
@@ -3745,6 +4011,7 @@ impl Workspace {
                                         .border_color(theme::accent())
                                         .child(
                                             div()
+                                                .w_full()
                                                 .flex()
                                                 .items_center()
                                                 .gap_2()
@@ -3922,6 +4189,7 @@ impl Workspace {
                     .child(hint(tr(lang, "settings.data_dir").to_owned()))
                     .child(
                         div()
+                            .w_full()
                             .px_3()
                             .py_2()
                             .rounded_md()
@@ -3999,6 +4267,7 @@ impl Workspace {
                     .when(self.migration_in_progress, |box_div| {
                         box_div.child(
                             div()
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
@@ -4021,6 +4290,7 @@ impl Workspace {
                     .when(env_data_dir_override, |box_div| {
                         box_div.child(
                             div()
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
@@ -4041,6 +4311,7 @@ impl Workspace {
                 card()
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .flex_wrap()
                             .items_center()
@@ -4115,6 +4386,7 @@ impl Workspace {
                                 audit_outcome_label(lang, &event.outcome).into_owned();
                             box_div.child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .flex_col()
                                     .gap_2()
@@ -4125,6 +4397,7 @@ impl Workspace {
                                     .border_color(theme::subtle_border())
                                     .child(
                                         div()
+                                            .w_full()
                                             .flex()
                                             .flex_wrap()
                                             .items_center()
@@ -4156,6 +4429,7 @@ impl Workspace {
                     .when(self.audit.is_empty(), |box_div| {
                         box_div.child(
                             div()
+                                .w_full()
                                 .p_3()
                                 .rounded_lg()
                                 .bg(theme::background())
@@ -4169,6 +4443,7 @@ impl Workspace {
             )
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .gap_3()
                     .justify_end()
@@ -4216,6 +4491,8 @@ impl Workspace {
             .child(
                 div()
                     .id("settings-scroll")
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -4438,7 +4715,12 @@ impl Workspace {
                         .flex()
                         .flex_col()
                         .gap_1p5()
-                        .child(Input::new(&self.new_group_input).w_full())
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .child(Input::new(&self.new_group_input).flex_1().min_w_0()),
+                        )
                         .when(!self.new_group_error.is_empty(), |box_div| {
                             box_div.child(
                                 div()
@@ -5391,9 +5673,10 @@ impl Workspace {
                         )
                         .child(
                             div()
+                                .flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&self.terminal_cmd_input)),
+                                .child(Input::new(&self.terminal_cmd_input).flex_1().min_w_0()),
                         )
                         .child(
                             primary_icon_button(
@@ -5414,48 +5697,79 @@ impl Workspace {
 
     fn render_confirmation(&self, action: &Confirmation, cx: &mut Context<Self>) -> Div {
         let lang = self.lang();
-        let (title, description, header_icon, dangerous) = match action {
-            Confirmation::ImportWorkspace { source, import } => (
-                tr(lang, "confirm.import_title"),
-                import_confirmation_description_for_lang(source, import, lang),
-                AppIcon::Download,
-                false,
-            ),
-            Confirmation::MigrateDataDir {
-                target_dir,
-                target_has_existing_db,
-            } => (
-                if *target_has_existing_db {
-                    tr(lang, "confirm.switch_dir_title")
-                } else {
-                    tr(lang, "confirm.migrate_dir_title")
-                },
-                migrate_dir_confirmation_description(
-                    &self.data_dir,
+        let (title, description, mono_detail, header_icon, dangerous, cancel_label, confirm_label) =
+            match action {
+                Confirmation::ImportWorkspace { source, import } => (
+                    tr(lang, "confirm.import_title"),
+                    import_confirmation_description_for_lang(source, import, lang),
+                    None,
+                    AppIcon::Download,
+                    false,
+                    tr(lang, "common.cancel"),
+                    tr(lang, "common.confirm"),
+                ),
+                Confirmation::MigrateDataDir {
                     target_dir,
-                    *target_has_existing_db,
-                    lang,
+                    target_has_existing_db,
+                } => (
+                    if *target_has_existing_db {
+                        tr(lang, "confirm.switch_dir_title")
+                    } else {
+                        tr(lang, "confirm.migrate_dir_title")
+                    },
+                    migrate_dir_confirmation_description(
+                        &self.data_dir,
+                        target_dir,
+                        *target_has_existing_db,
+                        lang,
+                    ),
+                    None,
+                    AppIcon::HardDrive,
+                    false,
+                    tr(lang, "common.cancel"),
+                    tr(lang, "common.confirm"),
                 ),
-                AppIcon::HardDrive,
-                false,
-            ),
-            Confirmation::SendCommand { label, command, .. } => (
-                tr(lang, "confirm.send_title"),
-                format!(
-                    "{}: {label}\n\n{command}\n\n{}",
-                    tr(lang, "confirm.send_target"),
-                    tr(lang, "confirm.send_warning")
+                Confirmation::SendCommand { label, command, .. } => (
+                    tr(lang, "confirm.send_title"),
+                    format!(
+                        "{}: {label}\n\n{command}\n\n{}",
+                        tr(lang, "confirm.send_target"),
+                        tr(lang, "confirm.send_warning")
+                    ),
+                    None,
+                    AppIcon::TriangleAlert,
+                    false,
+                    tr(lang, "common.cancel"),
+                    tr(lang, "common.confirm"),
                 ),
-                AppIcon::TriangleAlert,
-                false,
-            ),
-            Confirmation::DeleteHost(_) => (
-                tr(lang, "host.delete_title"),
-                tr(lang, "host.delete_desc").to_owned(),
-                AppIcon::Trash2,
-                true,
-            ),
-        };
+                Confirmation::DeleteHost(_) => (
+                    tr(lang, "host.delete_title"),
+                    tr(lang, "host.delete_desc").to_owned(),
+                    None,
+                    AppIcon::Trash2,
+                    true,
+                    tr(lang, "common.cancel"),
+                    tr(lang, "common.confirm"),
+                ),
+                Confirmation::TrustHostKey {
+                    host_label,
+                    target,
+                    prompt,
+                    ..
+                } => (
+                    tr(lang, "confirm.host_key_title"),
+                    format!(
+                        "{}: {host_label} ({target})\n\n{}",
+                        tr(lang, "confirm.host_key_host"),
+                        tr(lang, "confirm.host_key_hint")
+                    ),
+                    Some(prompt.clone()),
+                    AppIcon::ShieldCheck,
+                    false,
+                    tr(lang, "confirm.host_key_reject"),
+                    tr(lang, "confirm.host_key_trust"),
+                ),
+            };
         div()
             .absolute()
             .inset_0()
@@ -5510,9 +5824,28 @@ impl Workspace {
                     .child(
                         div()
                             .id("confirmation-text")
+                            .flex()
+                            .flex_col()
+                            .min_h_0()
+                            .gap_3()
                             .overflow_y_scroll()
                             .text_sm()
-                            .child(description),
+                            .child(description)
+                            .when_some(mono_detail, |box_div, detail| {
+                                box_div.child(
+                                    div()
+                                        .w_full()
+                                        .p_3()
+                                        .rounded_lg()
+                                        .bg(theme::background())
+                                        .border_1()
+                                        .border_color(theme::subtle_border())
+                                        .font_family("Consolas")
+                                        .text_xs()
+                                        .text_color(theme::text())
+                                        .child(detail),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -5524,12 +5857,11 @@ impl Workspace {
                                 icon_button(
                                     "cancel-confirm",
                                     AppIcon::Close,
-                                    tr(lang, "common.cancel").to_owned(),
+                                    cancel_label.to_owned(),
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.confirmation = None;
-                                        cx.notify();
+                                        this.cancel_confirmation(cx);
                                     },
                                 )),
                             )
@@ -5537,7 +5869,7 @@ impl Workspace {
                                 primary_icon_button(
                                     "accept-confirm",
                                     AppIcon::Check,
-                                    tr(lang, "common.confirm").to_owned(),
+                                    confirm_label.to_owned(),
                                 )
                                 .when(dangerous, |b| b.bg(theme::red()).border_color(theme::red()))
                                 .on_click(cx.listener(
@@ -5672,7 +6004,15 @@ impl Render for Workspace {
                         !matches!(self.page, Page::Terminal | Page::Sftp | Page::Monitor),
                         |body| body.child(self.render_sidebar(cx)),
                     )
-                    .child(div().flex_1().min_w_0().h_full().child(content))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(content),
+                    )
                     .when(self.ai_visible, |body| {
                         body.child(self.render_assistant(window, cx))
                     }),
@@ -6636,5 +6976,203 @@ mod tests {
             store_a.load_host_password("host-b").unwrap(),
             Some("pw-b".into())
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires interactive Windows GPUI session; run with --ignored"]
+    fn real_workspace_settings_and_host_editor_layout_widths() {
+        use super::{Workspace, layout_probe};
+        use gpui::{AppContext as _, Bounds, WindowBounds, WindowOptions, point, px, size};
+
+        layout_probe::reset();
+        let temp_dir =
+            std::env::temp_dir().join(format!("nebulaterm-layout-test-{}", core_model::new_id()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("workspace.db");
+
+        gpui::Application::new().run({
+            let temp_dir = temp_dir.clone();
+            let db_path = db_path.clone();
+            move |cx| {
+                gpui_component::init(cx);
+                let _ = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(1400.), px(820.)),
+                        ))),
+                        show: true,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let store = Store::open(&db_path).unwrap();
+                        let mut data = store.load().unwrap();
+                        let test_host = Host {
+                            id: "layout-test-host".into(),
+                            label: "ubuntu-test".into(),
+                            address: "192.168.3.10".into(),
+                            port: 22,
+                            username: "lqy".into(),
+                            has_saved_password: true,
+                            ..Host::default()
+                        };
+                        data.hosts.push(test_host.clone());
+                        let ws = cx.new(|cx| {
+                            let mut w = Workspace::new(store, data, temp_dir.clone(), window, cx);
+                            w.page = Page::Settings;
+                            w
+                        });
+
+                        // 等待 Settings 页面完成首帧绘制后切换至 Hosts + HostEditor，再退出应用。
+                        let ws_switch = ws.clone();
+                        let window_handle = window.window_handle();
+                        cx.spawn(async move |cx| {
+                            for _ in 0..40 {
+                                smol::Timer::after(Duration::from_millis(50)).await;
+                                if layout_probe::snapshot().settings_card_widths.len() >= 7 {
+                                    break;
+                                }
+                            }
+                            let _ = window_handle.update(cx, |_, window, cx| {
+                                ws_switch.update(cx, |w, cx| {
+                                    w.page = Page::Hosts;
+                                    w.open_host_editor(test_host.clone(), window, cx);
+                                });
+                            });
+                            for _ in 0..40 {
+                                smol::Timer::after(Duration::from_millis(50)).await;
+                                if layout_probe::snapshot()
+                                    .host_editor_password_input_width
+                                    .is_some()
+                                {
+                                    break;
+                                }
+                            }
+                            let _ = cx.update(|cx| cx.quit());
+                        })
+                        .detach();
+
+                        cx.new(|cx| gpui_component::Root::new(ws, window, cx))
+                    },
+                );
+            }
+        });
+
+        let snap = layout_probe::snapshot();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        // 1. 设置页面所有卡片宽度必须统一，且与 AI CLI 工具卡片一致、铺满页面。
+        assert!(
+            snap.settings_card_widths.len() >= 7,
+            "Expected at least 7 settings cards, got {:?}",
+            snap.settings_card_widths
+        );
+        let ai_cli_card_width = snap.settings_card_widths[3];
+        assert!(
+            ai_cli_card_width >= 1000.0,
+            "Settings cards should fill the page at 1400px width, got {ai_cli_card_width}px ({:?})",
+            snap.settings_card_widths
+        );
+        for (idx, &width) in snap.settings_card_widths.iter().enumerate() {
+            assert!(
+                (width - ai_cli_card_width).abs() <= 1.0,
+                "Settings card {idx} width ({width}px) differs from AI CLI card ({ai_cli_card_width}px): {:?}",
+                snap.settings_card_widths
+            );
+        }
+
+        // 2. 设置页面内输入框不得坍缩。
+        let log_w = snap
+            .settings_log_input_width
+            .expect("missing setting_log_dir width");
+        let cli_w = snap
+            .settings_cli_input_width
+            .expect("missing setting_cli width");
+        let upd_w = snap
+            .settings_update_input_width
+            .expect("missing setting_update_url width");
+        assert!(log_w >= 800.0, "setting_log_dir collapsed to {log_w}px");
+        assert!(cli_w >= 800.0, "setting_cli collapsed to {cli_w}px");
+        assert!(upd_w >= 800.0, "setting_update_url collapsed to {upd_w}px");
+
+        // 3. 主机编辑页面密码输入框必须与同表单其他字段等宽铺满。
+        let pw_w = snap
+            .host_editor_password_input_width
+            .expect("missing host editor password width");
+        assert!(
+            snap.host_editor_field_widths.len() >= 6,
+            "Expected host editor fields, got {:?}",
+            snap.host_editor_field_widths
+        );
+        let form_field_width = snap.host_editor_field_widths[1];
+        assert!(
+            form_field_width >= 350.0,
+            "Unexpected host editor form field width: {form_field_width}px"
+        );
+        assert!(
+            (pw_w - form_field_width).abs() <= 1.0,
+            "Host editor password input width ({pw_w}px) does not match sibling form fields ({form_field_width}px)"
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod layout_probe {
+    use gpui::{Bounds, Pixels};
+    use std::cell::RefCell;
+
+    #[derive(Default, Clone, Debug)]
+    pub struct LayoutSnapshot {
+        pub settings_card_widths: Vec<f32>,
+        pub settings_log_input_width: Option<f32>,
+        pub settings_cli_input_width: Option<f32>,
+        pub settings_update_input_width: Option<f32>,
+        pub host_editor_field_widths: Vec<f32>,
+        pub host_editor_password_input_width: Option<f32>,
+    }
+
+    thread_local! {
+        static SNAPSHOT: RefCell<LayoutSnapshot> = RefCell::new(LayoutSnapshot::default());
+    }
+
+    pub fn reset() {
+        SNAPSHOT.with(|s| *s.borrow_mut() = LayoutSnapshot::default());
+    }
+
+    pub fn snapshot() -> LayoutSnapshot {
+        SNAPSHOT.with(|s| s.borrow().clone())
+    }
+
+    pub fn record_settings_cards(bounds: &[Bounds<Pixels>]) {
+        SNAPSHOT.with(|s| {
+            s.borrow_mut().settings_card_widths =
+                bounds.iter().map(|b| f32::from(b.size.width)).collect();
+        });
+    }
+
+    pub fn record_settings_log_input(width: f32) {
+        SNAPSHOT.with(|s| s.borrow_mut().settings_log_input_width = Some(width));
+    }
+
+    pub fn record_settings_cli_input(width: f32) {
+        SNAPSHOT.with(|s| s.borrow_mut().settings_cli_input_width = Some(width));
+    }
+
+    pub fn record_settings_update_input(width: f32) {
+        SNAPSHOT.with(|s| s.borrow_mut().settings_update_input_width = Some(width));
+    }
+
+    pub fn record_host_editor_fields(bounds: &[Bounds<Pixels>]) {
+        SNAPSHOT.with(|s| {
+            s.borrow_mut().host_editor_field_widths =
+                bounds.iter().map(|b| f32::from(b.size.width)).collect();
+        });
+    }
+
+    pub fn record_host_password_width(width: f32) {
+        SNAPSHOT.with(|s| s.borrow_mut().host_editor_password_input_width = Some(width));
     }
 }

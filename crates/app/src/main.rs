@@ -948,8 +948,8 @@ fn main() {
     if let Some(code) = ssh_transport::jump_proxy::maybe_run_from_env() {
         std::process::exit(code);
     }
-    if ssh_transport::askpass::maybe_run_from_env() {
-        return;
+    if let Some(code) = ssh_transport::askpass::maybe_run_from_env() {
+        std::process::exit(code);
     }
     ssh_transport::askpass::enable_self_helper();
 

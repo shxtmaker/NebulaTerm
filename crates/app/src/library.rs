@@ -1226,6 +1226,8 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
+            .w_full()
+            .min_w_0()
             .gap_4()
             .child(hint(tr(lang, "key.hint").to_owned()))
             .when(self.data.keys.is_empty(), |body| {
@@ -1329,6 +1331,8 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
+            .w_full()
+            .min_w_0()
             .gap_4()
             .child(hint(
                 target
@@ -1509,6 +1513,8 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
+            .w_full()
+            .min_w_0()
             .gap_4()
             .child(hint(tr(lang, "tunnel.hint").to_owned()))
             .children(orphans.enumerate().map(|(index, id)| {
@@ -1729,6 +1735,8 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
+            .w_full()
+            .min_w_0()
             .gap_4()
             .child(
                 div()
@@ -1931,6 +1939,8 @@ impl Workspace {
                     .child(
                         div()
                             .id("library-content")
+                            .flex()
+                            .flex_col()
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()

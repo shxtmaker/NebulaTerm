@@ -14,7 +14,7 @@ mod tunnel;
 pub mod zmodem;
 
 pub use args::SshOptions;
-pub use askpass::{AskpassSecret, AskpassSession};
+pub use askpass::{AskpassSecret, AskpassSession, PendingHostKeyPrompt};
 pub use monitor::{
     LocalMonitorSampler, RemoteCounters, RemoteMonitorSampler, RemoteProcess, RemoteSignal,
     ResourceSample, kill_remote_process, parse_ps_output, parse_remote_resources,

@@ -669,8 +669,10 @@ impl Render for RemoteProcessModal {
                             ),
                     )
                     .child(
-                        div().w_full().child(
+                        div().w_full().flex().child(
                             Input::new(&search_entity)
+                                .flex_1()
+                                .min_w_0()
                                 .prefix(
                                     div()
                                         .text_color(theme::muted())

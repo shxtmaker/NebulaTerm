@@ -1,5 +1,5 @@
 use crate::args::{Mode, connection_args_with_proxy, jump_policy_with_askpass};
-use crate::askpass::{AskpassSecret, AskpassSession};
+use crate::askpass::{AskpassSecret, AskpassSession, PendingHostKeyPrompt};
 use crate::jump_proxy::JumpProxySetup;
 use crate::process::lock;
 use crate::zmodem::{ZmodemEngine, ZmodemEvent};
@@ -228,7 +228,7 @@ pub struct TerminalSession {
     reader: Option<JoinHandle<()>>,
     policy: Option<TempPath>,
     _jump_proxy: Option<Box<JumpProxySetup>>,
-    _askpass: Option<Box<AskpassSession>>,
+    askpass: Option<Box<AskpassSession>>,
 }
 
 #[cfg(unix)]
@@ -378,9 +378,16 @@ impl TerminalSession {
         if let Some(proxy) = &jump_proxy {
             proxy.apply_to_pty(&mut command);
         }
+        if let Some(known_hosts) = &options.known_hosts_file
+            && let Some(parent) = known_hosts.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let askpass_session = match askpass {
             Some(secret) => {
-                let session = AskpassSession::start_for_host(secret, &host.address)?;
+                let session =
+                    AskpassSession::start_for_host_with_host_key_confirm(secret, &host.address)?;
                 session.apply_to_pty(&mut command);
                 Some(session)
             }
@@ -435,7 +442,7 @@ impl TerminalSession {
             reader: None,
             policy,
             _jump_proxy: jump_proxy.map(Box::new),
-            _askpass: askpass.map(Box::new),
+            askpass: askpass.map(Box::new),
         };
         // Construct the owner before starting the thread so a spawn failure
         // still runs Drop and kills/reaps the already-started child.
@@ -672,7 +679,16 @@ impl TerminalSession {
         }
     }
 
+    /// 非阻塞拉取当前 SSH 会话的首次主机公钥确认请求（仅在使用已保存密码时触发）。
+    pub fn take_host_key_prompt(&self) -> Option<PendingHostKeyPrompt> {
+        self.askpass
+            .as_deref()
+            .and_then(AskpassSession::take_host_key_prompt)
+    }
+
     pub fn close(&mut self) -> Result<()> {
+        // 先停止 askpass 监听，避免等待主机指纹确认的 helper 进程在终止 ssh 时残留。
+        self.askpass.take();
         let result = self.stop_child();
         lock(&self.writer).take();
         // Keep draining while closing ConPTY; ClosePseudoConsole may block
@@ -686,7 +702,6 @@ impl TerminalSession {
         }
         if self.child.is_none() {
             self.policy.take();
-            self._askpass.take();
         }
         result
     }
@@ -840,7 +855,7 @@ mod tests {
             reader: None,
             policy: None,
             _jump_proxy: None,
-            _askpass: None,
+            askpass: None,
         }
     }
 

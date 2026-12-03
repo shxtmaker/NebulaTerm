@@ -14,8 +14,8 @@ use anyhow::{Context as _, Result, bail};
 use core_model::i18n::{Lang, tr};
 use gpui::{prelude::*, *};
 use ssh_transport::{
-    SerialSession, TelnetSession, TerminalSession, TerminalViewport, ViewportCell, ZmodemDirection,
-    ZmodemEvent,
+    PendingHostKeyPrompt, SerialSession, TelnetSession, TerminalSession, TerminalViewport,
+    ViewportCell, ZmodemDirection, ZmodemEvent,
 };
 use std::{
     fs::{File, OpenOptions},
@@ -193,6 +193,13 @@ impl TerminalBackend {
         match self {
             Self::Pty(s) => s.cancel_zmodem(),
             Self::Serial(_) | Self::Telnet(_) => Ok(()),
+        }
+    }
+
+    pub fn take_host_key_prompt(&self) -> Option<PendingHostKeyPrompt> {
+        match self {
+            Self::Pty(s) => s.take_host_key_prompt(),
+            Self::Serial(_) | Self::Telnet(_) => None,
         }
     }
 }
@@ -656,6 +663,10 @@ impl TerminalView {
 
     pub fn is_finished(&self) -> bool {
         self.finished
+    }
+
+    pub fn take_host_key_prompt(&self) -> Option<PendingHostKeyPrompt> {
+        self.backend.take_host_key_prompt()
     }
 
     pub fn set_language(&mut self, lang: Lang, cx: &mut Context<Self>) {

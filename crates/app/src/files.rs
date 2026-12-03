@@ -1663,9 +1663,14 @@ impl Workspace {
                                             .gap_2()
                                             .child(
                                                 div()
+                                                    .flex()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .child(Input::new(&self.files.remote_path)),
+                                                    .child(
+                                                        Input::new(&self.files.remote_path)
+                                                            .flex_1()
+                                                            .min_w_0(),
+                                                    ),
                                             )
                                             .child(
                                                 primary_icon_button(
@@ -1863,7 +1868,12 @@ impl Workspace {
                                 })),
                             )
                             .child(div().w(px(1.)).h(px(20.)).mx_1().bg(theme::border()))
-                            .child(div().w(px(190.)).child(Input::new(&self.files.name)))
+                            .child(
+                                div()
+                                    .w(px(190.))
+                                    .flex()
+                                    .child(Input::new(&self.files.name).flex_1().min_w_0()),
+                            )
                             .child(
                                 icon_button(
                                     "remote-mkdir",

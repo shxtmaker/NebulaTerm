@@ -1486,3 +1486,198 @@ fn real_proxy_jump_never_leaks_destination_password_to_jump_host() -> Result<()>
     dest_fixture.stop()?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires native ssh and fixture venv; loopback-only, run with --ignored"]
+fn real_new_host_terminal_host_key_confirmation_with_and_without_saved_password() -> Result<()> {
+    let helper_bin = PathBuf::from(env!("CARGO_BIN_EXE_nebulaterm-askpass"));
+    ensure!(
+        helper_bin.is_file(),
+        "Expected helper binary at {}",
+        helper_bin.display()
+    );
+    ssh_transport::askpass::set_helper_override(helper_bin);
+
+    const NEW_HOST_SECRET: &str = "NEW_HOST_PW_7a4e1c";
+    let work_dir = TempDir::new().context("Create temp dir for new-host E2E")?;
+    let pw_log = work_dir.path().join("passwords.jsonl");
+
+    // Server accepts both pubkey (for non-password test) and password NEW_HOST_SECRET (for saved-password test).
+    let mut fixture = Fixture::start_with_args(&[
+        "--allow-password".into(),
+        NEW_HOST_SECRET.into(),
+        "--password-log".into(),
+        pw_log.to_string_lossy().into_owned(),
+    ])?;
+    let root = fixture.root.path().to_owned();
+    let port = ready_number(&root, "port")?;
+
+    let host_password_only = Host {
+        id: "new-host-pw".into(),
+        label: "New Host With Password".into(),
+        address: "127.0.0.1".into(),
+        port,
+        username: "ssh-fixture".into(),
+        ..Host::default()
+    };
+    let secret = AskpassSecret::new(NEW_HOST_SECRET)?;
+
+    // Case A: Saved password + non-existent known_hosts + user REJECTS host key -> fails closed, known_hosts untouched.
+    {
+        let known_hosts = work_dir.path().join("reject_case/known_hosts");
+        let options = SshOptions {
+            known_hosts_file: Some(known_hosts.clone()),
+        };
+        let mut term = TerminalSession::ssh_with_askpass(
+            &host_password_only,
+            &options,
+            Some(&secret),
+            30,
+            120,
+            100,
+        )?;
+        let prompt = wait_host_key_prompt(&term)?;
+        ensure!(
+            prompt.prompt().contains("authenticity of host")
+                && prompt.prompt().contains("SHA256:")
+                && prompt.prompt().contains("continue connecting"),
+            "Unexpected host-key prompt text: {}",
+            prompt.prompt()
+        );
+        prompt.reject();
+        wait_screen(&mut term, "Host key verification failed")?;
+        wait_for("rejected SSH session to exit", || Ok(term.is_finished()))?;
+        term.close()?;
+        let kh_text = fs::read_to_string(&known_hosts).unwrap_or_default();
+        ensure!(
+            kh_text.trim().is_empty(),
+            "Rejected host key must not be persisted into known_hosts: {kh_text}"
+        );
+        let logged = fs::read_to_string(&pw_log).unwrap_or_default();
+        ensure!(
+            logged.trim().is_empty(),
+            "Password must never be sent after host-key rejection: {logged}"
+        );
+    }
+
+    // Case B: Saved password + non-existent known_hosts + user APPROVES host key -> writes known_hosts and logs in.
+    let approved_known_hosts = work_dir.path().join("approve_case/known_hosts");
+    let approved_options = SshOptions {
+        known_hosts_file: Some(approved_known_hosts.clone()),
+    };
+    {
+        let mut term = TerminalSession::ssh_with_askpass(
+            &host_password_only,
+            &approved_options,
+            Some(&secret),
+            30,
+            120,
+            100,
+        )?;
+        let prompt = wait_host_key_prompt(&term)?;
+        ensure!(
+            prompt.prompt().contains("SHA256:"),
+            "Expected fingerprint in host-key prompt: {}",
+            prompt.prompt()
+        );
+        prompt.approve();
+        wait_screen(&mut term, "FIXTURE-SHELL-READY")?;
+        term.write(b"ping\r")?;
+        wait_screen(&mut term, "SSH-FIXTURE-PONG-7f3a")?;
+        term.close()?;
+
+        let kh_text = fs::read_to_string(&approved_known_hosts)
+            .context("Expected OpenSSH to create known_hosts after approval")?;
+        ensure!(
+            kh_text.contains(&format!("[127.0.0.1]:{port}")),
+            "Expected approved known_hosts to record [127.0.0.1]:{port}, got: {kh_text}"
+        );
+
+        // Reconnecting now succeeds without prompting again.
+        let mut second = TerminalSession::ssh_with_askpass(
+            &host_password_only,
+            &approved_options,
+            Some(&secret),
+            30,
+            120,
+            100,
+        )?;
+        wait_screen(&mut second, "FIXTURE-SHELL-READY")?;
+        ensure!(
+            second.take_host_key_prompt().is_none(),
+            "Already trusted host must not prompt for host key again"
+        );
+        second.close()?;
+    }
+
+    // Case C: Changed host key with saved password MUST still fail without prompting to trust.
+    {
+        let other_pub = fs::read_to_string(root.join("changed_key.pub"))?;
+        fs::write(
+            &approved_known_hosts,
+            format!("[127.0.0.1]:{port} {}\n", other_pub.trim()),
+        )?;
+        let mut changed = TerminalSession::ssh_with_askpass(
+            &host_password_only,
+            &approved_options,
+            Some(&secret),
+            30,
+            120,
+            100,
+        )?;
+        wait_screen(&mut changed, "REMOTE HOST IDENTIFICATION HAS CHANGED")?;
+        wait_for("changed-key SSH session to exit", || {
+            Ok(changed.is_finished())
+        })?;
+        ensure!(
+            changed.take_host_key_prompt().is_none(),
+            "Changed host key must never trigger an interactive trust prompt"
+        );
+        changed.close()?;
+    }
+
+    // Case D: Without saved password + fresh known_hosts -> prompts inside ConPTY and trusts on `yes\r`.
+    {
+        let pty_known_hosts = work_dir.path().join("pty_case/known_hosts");
+        let pty_options = SshOptions {
+            known_hosts_file: Some(pty_known_hosts.clone()),
+        };
+        let host_with_key = Host {
+            id: "new-host-key".into(),
+            label: "New Host Interactive PTY".into(),
+            address: "127.0.0.1".into(),
+            port,
+            username: "ssh-fixture".into(),
+            identity_file: Some(root.join("client_key")),
+            ..Host::default()
+        };
+        let mut term = TerminalSession::ssh(&host_with_key, &pty_options, 30, 120, 100)?;
+        wait_screen(&mut term, "continue connecting")?;
+        term.write(b"yes\r")?;
+        wait_screen(&mut term, "FIXTURE-SHELL-READY")?;
+        term.close()?;
+        let kh_text = fs::read_to_string(&pty_known_hosts)?;
+        ensure!(
+            kh_text.contains(&format!("[127.0.0.1]:{port}")),
+            "Expected PTY approval to write known_hosts: {kh_text}"
+        );
+    }
+
+    fixture.stop()?;
+    Ok(())
+}
+
+fn wait_host_key_prompt(session: &TerminalSession) -> Result<ssh_transport::PendingHostKeyPrompt> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(prompt) = session.take_host_key_prompt() {
+            return Ok(prompt);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "Timed out waiting for SSH host-key confirmation prompt; terminal screen:\n{}",
+            session.contents()
+        );
+        thread::sleep(POLL);
+    }
+}
