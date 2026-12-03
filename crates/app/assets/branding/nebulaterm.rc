@@ -8,10 +8,10 @@
 #define VER_MINOR 4
 #endif
 #ifndef VER_PATCH
-#define VER_PATCH 7
+#define VER_PATCH 8
 #endif
 #ifndef VER_STR
-#define VER_STR "0.4.7"
+#define VER_STR "0.4.8"
 #endif
 
 1 VERSIONINFO
