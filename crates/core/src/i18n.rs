@@ -480,9 +480,10 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "terminal.cmd_placeholder",
-        "Enter command to send (Enter to execute)...",
-        "输入命令并按 Enter 发送至终端...",
+        "Enter command (Enter to send, Shift+Enter for newline, multiline paste supported)...",
+        "输入命令（Enter 发送，Shift+Enter 换行，支持多行粘贴）...",
     ),
+    ("terminal.back_to_terminal", "Back to Terminal", "返回终端"),
     (
         "terminal.status_running",
         "Process running · Check terminal output for connection & auth status",

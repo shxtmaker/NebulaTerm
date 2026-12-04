@@ -98,7 +98,11 @@ impl AssistantState {
                     .rows(5)
                     .placeholder(tr(lang, "ai.context_placeholder"))
             }),
-            command: input("", tr(lang, "ai.reviewed_cmd_placeholder"), window, cx),
+            command: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .auto_grow(1, 5)
+                    .placeholder(tr(lang, "ai.reviewed_cmd_placeholder"))
+            }),
             response: String::new(),
             status: tr(lang, "ai.initial_status").into(),
             reviewing: false,

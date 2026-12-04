@@ -664,6 +664,49 @@ impl Workspace {
         );
     }
 
+    /// 将文件管理面板绑定到当前活跃的 SSH 会话主机；若主机变化或尚未加载远端目录则自动刷新。
+    pub(crate) fn bind_files_to_active_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_sftp_host_config();
+        let active_sftp_host = self
+            .active_session
+            .and_then(|idx| self.sessions.get(idx))
+            .and_then(|tab| tab.host.as_ref())
+            .filter(|host| host.protocol.supports_sftp())
+            .cloned();
+        let Some(host) = active_sftp_host else {
+            return;
+        };
+        if !self.data.hosts.iter().any(|item| item.id == host.id) {
+            return;
+        }
+        let target_binding = SftpHostBinding::from_host(&host);
+        let host_changed = self.files.host_id.as_deref() != Some(host.id.as_str());
+        if host_changed {
+            if self.running_job() {
+                return;
+            }
+            self.files.host_id = Some(host.id);
+            self.files.remote_entries.clear();
+            self.files.loaded_host = None;
+            self.files.loaded_remote_path.clear();
+            self.files.selected_remote = None;
+            self.files
+                .remote_path
+                .update(cx, |state, cx| state.set_value(".", window, cx));
+        } else if self.files.remote_path.read(cx).value().trim().is_empty() {
+            self.files
+                .remote_path
+                .update(cx, |state, cx| state.set_value(".", window, cx));
+        }
+        if self.files.loaded_host.as_ref() != Some(&target_binding) && !self.running_job() {
+            self.run_sftp_list(cx);
+        }
+    }
+
     pub fn poll_files(&mut self, cx: &mut Context<Self>) {
         if let Some(job_result) = self.files.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             let lang = self.lang();

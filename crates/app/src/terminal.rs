@@ -935,16 +935,9 @@ impl TerminalView {
         self.send(bytes)
     }
 
-    /// 校验并发送单行命令（附带回车 `\r`），供快捷命令与底部广播输入框调用。
+    /// 校验并发送单行或多行命令（保留原分行并附带回车 `\r`），供快捷命令、审核命令与底部输入框调用。
     pub fn send_command_line(&mut self, command: &str, cx: &mut Context<Self>) -> Result<()> {
-        let trimmed = command.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            bail!("{}", tr(self.lang, "terminal.enter_cmd_first"));
-        }
-        if trimmed.chars().any(|ch| ch.is_control() && ch != '\t') {
-            bail!("{}", tr(self.lang, "terminal.ctrl_chars_err"));
-        }
-        let payload = format!("{trimmed}\r");
+        let payload = format_command_payload(command, self.lang)?;
         self.send(payload.as_bytes())?;
         cx.notify();
         Ok(())
@@ -2105,6 +2098,32 @@ fn indexed_rgb(index: u8) -> u32 {
     }
 }
 
+/// 将粘贴文本中的 `\r\n` 与独立 `\r` 规范化为 `\n`，完整保留原始分行结构与空白行。
+pub(crate) fn normalize_multiline_paste(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn is_disallowed_command_char(ch: char) -> bool {
+    (ch.is_control() && !matches!(ch, '\n' | '\t')) || matches!(ch, '\u{2028}' | '\u{2029}')
+}
+
+/// 校验并构造发送至终端的命令载荷：支持单行及多行命令，
+/// 完整保留原始分行、空白行与缩进，将换行规范化为 `\r` 并确保以 `\r` 结尾。
+pub(crate) fn format_command_payload(command: &str, lang: Lang) -> Result<String> {
+    let normalized = normalize_multiline_paste(command);
+    if normalized.trim().is_empty() {
+        bail!("{}", tr(lang, "terminal.enter_cmd_first"));
+    }
+    if normalized.chars().any(is_disallowed_command_char) {
+        bail!("{}", tr(lang, "terminal.ctrl_chars_err"));
+    }
+    let mut payload = normalized.replace('\n', "\r");
+    if !payload.ends_with('\r') {
+        payload.push('\r');
+    }
+    Ok(payload)
+}
+
 fn text_input_bytes(text: &str, bracketed: bool) -> Result<Vec<u8>> {
     // Reject rather than silently transform/execute a pasted script. ESC is also
     // rejected so clipboard data cannot close a bracketed-paste envelope early.
@@ -2360,6 +2379,34 @@ mod tests {
             b"\x1b[200~hello\x1b[201~"
         );
         assert!(text_input_bytes("", true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn multiline_command_paste_and_payload_preserve_original_line_breaks() {
+        assert_eq!(
+            normalize_multiline_paste("echo 1\r\necho 2\recho 3\n"),
+            "echo 1\necho 2\necho 3\n"
+        );
+        assert_eq!(normalize_multiline_paste("a\r\n\r\nb"), "a\n\nb");
+
+        assert_eq!(format_command_payload("ls -la", Lang::Zh).unwrap(), "ls -la\r");
+        assert_eq!(format_command_payload("ls -la\r\n", Lang::Zh).unwrap(), "ls -la\r");
+        assert_eq!(
+            format_command_payload("cd /tmp\r\nls -la\r\npwd", Lang::En).unwrap(),
+            "cd /tmp\rls -la\rpwd\r"
+        );
+        assert_eq!(
+            format_command_payload("echo 1\n\necho 3\n", Lang::En).unwrap(),
+            "echo 1\r\recho 3\r"
+        );
+        assert_eq!(
+            format_command_payload("if true; then\n  \techo ok\nfi\n\n", Lang::En).unwrap(),
+            "if true; then\r  \techo ok\rfi\r\r"
+        );
+
+        for invalid in ["", "   \n\r\n  ", "echo hi\x1b[31m", "bad\0cmd", "a\u{2028}b"] {
+            assert!(format_command_payload(invalid, Lang::Zh).is_err());
+        }
     }
 
     #[test]

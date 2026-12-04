@@ -158,40 +158,6 @@ pub fn compact_icon_button(
     compact_icon_button_base(id, kind, label).hover(|style| style.bg(theme::hover()))
 }
 
-/// 顶部一体栏专用轻量按钮，弱化外框以与标题栏底色自然融合。
-pub fn titlebar_icon_button(
-    id: impl Into<ElementId>,
-    kind: AppIcon,
-    label: impl Into<SharedString>,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .occlude()
-        .h(px(COMPACT_HEIGHT))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap_1p5()
-        .px_2p5()
-        .rounded_md()
-        .border_1()
-        .border_color(theme::subtle_border())
-        .bg(theme::panel().opacity(0.65))
-        .text_xs()
-        .text_color(theme::muted())
-        .whitespace_nowrap()
-        .cursor_pointer()
-        .hover(|style| {
-            style
-                .bg(theme::hover())
-                .border_color(theme::border())
-                .text_color(theme::text())
-        })
-        .child(icon(kind, 13.))
-        .child(label.into())
-}
-
 /// 顶部一体栏专用强调态按钮（如 AI 助手开关）。
 pub fn titlebar_accent_button(
     id: impl Into<ElementId>,

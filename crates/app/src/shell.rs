@@ -15,7 +15,7 @@ use core_model::{
     i18n::{Lang, audit_action_label, audit_outcome_label, display_group_name, tr},
 };
 use gpui::{prelude::*, *};
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{Enter as InputEnter, Input, InputEvent, InputState};
 use ssh_transport::{
     AskpassSecret, PendingHostKeyPrompt, RdpSessionHandle, SerialParams, SerialSession, SftpClient,
     TelnetSession, TerminalSession,
@@ -30,6 +30,8 @@ use workspace_store::{CredentialAction, OwnedCredentialAction, Store};
 const NOTICE_AUTO_DISMISS_AFTER: Duration = Duration::from_secs(30);
 /// 审计日志每页游标拉取条数。
 pub(crate) const AUDIT_PAGE_SIZE: usize = 200;
+const TERMINAL_CMD_CONTEXT: &str = "TerminalCommandInput";
+const CMD_CTX: &str = "TerminalCommandInput > Input";
 
 actions!(
     workspace,
@@ -39,7 +41,9 @@ actions!(
         NewWindow,
         ToggleAssistant,
         CloseTerminal,
-        NextTerminal
+        NextTerminal,
+        SendTerminalCommand,
+        PasteTerminalCommand
     ]
 );
 
@@ -51,9 +55,7 @@ pub enum Page {
     Forwards,
     Activity,
     Settings,
-    Sftp,
     Terminal,
-    Monitor,
 }
 
 pub struct SessionTab {
@@ -173,6 +175,7 @@ pub struct Workspace {
     pub audit_next_cursor: Option<i64>,
     pub monitor: Entity<ResourceMonitorView>,
     pub monitor_drawer_visible: bool,
+    pub files_view_visible: bool,
     pub broadcast_mode: bool,
     pub terminal_cmd_input: Entity<InputState>,
     pub updater_checking: bool,
@@ -281,11 +284,24 @@ fn command_audit_detail(label: &str, snippet_id: Option<&str>) -> String {
 /// 判断给定索引的终端标签当前是否处于可见状态。
 fn is_terminal_visible(
     page: Page,
+    files_view_visible: bool,
     active_session: Option<usize>,
     split_session: Option<usize>,
     index: usize,
 ) -> bool {
-    page == Page::Terminal && (active_session == Some(index) || split_session == Some(index))
+    page == Page::Terminal
+        && !files_view_visible
+        && (active_session == Some(index) || split_session == Some(index))
+}
+
+/// 判断系统资源监控抽屉当前是否处于可见状态（仅在已连接主机页面展示）。
+fn is_monitor_visible(
+    window_hidden: bool,
+    page: Page,
+    files_view_visible: bool,
+    monitor_drawer_visible: bool,
+) -> bool {
+    !window_hidden && page == Page::Terminal && !files_view_visible && monitor_drawer_visible
 }
 
 /// 构造安全的会话日志文件名。
@@ -859,6 +875,12 @@ impl Workspace {
             KeyBinding::new("ctrl-shift-a", ToggleAssistant, Some("Workspace")),
             KeyBinding::new("ctrl-shift-w", CloseTerminal, Some("Workspace")),
             KeyBinding::new("ctrl-tab", NextTerminal, Some("Workspace")),
+            KeyBinding::new("enter", SendTerminalCommand, Some(CMD_CTX)),
+            KeyBinding::new("shift-enter", InputEnter { secondary: true }, Some(CMD_CTX)),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-v", PasteTerminalCommand, Some(CMD_CTX)),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-v", PasteTerminalCommand, Some(CMD_CTX)),
         ]);
         let focus = cx.focus_handle();
         focus.focus(window);
@@ -914,11 +936,10 @@ impl Workspace {
             window,
             cx,
         );
-        let terminal_cmd_input = input("", tr(lang, "terminal.cmd_placeholder"), window, cx);
-        let cmd_sub = cx.subscribe_in(&terminal_cmd_input, window, |this, _, event, window, cx| {
-            if let InputEvent::PressEnter { secondary: false } = event {
-                this.send_terminal_command_input(window, cx);
-            }
+        let terminal_cmd_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .auto_grow(1, 6)
+                .placeholder(tr(lang, "terminal.cmd_placeholder"))
         });
 
         let assistant = AssistantState::new(lang, window, cx);
@@ -997,6 +1018,7 @@ impl Workspace {
             audit_next_cursor,
             monitor,
             monitor_drawer_visible: false,
+            files_view_visible: false,
             broadcast_mode: false,
             terminal_cmd_input,
             updater_checking: false,
@@ -1013,7 +1035,7 @@ impl Workspace {
             exit_overlay: None,
             exit_lock_focus: cx.focus_handle(),
             titlebar_drag_pending: false,
-            _subscriptions: vec![cmd_sub, new_group_sub],
+            _subscriptions: vec![new_group_sub],
             _refresh: refresh,
         };
         workspace.scan_ai_clis(cx);
@@ -1233,25 +1255,52 @@ impl Workspace {
 
     pub(crate) fn sync_terminal_visibility(&mut self, cx: &mut Context<Self>) {
         let page = self.page;
+        let files_open = self.files_view_visible;
         let active = self.active_session;
         let split = self.split_session;
         let hidden = self.window_hidden;
         for (index, tab) in self.sessions.iter().enumerate() {
-            let visible = !hidden && is_terminal_visible(page, active, split, index);
+            let visible = !hidden && is_terminal_visible(page, files_open, active, split, index);
             tab.terminal
                 .update(cx, |view, cx| view.set_visible(visible, cx));
         }
     }
 
     pub(crate) fn sync_monitor_visibility(&mut self, cx: &mut Context<Self>) {
-        let compact = self.page == Page::Terminal;
-        let visible = !self.window_hidden
-            && (self.page == Page::Monitor
-                || (self.page == Page::Terminal && self.monitor_drawer_visible));
+        let visible = is_monitor_visible(
+            self.window_hidden,
+            self.page,
+            self.files_view_visible,
+            self.monitor_drawer_visible,
+        );
         self.monitor.update(cx, |mon, cx| {
-            mon.set_compact(compact, cx);
+            mon.set_compact(true, cx);
             mon.set_visible(visible, cx);
         });
+    }
+
+    fn active_session_has_ssh_host(&self) -> bool {
+        self.active_session
+            .and_then(|idx| self.sessions.get(idx))
+            .and_then(|tab| tab.host.as_ref())
+            .is_some_and(|host| host.protocol == HostProtocol::Ssh)
+    }
+
+    fn set_terminal_files_visible(
+        &mut self,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.files_view_visible = visible;
+        if visible {
+            self.bind_files_to_active_session(window, cx);
+        } else if let Some(tab) = self.active_session.and_then(|i| self.sessions.get(i)) {
+            tab.terminal.read(cx).focus_handle().focus(window);
+        }
+        self.sync_terminal_visibility(cx);
+        self.sync_monitor_visibility(cx);
+        cx.notify();
     }
 
     fn sync_monitor_target(&mut self, cx: &mut Context<Self>) {
@@ -2112,6 +2161,7 @@ impl Workspace {
             terminal,
         });
         self.active_session = Some(self.sessions.len() - 1);
+        self.files_view_visible = false;
         self.page = Page::Terminal;
         self.sync_terminal_visibility(cx);
         self.sync_monitor_target(cx);
@@ -2773,6 +2823,7 @@ impl Workspace {
             self.stop_auto_tunnels_for_host(&host_id, cx);
         }
 
+        let prev_active = self.active_session;
         self.active_session = active_after_close(self.active_session, index, self.sessions.len());
         self.split_session = self
             .split_session
@@ -2785,12 +2836,19 @@ impl Workspace {
             })
             .filter(|split| Some(*split) != self.active_session);
         if let Some(active) = self.active_session {
-            self.sessions[active]
-                .terminal
-                .read(cx)
-                .focus_handle()
-                .focus(window);
+            if prev_active == Some(index) {
+                self.files_view_visible = false;
+            }
+            if !self.files_view_visible {
+                self.sessions[active]
+                    .terminal
+                    .read(cx)
+                    .focus_handle()
+                    .focus(window);
+            }
         } else {
+            self.files_view_visible = false;
+            self.monitor_drawer_visible = false;
             self.page = Page::Hosts;
         }
         self.sync_terminal_visibility(cx);
@@ -2801,15 +2859,20 @@ impl Workspace {
 
     fn activate_session(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let previous = self.active_session.replace(index);
+        if previous != Some(index) {
+            self.files_view_visible = false;
+        }
         if self.split_session == Some(index) {
             self.split_session = previous.filter(|old| *old != index);
         }
         self.page = Page::Terminal;
-        self.sessions[index]
-            .terminal
-            .read(cx)
-            .focus_handle()
-            .focus(window);
+        if !self.files_view_visible {
+            self.sessions[index]
+                .terminal
+                .read(cx)
+                .focus_handle()
+                .focus(window);
+        }
         self.sync_terminal_visibility(cx);
         self.sync_monitor_target(cx);
         self.sync_monitor_visibility(cx);
@@ -2821,26 +2884,18 @@ impl Workspace {
         command: &str,
         snippet_id: Option<&str>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let lang = self.lang();
-        let trimmed = command.trim();
-        if trimmed.is_empty() {
-            self.message(tr(lang, "terminal.enter_cmd_first"), true, cx);
-            return;
-        }
-        if command
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-        {
-            self.message(tr(lang, "terminal.ctrl_chars_err"), true, cx);
-            return;
+        if let Err(err) = crate::terminal::format_command_payload(command, lang) {
+            self.message(err.to_string(), true, cx);
+            return false;
         }
         if self.sessions.is_empty() {
             self.message(tr(lang, "terminal.open_session_first"), true, cx);
-            return;
+            return false;
         }
 
-        if self.broadcast_mode {
+        let delivered = if self.broadcast_mode {
             let mut sent = 0usize;
             let mut failed = 0usize;
             for tab in &self.sessions {
@@ -2875,6 +2930,7 @@ impl Workspace {
                     cx,
                 );
             }
+            sent > 0
         } else if let Some(tab) = self.active_session.and_then(|i| self.sessions.get(i)) {
             let host_id = tab.host.as_ref().map(|h| h.id.clone());
             let label = tab.label.clone();
@@ -2885,15 +2941,22 @@ impl Workspace {
                 Ok(()) => {
                     let detail = command_audit_detail(&label, snippet_id);
                     self.record(host_id, "command.send", &detail, "sent to terminal");
+                    true
                 }
-                Err(error) => self.message(
-                    format!("{}: {error}", tr(lang, "terminal.cmd_not_sent")),
-                    true,
-                    cx,
-                ),
+                Err(error) => {
+                    self.message(
+                        format!("{}: {error}", tr(lang, "terminal.cmd_not_sent")),
+                        true,
+                        cx,
+                    );
+                    false
+                }
             }
-        }
+        } else {
+            false
+        };
         cx.notify();
+        delivered
     }
 
     fn send_terminal_command_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2901,9 +2964,22 @@ impl Workspace {
         if cmd.trim().is_empty() {
             return;
         }
-        self.send_command_to_targets(&cmd, None, cx);
-        self.terminal_cmd_input
-            .update(cx, |state, cx| state.set_value("", window, cx));
+        if self.send_command_to_targets(&cmd, None, cx) {
+            self.terminal_cmd_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+    }
+
+    fn paste_terminal_command_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let normalized = crate::terminal::normalize_multiline_paste(&text);
+        self.terminal_cmd_input.update(cx, |state, cx| {
+            state.replace(normalized, window, cx);
+            let pos = state.cursor_position();
+            state.set_cursor_position(pos, window, cx);
+        });
     }
 
     pub fn confirm_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3007,9 +3083,9 @@ impl Workspace {
             } => {
                 if let Some(tab) = self.sessions.iter().find(|tab| tab.id == session_id) {
                     let host_id = tab.host.as_ref().map(|host| host.id.clone());
-                    let result = tab.terminal.update(cx, |view, _| {
-                        view.send(format!("{}\r", command.trim_end()).as_bytes())
-                    });
+                    let result = tab
+                        .terminal
+                        .update(cx, |view, cx| view.send_command_line(&command, cx));
                     match result {
                         Ok(()) => {
                             let detail = command_audit_detail(&label, snippet_id.as_deref());
@@ -3063,15 +3139,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let lang = self.lang();
-        if command.trim().is_empty() {
-            self.message(tr(lang, "terminal.enter_cmd_first"), true, cx);
-            return;
-        }
-        if command
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-        {
-            self.message(tr(lang, "terminal.ctrl_chars_err"), true, cx);
+        if let Err(err) = crate::terminal::format_command_payload(&command, lang) {
+            self.message(err.to_string(), true, cx);
             return;
         }
         if let Some(tab) = self.active_session.and_then(|i| self.sessions.get(i)) {
@@ -4872,7 +4941,7 @@ impl Workspace {
 
     fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let lang = self.lang();
-        let sidebar_visible = !matches!(self.page, Page::Terminal | Page::Sftp | Page::Monitor);
+        let sidebar_visible = self.page != Page::Terminal;
         let is_maximized = window.is_maximized();
         let is_fullscreen = window.is_fullscreen();
         let is_windows = cfg!(target_os = "windows");
@@ -4996,54 +5065,21 @@ impl Workspace {
                 )
             });
 
-        let workspace_switcher = segmented_group(30.)
-            .occlude()
-            .child(
-                segment_item(
-                    "vault-tab",
-                    Some(AppIcon::Server),
-                    tr(lang, "nav.hosts").to_owned(),
-                    sidebar_visible,
-                    theme::accent(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.page = Page::Hosts;
-                    this.sync_terminal_visibility(cx);
-                    this.sync_monitor_visibility(cx);
-                    cx.notify();
-                })),
+        let workspace_switcher = segmented_group(30.).occlude().child(
+            segment_item(
+                "vault-tab",
+                Some(AppIcon::Server),
+                tr(lang, "nav.hosts").to_owned(),
+                sidebar_visible,
+                theme::accent(),
             )
-            .child(
-                segment_item(
-                    "sftp-tab",
-                    Some(AppIcon::FolderOpen),
-                    tr(lang, "nav.files").to_owned(),
-                    self.page == Page::Sftp,
-                    theme::accent(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.page = Page::Sftp;
-                    this.sync_terminal_visibility(cx);
-                    this.sync_monitor_visibility(cx);
-                    cx.notify();
-                })),
-            )
-            .child(
-                segment_item(
-                    "monitor-tab",
-                    Some(AppIcon::Activity),
-                    tr(lang, "nav.monitor").to_owned(),
-                    self.page == Page::Monitor,
-                    theme::accent(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.page = Page::Monitor;
-                    this.sync_terminal_visibility(cx);
-                    this.sync_monitor_target(cx);
-                    this.sync_monitor_visibility(cx);
-                    cx.notify();
-                })),
-            );
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.page = Page::Hosts;
+                this.sync_terminal_visibility(cx);
+                this.sync_monitor_visibility(cx);
+                cx.notify();
+            })),
+        );
 
         let window_control_btn =
             |id: &'static str, kind: AppIcon, area: WindowControlArea, is_close: bool| {
@@ -5305,29 +5341,6 @@ impl Workspace {
                         })),
                     )
                     .child(
-                        titlebar_icon_button(
-                            "quick-lang-toggle",
-                            AppIcon::Languages,
-                            if lang == Lang::En {
-                                "EN / 中文"
-                            } else {
-                                "中文 / EN"
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let next = this.lang().toggle();
-                            this.set_language(next, window, cx);
-                        })),
-                    )
-                    .child(
-                        titlebar_icon_button(
-                            "new-window-tab-btn",
-                            AppIcon::AppWindow,
-                            tr(lang, "nav.new_window_short").to_owned(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.open_new_window(cx))),
-                    )
-                    .child(
                         titlebar_accent_button(
                             "ai-toggle",
                             AppIcon::Sparkles,
@@ -5390,307 +5403,394 @@ impl Workspace {
             })
     }
 
-    fn render_terminal(&self, cx: &mut Context<Self>) -> Div {
+    fn render_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let lang = self.lang();
         let mut body = div().flex().flex_col().size_full();
-        if let Some(index) = self.active_session
-            && let Some(tab) = self.sessions.get(index)
+        let active_info = self
+            .active_session
+            .and_then(|index| self.sessions.get(index))
+            .map(|tab| {
+                let term = tab.terminal.read(cx);
+                (
+                    term.localized_protocol_label(lang),
+                    term.protocol_icon(),
+                    term.is_recording(),
+                    term.twemoji_enabled(),
+                    term.syntax_highlight_enabled(),
+                    tab.label.clone(),
+                    tab.terminal.clone(),
+                )
+            });
+        if let Some((
+            proto,
+            proto_icon,
+            recording,
+            twemoji_on,
+            highlight_on,
+            tab_label,
+            active_terminal,
+        )) = active_info
         {
-            let term = tab.terminal.read(cx);
-            let proto = term.localized_protocol_label(lang);
-            let proto_icon = term.protocol_icon();
-            let recording = term.is_recording();
-            let twemoji_on = term.twemoji_enabled();
-            let highlight_on = term.syntax_highlight_enabled();
             let session_count = self.sessions.len();
-            let tab_label = tab.label.clone();
+            let files_open = self.files_view_visible;
+            let monitor_open = !files_open && self.monitor_drawer_visible;
+            let split_active = self.split_session.is_some();
+            let split_terminal = self
+                .split_session
+                .and_then(|i| self.sessions.get(i))
+                .map(|other| other.terminal.clone());
 
-            body = body
-                // 终端工具栏
+            let toolbar = div()
+                .h(px(42.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .bg(theme::panel())
+                .border_b_1()
+                .border_color(theme::border())
+                .child(icon_badge(proto_icon, proto, theme::green()))
                 .child(
                     div()
-                        .h(px(42.))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_4()
-                        .bg(theme::panel())
-                        .border_b_1()
-                        .border_color(theme::border())
-                        .child(icon_badge(proto_icon, proto, theme::green()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::text())
-                                .truncate()
-                                .child(tab_label.clone()),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            compact_icon_button(
-                                "term-record-toggle",
-                                AppIcon::CircleDot,
-                                if recording {
-                                    tr(lang, "terminal.recording_active").to_owned()
-                                } else {
-                                    tr(lang, "terminal.export_log").to_owned()
-                                },
-                            )
-                            .when(recording, |b| {
-                                b.bg(theme::red_soft())
-                                    .border_color(theme::red())
-                                    .text_color(theme::red())
-                            })
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    let lang = this.lang();
-                                    let log_dir = this.default_log_dir();
-                                    if let Some(active) =
-                                        this.active_session.and_then(|i| this.sessions.get(i))
-                                    {
-                                        let res = active.terminal.update(cx, |view, _| {
-                                            if view.is_recording() {
-                                                view.stop_recording()
-                                            } else {
-                                                let _ = std::fs::create_dir_all(&log_dir);
-                                                let path = log_dir
-                                                    .join(make_session_log_filename(&tab_label));
-                                                view.start_recording(path)
-                                            }
-                                        });
-                                        if let Err(err) = res {
-                                            this.message(
-                                                format!(
-                                                    "{}: {err:#}",
-                                                    tr(lang, "terminal.recording_error")
-                                                ),
-                                                true,
-                                                cx,
-                                            );
-                                        }
-                                        cx.notify();
-                                    }
-                                },
-                            )),
-                        )
-                        .child(
-                            compact_icon_button(
-                                "term-twemoji-toggle",
-                                AppIcon::Smile,
-                                tr(lang, "terminal.emoji_short").to_owned(),
-                            )
-                            .when(twemoji_on, |b| {
-                                b.bg(theme::accent_soft())
-                                    .border_color(theme::accent())
-                                    .text_color(theme::accent())
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(active) =
-                                    this.active_session.and_then(|i| this.sessions.get(i))
-                                {
-                                    active.terminal.update(cx, |view, cx| {
-                                        let next = !view.twemoji_enabled();
-                                        view.set_twemoji_enabled(next, cx);
-                                    });
-                                    cx.notify();
-                                }
-                            })),
-                        )
-                        .child(
-                            compact_icon_button(
-                                "term-highlight-toggle",
-                                AppIcon::Code,
-                                tr(lang, "terminal.highlight_short").to_owned(),
-                            )
-                            .when(highlight_on, |b| {
-                                b.bg(theme::accent_soft())
-                                    .border_color(theme::accent())
-                                    .text_color(theme::accent())
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(active) =
-                                    this.active_session.and_then(|i| this.sessions.get(i))
-                                {
-                                    active.terminal.update(cx, |view, cx| {
-                                        let next = !view.syntax_highlight_enabled();
-                                        view.set_syntax_highlight_enabled(next, cx);
-                                    });
-                                    cx.notify();
-                                }
-                            })),
-                        )
-                        .child(div().w(px(1.)).h(px(16.)).mx_0p5().bg(theme::border()))
-                        .child(
-                            compact_icon_button(
-                                "term-monitor-drawer",
-                                AppIcon::Activity,
-                                tr(lang, "nav.monitor").to_owned(),
-                            )
-                            .when(self.monitor_drawer_visible, |b| {
-                                b.bg(theme::accent_soft())
-                                    .border_color(theme::accent())
-                                    .text_color(theme::accent())
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.monitor_drawer_visible = !this.monitor_drawer_visible;
-                                this.sync_monitor_target(cx);
-                                this.sync_monitor_visibility(cx);
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            compact_icon_button(
-                                "split",
-                                AppIcon::Columns2,
-                                tr(lang, "terminal.split_view").to_owned(),
-                            )
-                            .when(self.split_session.is_some(), |b| {
-                                b.bg(theme::accent_soft())
-                                    .border_color(theme::accent())
-                                    .text_color(theme::accent())
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let lang = this.lang();
-                                this.split_session = if this.split_session.is_some() {
-                                    None
-                                } else {
-                                    (0..this.sessions.len())
-                                        .find(|i| Some(*i) != this.active_session)
-                                };
-                                if this.split_session.is_none() && this.sessions.len() < 2 {
-                                    this.message(tr(lang, "terminal.split_need_two"), false, cx);
-                                }
-                                this.sync_terminal_visibility(cx);
-                                cx.notify();
-                            })),
-                        ),
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text())
+                        .truncate()
+                        .child(tab_label.clone()),
                 )
-                // 快捷命令栏
-                .when(!self.data.snippets.is_empty(), |bar| {
+                .child(div().flex_1())
+                .when(!files_open, |bar| {
                     bar.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1p5()
-                            .px_4()
-                            .py_1p5()
-                            .bg(theme::sidebar())
-                            .border_b_1()
-                            .border_color(theme::border())
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .text_xs()
-                                    .text_color(theme::muted())
-                                    .child(
-                                        div()
-                                            .text_color(theme::accent())
-                                            .child(icon(AppIcon::Zap, 12.)),
-                                    )
-                                    .child(format!("{}:", tr(lang, "snippet.title"))),
-                            )
-                            .children(self.data.snippets.iter().enumerate().map(|(idx, snip)| {
-                                let cmd = snip.command.clone();
-                                let snip_id = snip.id.clone();
-                                compact_button(("quick-cmd", idx), snip.name.clone())
-                                    .h(px(24.))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send_command_to_targets(&cmd, Some(&snip_id), cx);
-                                    }))
-                            })),
+                        compact_icon_button(
+                            "term-record-toggle",
+                            AppIcon::CircleDot,
+                            if recording {
+                                tr(lang, "terminal.recording_active").to_owned()
+                            } else {
+                                tr(lang, "terminal.export_log").to_owned()
+                            },
+                        )
+                        .when(recording, |b| {
+                            b.bg(theme::red_soft())
+                                .border_color(theme::red())
+                                .text_color(theme::red())
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let lang = this.lang();
+                            let log_dir = this.default_log_dir();
+                            if let Some(active) =
+                                this.active_session.and_then(|i| this.sessions.get(i))
+                            {
+                                let res = active.terminal.update(cx, |view, _| {
+                                    if view.is_recording() {
+                                        view.stop_recording()
+                                    } else {
+                                        let _ = std::fs::create_dir_all(&log_dir);
+                                        let path =
+                                            log_dir.join(make_session_log_filename(&tab_label));
+                                        view.start_recording(path)
+                                    }
+                                });
+                                if let Err(err) = res {
+                                    this.message(
+                                        format!(
+                                            "{}: {err:#}",
+                                            tr(lang, "terminal.recording_error")
+                                        ),
+                                        true,
+                                        cx,
+                                    );
+                                }
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        compact_icon_button(
+                            "term-twemoji-toggle",
+                            AppIcon::Smile,
+                            tr(lang, "terminal.emoji_short").to_owned(),
+                        )
+                        .when(twemoji_on, |b| {
+                            b.bg(theme::accent_soft())
+                                .border_color(theme::accent())
+                                .text_color(theme::accent())
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(active) =
+                                this.active_session.and_then(|i| this.sessions.get(i))
+                            {
+                                active.terminal.update(cx, |view, cx| {
+                                    let next = !view.twemoji_enabled();
+                                    view.set_twemoji_enabled(next, cx);
+                                });
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        compact_icon_button(
+                            "term-highlight-toggle",
+                            AppIcon::Code,
+                            tr(lang, "terminal.highlight_short").to_owned(),
+                        )
+                        .when(highlight_on, |b| {
+                            b.bg(theme::accent_soft())
+                                .border_color(theme::accent())
+                                .text_color(theme::accent())
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(active) =
+                                this.active_session.and_then(|i| this.sessions.get(i))
+                            {
+                                active.terminal.update(cx, |view, cx| {
+                                    let next = !view.syntax_highlight_enabled();
+                                    view.set_syntax_highlight_enabled(next, cx);
+                                });
+                                cx.notify();
+                            }
+                        })),
                     )
                 })
-                // 终端视口 + 可选资源监控侧边抽屉
+                .when(files_open, |bar| {
+                    bar.child(
+                        compact_icon_button(
+                            "term-back-to-terminal",
+                            AppIcon::ArrowLeft,
+                            tr(lang, "terminal.back_to_terminal").to_owned(),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_terminal_files_visible(false, window, cx);
+                        })),
+                    )
+                })
+                .child(div().w(px(1.)).h(px(16.)).mx_0p5().bg(theme::border()))
                 .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .child(div().flex_1().min_w_0().child(tab.terminal.clone()))
-                        .when_some(
-                            self.split_session.and_then(|i| self.sessions.get(i)),
-                            |body, other| {
-                                body.child(
+                    compact_icon_button(
+                        "term-files-toggle",
+                        AppIcon::FolderOpen,
+                        tr(lang, "nav.files").to_owned(),
+                    )
+                    .when(files_open, |b| {
+                        b.bg(theme::accent_soft())
+                            .border_color(theme::accent())
+                            .text_color(theme::accent())
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let next = !this.files_view_visible;
+                        this.set_terminal_files_visible(next, window, cx);
+                    })),
+                )
+                .child(
+                    compact_icon_button(
+                        "term-monitor-drawer",
+                        AppIcon::Activity,
+                        tr(lang, "nav.monitor").to_owned(),
+                    )
+                    .when(monitor_open, |b| {
+                        b.bg(theme::accent_soft())
+                            .border_color(theme::accent())
+                            .text_color(theme::accent())
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.files_view_visible {
+                            this.files_view_visible = false;
+                            this.monitor_drawer_visible = true;
+                            if let Some(tab) =
+                                this.active_session.and_then(|i| this.sessions.get(i))
+                            {
+                                tab.terminal.read(cx).focus_handle().focus(window);
+                            }
+                        } else {
+                            this.monitor_drawer_visible = !this.monitor_drawer_visible;
+                        }
+                        this.sync_monitor_target(cx);
+                        if this.monitor_drawer_visible && this.active_session_has_ssh_host() {
+                            this.monitor.update(cx, |mon, cx| {
+                                if mon.mode() != crate::terminal::monitor_ui::MonitorMode::Remote {
+                                    mon.set_mode(
+                                        crate::terminal::monitor_ui::MonitorMode::Remote,
+                                        cx,
+                                    );
+                                }
+                            });
+                        }
+                        this.sync_terminal_visibility(cx);
+                        this.sync_monitor_visibility(cx);
+                        cx.notify();
+                    })),
+                )
+                .when(!files_open, |bar| {
+                    bar.child(
+                        compact_icon_button(
+                            "split",
+                            AppIcon::Columns2,
+                            tr(lang, "terminal.split_view").to_owned(),
+                        )
+                        .when(split_active, |b| {
+                            b.bg(theme::accent_soft())
+                                .border_color(theme::accent())
+                                .text_color(theme::accent())
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let lang = this.lang();
+                            this.split_session = if this.split_session.is_some() {
+                                None
+                            } else {
+                                (0..this.sessions.len()).find(|i| Some(*i) != this.active_session)
+                            };
+                            if this.split_session.is_none() && this.sessions.len() < 2 {
+                                this.message(tr(lang, "terminal.split_need_two"), false, cx);
+                            }
+                            this.sync_terminal_visibility(cx);
+                            cx.notify();
+                        })),
+                    )
+                });
+
+            body = body.child(toolbar);
+
+            if files_open {
+                body = body.child(div().flex_1().min_h_0().child(self.render_files(window, cx)));
+            } else {
+                body = body
+                    // 快捷命令栏
+                    .when(!self.data.snippets.is_empty(), |bar| {
+                        bar.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .px_4()
+                                .py_1p5()
+                                .bg(theme::sidebar())
+                                .border_b_1()
+                                .border_color(theme::border())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(theme::muted())
+                                        .child(
+                                            div()
+                                                .text_color(theme::accent())
+                                                .child(icon(AppIcon::Zap, 12.)),
+                                        )
+                                        .child(format!("{}:", tr(lang, "snippet.title"))),
+                                )
+                                .children(self.data.snippets.iter().enumerate().map(|(idx, snip)| {
+                                    let cmd = snip.command.clone();
+                                    let snip_id = snip.id.clone();
+                                    compact_button(("quick-cmd", idx), snip.name.clone())
+                                        .h(px(24.))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let _ = this.send_command_to_targets(
+                                                &cmd,
+                                                Some(&snip_id),
+                                                cx,
+                                            );
+                                        }))
+                                })),
+                        )
+                    })
+                    // 终端视口 + 可选资源监控侧边抽屉
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .child(div().flex_1().min_w_0().child(active_terminal))
+                            .when_some(split_terminal, |pane, other| {
+                                pane.child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .border_l_1()
                                         .border_color(theme::border())
-                                        .child(other.terminal.clone()),
+                                        .child(other),
                                 )
-                            },
-                        )
-                        .when(self.monitor_drawer_visible, |body| {
-                            body.child(
-                                div()
-                                    .w(px(500.))
-                                    .flex_shrink_0()
-                                    .h_full()
-                                    .border_l_1()
-                                    .border_color(theme::border())
-                                    .child(self.monitor.clone()),
-                            )
-                        }),
-                )
-                // 底部命令输入与广播栏
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_4()
-                        .py_2()
-                        .bg(theme::sidebar())
-                        .border_t_1()
-                        .border_color(theme::border())
-                        .child(
-                            icon_button(
-                                "toggle-broadcast",
-                                AppIcon::Radio,
-                                format!(
-                                    "{} · {}",
-                                    if self.broadcast_mode {
-                                        tr(lang, "broadcast.enable")
-                                    } else {
-                                        tr(lang, "broadcast.title")
-                                    },
-                                    session_count
-                                ),
-                            )
-                            .when(self.broadcast_mode, |b| {
-                                b.bg(theme::amber_soft())
-                                    .border_color(theme::amber())
-                                    .text_color(theme::amber())
                             })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.broadcast_mode = !this.broadcast_mode;
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.terminal_cmd_input).flex_1().min_w_0()),
-                        )
-                        .child(
-                            primary_icon_button(
-                                "send-bottom-cmd",
-                                AppIcon::Send,
-                                tr(lang, "ai.send").to_owned(),
+                            .when(self.monitor_drawer_visible, |pane| {
+                                pane.child(
+                                    div()
+                                        .w(px(500.))
+                                        .flex_shrink_0()
+                                        .h_full()
+                                        .border_l_1()
+                                        .border_color(theme::border())
+                                        .child(self.monitor.clone()),
+                                )
+                            }),
+                    )
+                    // 底部命令输入与广播栏
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_2()
+                            .px_4()
+                            .py_2()
+                            .bg(theme::sidebar())
+                            .border_t_1()
+                            .border_color(theme::border())
+                            .child(
+                                icon_button(
+                                    "toggle-broadcast",
+                                    AppIcon::Radio,
+                                    format!(
+                                        "{} · {}",
+                                        if self.broadcast_mode {
+                                            tr(lang, "broadcast.enable")
+                                        } else {
+                                            tr(lang, "broadcast.title")
+                                        },
+                                        session_count
+                                    ),
+                                )
+                                .when(self.broadcast_mode, |b| {
+                                    b.bg(theme::amber_soft())
+                                        .border_color(theme::amber())
+                                        .text_color(theme::amber())
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.broadcast_mode = !this.broadcast_mode;
+                                    cx.notify();
+                                })),
                             )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
+                            .child(
+                                div()
+                                    .id("terminal-cmd-input-wrap")
+                                    .key_context(TERMINAL_CMD_CONTEXT)
+                                    .on_action(cx.listener(
+                                        |this, _: &SendTerminalCommand, window, cx| {
+                                            this.send_terminal_command_input(window, cx);
+                                        },
+                                    ))
+                                    .on_action(cx.listener(
+                                        |this, _: &PasteTerminalCommand, window, cx| {
+                                            this.paste_terminal_command_input(window, cx);
+                                        },
+                                    ))
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.terminal_cmd_input).flex_1().min_w_0()),
+                            )
+                            .child(
+                                primary_icon_button(
+                                    "send-bottom-cmd",
+                                    AppIcon::Send,
+                                    tr(lang, "ai.send").to_owned(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.send_terminal_command_input(window, cx);
-                                },
-                            )),
-                        ),
-                );
+                                })),
+                            ),
+                    );
+            }
         }
         body
     }
@@ -5897,9 +5997,7 @@ impl Render for Workspace {
 
         let content = match self.page {
             Page::Hosts => self.render_hosts(window, cx).into_any_element(),
-            Page::Terminal => self.render_terminal(cx).into_any_element(),
-            Page::Sftp => self.render_files(window, cx).into_any_element(),
-            Page::Monitor => self.monitor.clone().into_any_element(),
+            Page::Terminal => self.render_terminal(window, cx).into_any_element(),
             Page::Settings => self.render_settings(window, cx).into_any_element(),
             _ => self.render_library(window, cx).into_any_element(),
         };
@@ -6000,10 +6098,9 @@ impl Render for Workspace {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .when(
-                        !matches!(self.page, Page::Terminal | Page::Sftp | Page::Monitor),
-                        |body| body.child(self.render_sidebar(cx)),
-                    )
+                    .when(self.page != Page::Terminal, |body| {
+                        body.child(self.render_sidebar(cx))
+                    })
                     .child(
                         div()
                             .flex()
@@ -6480,9 +6577,10 @@ mod tests {
     use super::{
         Confirmation, GroupInputResolution, MergeOutcome, NOTICE_AUTO_DISMISS_AFTER, Page,
         PersistOutcome, active_after_close, command_audit_detail, import_confirmation_description,
-        import_confirmation_description_for_lang, is_terminal_visible, make_session_log_filename,
-        merge_and_save_workspace, merge_and_save_workspace_with_credential_for_lang,
-        persist_workspace, persist_workspace_with_credential_for_lang, resolve_group_input,
+        import_confirmation_description_for_lang, is_monitor_visible, is_terminal_visible,
+        make_session_log_filename, merge_and_save_workspace,
+        merge_and_save_workspace_with_credential_for_lang, persist_workspace,
+        persist_workspace_with_credential_for_lang, resolve_group_input,
         should_auto_dismiss_notice, validate_new_group_only, validate_settings_preferences,
     };
     use core_model::{AuditEvent, Host, Preferences, WorkspaceData, i18n::Lang};
@@ -6688,11 +6786,21 @@ mod tests {
 
     #[test]
     fn terminal_visibility_only_marks_active_and_split_on_terminal_page() {
-        assert!(is_terminal_visible(Page::Terminal, Some(0), Some(2), 0));
-        assert!(!is_terminal_visible(Page::Terminal, Some(0), Some(2), 1));
-        assert!(is_terminal_visible(Page::Terminal, Some(0), Some(2), 2));
-        assert!(!is_terminal_visible(Page::Hosts, Some(0), Some(2), 0));
-        assert!(!is_terminal_visible(Page::Sftp, Some(0), Some(2), 2));
+        assert!(is_terminal_visible(Page::Terminal, false, Some(0), Some(2), 0));
+        assert!(!is_terminal_visible(Page::Terminal, false, Some(0), Some(2), 1));
+        assert!(is_terminal_visible(Page::Terminal, false, Some(0), Some(2), 2));
+        assert!(!is_terminal_visible(Page::Terminal, true, Some(0), Some(2), 0));
+        assert!(!is_terminal_visible(Page::Terminal, true, Some(0), Some(2), 2));
+        assert!(!is_terminal_visible(Page::Hosts, false, Some(0), Some(2), 0));
+    }
+
+    #[test]
+    fn monitor_visibility_requires_connected_terminal_without_files_overlay() {
+        assert!(is_monitor_visible(false, Page::Terminal, false, true));
+        assert!(!is_monitor_visible(false, Page::Terminal, true, true));
+        assert!(!is_monitor_visible(false, Page::Terminal, false, false));
+        assert!(!is_monitor_visible(false, Page::Hosts, false, true));
+        assert!(!is_monitor_visible(true, Page::Terminal, false, true));
     }
 
     #[test]
