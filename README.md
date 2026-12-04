@@ -6,7 +6,7 @@
 
 **基于 Rust 与 GPUI 构建的 GPU 加速多协议远程终端与 AI 运维工作台**
 
-[![Version](https://img.shields.io/badge/version-v0.4.9-9474f4?style=flat-square)](https://github.com/shxtmaker/NebulaTerm/tags)
+[![Version](https://img.shields.io/badge/version-v0.5.0-9474f4?style=flat-square)](https://github.com/shxtmaker/NebulaTerm/tags)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-GPUI%200.2-5bc0de?style=flat-square)](https://www.gpui.rs/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-6bd4a2?style=flat-square)](#平台支持矩阵)
@@ -54,6 +54,7 @@
 ### 终端引擎、SFTP、隧道与资源监控
 - **多标签与分屏**：支持远程会话与本地 PTY 终端标签页、分屏视图、语法高亮、Twemoji 彩色 Emoji 及会话日志自动/手动录制。
 - **命令广播与快捷命令库**：支持将命令广播至多个活跃终端；内置个人常用命令与多行脚本库，发送前强制弹出目标核对确认窗。
+- **交互密码提示保护与多行认证命令排队**：自动识别终端中的 `sudo` / `sudo-rs` / `su` / `doas` / `ssh` / `passwd` 等中英文密码与口令提示，底栏自动切换为独立单行掩码密码输入模式（支持显示/隐藏切换、自动剔除首尾换行、拦截多行误粘贴、提交后 `zeroize` 清零且绝不写入审计日志）；发送含交互认证命令的多行脚本时按顶层语句边界自动分段排队，认证通过回 Shell 后自动放行，失败耗尽自动暂停并提供「发送下一行 / 继续发送 / 取消剩余」控制；终端画布在密码提示态粘贴自动禁用 Bracketed Paste 包裹。
 - **ZMODEM 安全传输**：默认关闭自动接收，需在终端横幅确认接收目录；接收侧采用独立 `.part` 临时文件写入、拒绝符号链接/重解析点、校验 CRC 与 `ZEOF` 后落盘，同名文件自动顺延重命名（如 `foo (1).txt`）。*已知边界*：当前发送侧（`sz`）采用内存缓冲发送，适用于中小文件，大文件流式分块发送计划在后续迭代补齐。
 - **失败安全 SFTP 与在线编辑器**：单文件上传/下载、远程文本编辑保存及递归目录传输均走 `.part` 临时文件与安全替换（递归批量上传采用两阶段提交与全路径逆序 `.bak` 回滚，拒绝跟随符号链接）；在线编辑器引入严格首次载入态门禁，读取失败前禁用保存避免空内容覆盖远端文件。
 - **SSH 端口转发隧道与资源监控**：支持 `-L` / `-R` / `-D` 转发及主机连接自启；Windows/Linux 本机与远程 SSH 节点约 1.5s 周期采样 CPU、内存/Swap、网络与磁盘 I/O（macOS 支持远程 SSH 监控，本机监控显式提示暂不支持），采样与远程进程终止均强绑定主机身份与代际号。
@@ -79,7 +80,7 @@ NebulaTerm 仅将 AI 助手定位于**建议式诊断工作台**（绝不自动�
 | 维度 | 当前实现与定位 | 明确边界（非目标） |
 | :--- | :--- | :--- |
 | **存储位置** | 本机工作区 SQLite 数据库 `audit_events` 表（随工作区数据目录安全迁移一并迁移） | 面向个人桌面端操作回溯，**不是**防篡改合规审计系统或远程集中式 SIEM |
-| **记录事件** | 会话打开、快捷命令/广播发送摘要、SFTP 传输与远程编辑保存、隧道启停、RDP 启动、AI 审批请求/完成、工作区导入/合并/数据目录迁移 | 仅记录操作元数据与脱敏摘要；**不记录**主机登录密码、私钥正文或完整敏感命令参数 |
+| **记录事件** | 会话打开、快捷命令/广播发送摘要、SFTP 传输与远程编辑保存、隧道启停、RDP 启动、AI 审批请求/完成、工作区导入/合并/数据目录迁移 | 仅记录操作元数据与脱敏摘要；**不记录**主机登录密码、终端交互密码、私钥正文或完整敏感命令参数 |
 | **脱敏与展示** | 写入前经过启发式脱敏；设置页展示数据库真实总数与最新摘要，详情页按 `sequence` 游标分页（默认首屏 200 条，支持「加载更多（+200）」） | 启发式脱敏无法保证识别全部专有密钥格式，请勿在标签或备注中存放明文凭据 |
 
 ---
@@ -101,7 +102,7 @@ NebulaTerm 仅将 AI 助手定位于**建议式诊断工作台**（绝不自动�
 
 ```text
 NebulaTerm/
-├── Cargo.toml                      # Workspace 清单（v0.4.9，Rust Edition 2024）
+├── Cargo.toml                      # Workspace 清单（v0.5.0，Rust Edition 2024）
 ├── rust-toolchain.toml             # 固定 Rust stable 工具链及 rustfmt / clippy 组件
 ├── LICENSE                         # MIT 开源许可证
 ├── THIRD-PARTY-NOTICES.md          # 第三方依赖许可汇总（源自 Cargo.lock 元数据）
@@ -177,15 +178,15 @@ cargo build --release -p nebulaterm --locked
 
 ```powershell
 # Windows x86_64（生成图形化向导 setup.exe 与 portable.zip）
-.\scripts\package-windows.ps1 -Version 0.4.9 -OutDir dist\v0.4.9
+.\scripts\package-windows.ps1 -Version 0.5.0 -OutDir dist\v0.5.0
 
 # 使用仓库外离线 Ed25519 私钥签发 SHA256SUMS.txt.sig 并发布 Release
-.\scripts\publish-release.ps1 -Tag v0.4.9 -DistDir dist\v0.4.9 -SigningKeyPath "$env:USERPROFILE\.nebulaterm-release-keys\release-signing.key"
+.\scripts\publish-release.ps1 -Tag v0.5.0 -DistDir dist\v0.5.0 -SigningKeyPath "$env:USERPROFILE\.nebulaterm-release-keys\release-signing.key"
 ```
 
 ```bash
 # Linux x86_64（生成 .deb 与 .tar.gz，内含支持 --prefix / --interactive 的 install.sh）
-bash scripts/package-linux.sh --version 0.4.9 --out-dir dist/v0.4.9
+bash scripts/package-linux.sh --version 0.5.0 --out-dir dist/v0.5.0
 ```
 
 ---
