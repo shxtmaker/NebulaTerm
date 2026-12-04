@@ -585,6 +585,52 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
         "The selected session is closed. Nothing was executed.",
         "所选终端会话已关闭，未执行任何操作。",
     ),
+    (
+        "terminal.enter_password_first",
+        "Enter a password first.",
+        "请先输入密码。",
+    ),
+    (
+        "terminal.password_multiline_err",
+        "Passwords cannot contain multiple lines; nothing was sent.",
+        "密码不能包含多行换行符，本次未发送任何内容。",
+    ),
+    (
+        "terminal.password_ctrl_chars_err",
+        "Passwords must not contain terminal control characters.",
+        "密码中不能包含终端控制字符。",
+    ),
+    (
+        "terminal.password_placeholder",
+        "Enter password for active terminal prompt (Enter to submit)",
+        "输入当前终端提示的密码（按 Enter 提交，已掩码隐藏）",
+    ),
+    ("terminal.password_mode_badge", "Password", "密码输入"),
+    ("terminal.send_password", "Submit", "提交密码"),
+    (
+        "terminal.password_not_sent",
+        "Password not sent",
+        "密码发送失败",
+    ),
+    ("terminal.show_password", "Show", "显示"),
+    ("terminal.hide_password", "Hide", "隐藏"),
+    ("terminal.queue_badge", "Auth Queue", "认证队列"),
+    (
+        "terminal.queue_send_next_line",
+        "Send Next Line",
+        "发送下一行",
+    ),
+    ("terminal.queue_resume_all", "Resume", "继续发送"),
+    (
+        "terminal.queue_cancel_remaining",
+        "Cancel Remaining",
+        "取消剩余",
+    ),
+    (
+        "terminal.queue_cancelled",
+        "Remaining queued commands cancelled.",
+        "已取消队列中的剩余命令。",
+    ),
     // Quick Commands (Snippets)
     ("snippet.title", "Quick Commands", "快捷命令"),
     (

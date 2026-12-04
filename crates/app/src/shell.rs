@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use workspace_store::{CredentialAction, OwnedCredentialAction, Store};
+use zeroize::Zeroize;
 
 /// 主页面顶部提示消息自动消失时长（30 秒）。
 const NOTICE_AUTO_DISMISS_AFTER: Duration = Duration::from_secs(30);
@@ -32,6 +33,8 @@ const NOTICE_AUTO_DISMISS_AFTER: Duration = Duration::from_secs(30);
 pub(crate) const AUDIT_PAGE_SIZE: usize = 200;
 const TERMINAL_CMD_CONTEXT: &str = "TerminalCommandInput";
 const CMD_CTX: &str = "TerminalCommandInput > Input";
+const TERMINAL_PWD_CONTEXT: &str = "TerminalPasswordInput";
+const PWD_CTX: &str = "TerminalPasswordInput > Input";
 pub(crate) const ASSISTANT_CMD_CONTEXT: &str = "AssistantCommandInput";
 const AI_CMD_CTX: &str = "AssistantCommandInput > Input";
 
@@ -46,6 +49,8 @@ actions!(
         NextTerminal,
         SendTerminalCommand,
         PasteTerminalCommand,
+        SendTerminalPassword,
+        PasteTerminalPassword,
         ReviewAssistantCommand,
         PasteAssistantCommand
     ]
@@ -588,6 +593,9 @@ pub struct Workspace {
     pub files_view_visible: bool,
     pub broadcast_mode: bool,
     pub terminal_cmd_input: Entity<InputState>,
+    pub terminal_password_input: Entity<InputState>,
+    terminal_password_masked: bool,
+    active_password_prompt: Option<String>,
     pub updater_checking: bool,
     pub updater_downloading: bool,
     pub updater_outcome: Option<Result<UpdateCheckOutcome, String>>,
@@ -1344,6 +1352,12 @@ impl Workspace {
             KeyBinding::new("cmd-v", PasteTerminalCommand, Some(CMD_CTX)),
             #[cfg(not(target_os = "macos"))]
             KeyBinding::new("ctrl-v", PasteTerminalCommand, Some(CMD_CTX)),
+            KeyBinding::new("enter", SendTerminalPassword, Some(PWD_CTX)),
+            KeyBinding::new("shift-enter", SendTerminalPassword, Some(PWD_CTX)),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-v", PasteTerminalPassword, Some(PWD_CTX)),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-v", PasteTerminalPassword, Some(PWD_CTX)),
             KeyBinding::new("enter", ReviewAssistantCommand, Some(AI_CMD_CTX)),
             KeyBinding::new(
                 "shift-enter",
@@ -1414,6 +1428,11 @@ impl Workspace {
                 .auto_grow(1, 6)
                 .placeholder(tr(lang, "terminal.cmd_placeholder"))
         });
+        let terminal_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(tr(lang, "terminal.password_placeholder"))
+        });
 
         let assistant = AssistantState::new(lang, window, cx);
         let files = FilesState::new(lang, window, cx);
@@ -1425,16 +1444,17 @@ impl Workspace {
         let audit_next_cursor = audit_page.next_before_sequence;
         let audit: Vec<AuditEvent> = audit_page.items.into_iter().map(|r| r.event).collect();
 
-        let refresh = cx.spawn(async move |this, cx| {
+        let refresh = cx.spawn_in(window, async move |this, cx| {
             loop {
                 smol::Timer::after(std::time::Duration::from_millis(80)).await;
                 if this
-                    .update(cx, |this, cx| {
+                    .update_in(cx, |this, window, cx| {
                         this.poll_assistant(cx);
                         this.poll_files(cx);
                         this.poll_updater(cx);
                         this.poll_drop_uploads(cx);
                         this.poll_host_key_prompts(cx);
+                        this.poll_active_terminal_password_prompt(window, cx);
                         this.poll_rdp_handles();
                         this.poll_notice_expiry(cx);
                         if !this.tunnels.is_empty() && this.page == Page::Forwards {
@@ -1494,6 +1514,9 @@ impl Workspace {
             files_view_visible: false,
             broadcast_mode: false,
             terminal_cmd_input,
+            terminal_password_input,
+            terminal_password_masked: true,
+            active_password_prompt: None,
             updater_checking: false,
             updater_downloading: false,
             updater_outcome: None,
@@ -1589,6 +1612,10 @@ impl Workspace {
             let cmd_placeholder = tr(lang, "terminal.cmd_placeholder").to_owned();
             self.terminal_cmd_input.update(cx, |state, cx| {
                 state.set_placeholder(cmd_placeholder, window, cx);
+            });
+            let pwd_placeholder = tr(lang, "terminal.password_placeholder").to_owned();
+            self.terminal_password_input.update(cx, |state, cx| {
+                state.set_placeholder(pwd_placeholder, window, cx);
             });
             let cli_placeholder = tr(lang, "ai.cli_executable_placeholder").to_owned();
             self.setting_cli.update(cx, |state, cx| {
@@ -3372,6 +3399,7 @@ impl Workspace {
             self.monitor_drawer_visible = false;
             self.page = Page::Hosts;
         }
+        self.reset_terminal_password_input(window, cx);
         self.sync_terminal_visibility(cx);
         self.sync_monitor_target(cx);
         self.sync_monitor_visibility(cx);
@@ -3382,6 +3410,7 @@ impl Workspace {
         let previous = self.active_session.replace(index);
         if previous != Some(index) {
             self.files_view_visible = false;
+            self.reset_terminal_password_input(window, cx);
         }
         if self.split_session == Some(index) {
             self.split_session = previous.filter(|old| *old != index);
@@ -3425,12 +3454,196 @@ impl Workspace {
         }
     }
 
+    fn reset_terminal_password_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_password_masked = true;
+        self.active_password_prompt = None;
+        self.terminal_password_input.update(cx, |state, cx| {
+            state.set_masked(true, window, cx);
+            state.set_value("", window, cx);
+        });
+    }
+
+    fn poll_active_terminal_password_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_prompt = if self.page == Page::Terminal && !self.broadcast_mode {
+            self.active_session
+                .and_then(|i| self.sessions.get(i))
+                .and_then(|tab| tab.terminal.read(cx).password_prompt_hint())
+        } else {
+            None
+        };
+        if next_prompt == self.active_password_prompt {
+            return;
+        }
+        let was_active = self.active_password_prompt.is_some();
+        let now_active = next_prompt.is_some();
+        self.active_password_prompt = next_prompt;
+
+        if !was_active && now_active {
+            // 刚进入密码提示态：默认掩码并清空旧缓冲；若焦点原先在底栏命令框，无缝转移至密码框。
+            // 若用户在提示尚未到达时已抢先输入单行字符，将其一并迁移至掩码密码框避免吞字。
+            let cmd_focused = self
+                .terminal_cmd_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            let mut carried = if cmd_focused {
+                let raw = self.terminal_cmd_input.read(cx).value().to_string();
+                if !raw.is_empty() && !raw.contains(['\r', '\n']) {
+                    raw
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            self.terminal_password_masked = true;
+            self.terminal_password_input.update(cx, |state, cx| {
+                state.set_masked(true, window, cx);
+                state.set_value("", window, cx);
+                if !carried.is_empty() {
+                    state.replace(carried.clone(), window, cx);
+                    let pos = state.cursor_position();
+                    state.set_cursor_position(pos, window, cx);
+                }
+            });
+            if !carried.is_empty() {
+                carried.zeroize();
+                self.terminal_cmd_input
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+            }
+            if cmd_focused {
+                self.terminal_password_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window);
+            }
+        } else if was_active && !now_active {
+            // 离开密码提示态：立即清空密码输入避免残留，若焦点仍在密码框则平滑还给命令框。
+            let pwd_focused = self
+                .terminal_password_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            self.terminal_password_masked = true;
+            self.terminal_password_input.update(cx, |state, cx| {
+                state.set_masked(true, window, cx);
+                state.set_value("", window, cx);
+            });
+            if pwd_focused {
+                self.terminal_cmd_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window);
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_terminal_password_mask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_password_masked = !self.terminal_password_masked;
+        let masked = self.terminal_password_masked;
+        self.terminal_password_input.update(cx, |state, cx| {
+            state.set_masked(masked, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn send_terminal_password_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        let mut secret = self.terminal_password_input.read(cx).value().to_string();
+        if secret.trim_matches(['\r', '\n']).is_empty() {
+            secret.zeroize();
+            self.message(tr(lang, "terminal.enter_password_first"), true, cx);
+            return;
+        }
+        let Some(tab) = self.active_session.and_then(|i| self.sessions.get(i)) else {
+            secret.zeroize();
+            self.message(tr(lang, "terminal.open_session_first"), true, cx);
+            return;
+        };
+        let result = tab
+            .terminal
+            .update(cx, |view, cx| view.send_password_input(&secret, cx));
+        secret.zeroize();
+        match result {
+            Ok(()) => {
+                // 密码提交绝不写入审计日志，并在发送后立即清空输入框。
+                self.terminal_password_input
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+            }
+            Err(error) => {
+                self.message(
+                    format!("{}: {error}", tr(lang, "terminal.password_not_sent")),
+                    true,
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    fn paste_terminal_password_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let mut trimmed = text.trim_matches(['\r', '\n']).to_owned();
+        if trimmed.contains(['\r', '\n']) {
+            trimmed.zeroize();
+            self.message(tr(self.lang(), "terminal.password_multiline_err"), true, cx);
+            return;
+        }
+        let to_insert = trimmed.clone();
+        trimmed.zeroize();
+        self.terminal_password_input.update(cx, |state, cx| {
+            state.replace(to_insert, window, cx);
+            let pos = state.cursor_position();
+            state.set_cursor_position(pos, window, cx);
+        });
+    }
+
     fn send_terminal_command_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        // 竞态兜底：若终端刚刚出现密码提示但底栏尚未切换，仍强制走安全密码提交路径，
+        // 避免首尾换行/多行被误发消耗 sudo 认证次数，且绝不记录明文密码到审计日志。
+        if !self.broadcast_mode
+            && let Some(tab) = self.active_session.and_then(|i| self.sessions.get(i))
+            && tab.terminal.read(cx).is_at_password_prompt()
+        {
+            let mut secret = self.terminal_cmd_input.read(cx).value().to_string();
+            if secret.trim_matches(['\r', '\n']).is_empty() {
+                secret.zeroize();
+                self.message(tr(lang, "terminal.enter_password_first"), true, cx);
+                return;
+            }
+            let result = tab
+                .terminal
+                .update(cx, |view, cx| view.send_password_input(&secret, cx));
+            secret.zeroize();
+            match result {
+                Ok(()) => {
+                    self.terminal_cmd_input
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                }
+                Err(error) => {
+                    self.message(
+                        format!("{}: {error}", tr(lang, "terminal.password_not_sent")),
+                        true,
+                        cx,
+                    );
+                }
+            }
+            cx.notify();
+            return;
+        }
+
         let cmd = self.terminal_cmd_input.read(cx).value().to_string();
         if cmd.trim().is_empty() {
             return;
         }
-        let lang = self.lang();
         let descriptors = self.session_target_descriptors();
         match plan_bottom_input_command(
             &descriptors,
@@ -6256,9 +6469,15 @@ impl Workspace {
                                 )
                             }),
                     )
-                    // 底部命令输入与广播栏
-                    .child(
-                        div()
+                    // 底部命令输入与广播栏（检测到交互密码提示时自动切换为单行掩码密码输入模式）
+                    .child({
+                        let password_prompt_hint = if !self.broadcast_mode {
+                            self.active_password_prompt.clone()
+                        } else {
+                            None
+                        };
+                        let in_password_mode = password_prompt_hint.is_some();
+                        let mut bar = div()
                             .flex()
                             .items_end()
                             .gap_2()
@@ -6266,7 +6485,11 @@ impl Workspace {
                             .py_2()
                             .bg(theme::sidebar())
                             .border_t_1()
-                            .border_color(theme::border())
+                            .border_color(if in_password_mode {
+                                theme::amber().opacity(0.65)
+                            } else {
+                                theme::border()
+                            })
                             .child(
                                 icon_button(
                                     "toggle-broadcast",
@@ -6287,44 +6510,132 @@ impl Workspace {
                                         .text_color(theme::amber())
                                 })
                                 .on_click(cx.listener(
-                                    |this, _, _, cx| {
+                                    |this, _, window, cx| {
                                         this.broadcast_mode = !this.broadcast_mode;
+                                        this.poll_active_terminal_password_prompt(window, cx);
                                         cx.notify();
                                     },
                                 )),
-                            )
-                            .child(
-                                div()
-                                    .id("terminal-cmd-input-wrap")
-                                    .key_context(TERMINAL_CMD_CONTEXT)
-                                    .on_action(cx.listener(
-                                        |this, _: &SendTerminalCommand, window, cx| {
+                            );
+                        if let Some(prompt_hint) = password_prompt_hint {
+                            let mask_icon = if self.terminal_password_masked {
+                                AppIcon::Eye
+                            } else {
+                                AppIcon::EyeOff
+                            };
+                            let mask_label = if self.terminal_password_masked {
+                                tr(lang, "terminal.show_password")
+                            } else {
+                                tr(lang, "terminal.hide_password")
+                            };
+                            bar = bar
+                                .child(
+                                    div()
+                                        .h(px(CONTROL_HEIGHT))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_2p5()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(theme::amber().opacity(0.55))
+                                        .bg(theme::amber_soft())
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::amber())
+                                        .max_w(px(260.))
+                                        .child(icon(AppIcon::Lock, 13.))
+                                        .child(div().truncate().child(format!(
+                                            "{} · {prompt_hint}",
+                                            tr(lang, "terminal.password_mode_badge")
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .id("terminal-pwd-input-wrap")
+                                        .key_context(TERMINAL_PWD_CONTEXT)
+                                        .on_action(cx.listener(
+                                            |this, _: &SendTerminalPassword, window, cx| {
+                                                this.send_terminal_password_input(window, cx);
+                                            },
+                                        ))
+                                        .on_action(cx.listener(
+                                            |this, _: &PasteTerminalPassword, window, cx| {
+                                                this.paste_terminal_password_input(window, cx);
+                                            },
+                                        ))
+                                        .flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            Input::new(&self.terminal_password_input)
+                                                .flex_1()
+                                                .min_w_0(),
+                                        ),
+                                )
+                                .child(
+                                    icon_button(
+                                        "toggle-terminal-pwd-mask",
+                                        mask_icon,
+                                        mask_label.to_owned(),
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.toggle_terminal_password_mask(window, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    primary_icon_button(
+                                        "send-bottom-pwd",
+                                        AppIcon::Send,
+                                        tr(lang, "terminal.send_password").to_owned(),
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.send_terminal_password_input(window, cx);
+                                        },
+                                    )),
+                                );
+                        } else {
+                            bar = bar
+                                .child(
+                                    div()
+                                        .id("terminal-cmd-input-wrap")
+                                        .key_context(TERMINAL_CMD_CONTEXT)
+                                        .on_action(cx.listener(
+                                            |this, _: &SendTerminalCommand, window, cx| {
+                                                this.send_terminal_command_input(window, cx);
+                                            },
+                                        ))
+                                        .on_action(cx.listener(
+                                            |this, _: &PasteTerminalCommand, window, cx| {
+                                                this.paste_terminal_command_input(window, cx);
+                                            },
+                                        ))
+                                        .flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            Input::new(&self.terminal_cmd_input).flex_1().min_w_0(),
+                                        ),
+                                )
+                                .child(
+                                    primary_icon_button(
+                                        "send-bottom-cmd",
+                                        AppIcon::Send,
+                                        tr(lang, "ai.send").to_owned(),
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
                                             this.send_terminal_command_input(window, cx);
                                         },
-                                    ))
-                                    .on_action(cx.listener(
-                                        |this, _: &PasteTerminalCommand, window, cx| {
-                                            this.paste_terminal_command_input(window, cx);
-                                        },
-                                    ))
-                                    .flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.terminal_cmd_input).flex_1().min_w_0()),
-                            )
-                            .child(
-                                primary_icon_button(
-                                    "send-bottom-cmd",
-                                    AppIcon::Send,
-                                    tr(lang, "ai.send").to_owned(),
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.send_terminal_command_input(window, cx);
-                                    },
-                                )),
-                            ),
-                    );
+                                    )),
+                                );
+                        }
+                        bar
+                    });
             }
         }
         body
@@ -8455,6 +8766,324 @@ mod tests {
                                         Ok(())
                                     })
                                     .map_err(|e| format!("AI input step failed: {e}"))??;
+
+                                Ok(())
+                            })
+                            .await;
+
+                            if let Some(prev) = prev_clipboard {
+                                let _ = cx.update(|cx| cx.write_to_clipboard(prev));
+                            }
+                            if let Err(err) = run_err {
+                                *failure.lock().unwrap() = Some(err);
+                            }
+                            let _ = cx.update(|cx| cx.quit());
+                        })
+                        .detach();
+
+                        cx.new(|cx| gpui_component::Root::new(ws, window, cx))
+                    },
+                );
+            }
+        });
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        if let Some(err) = failure.lock().unwrap().take() {
+            panic!("{err}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires interactive Windows GPUI session; run with --ignored"]
+    fn real_workspace_sudo_password_mode_and_multiline_queue() {
+        use super::{SessionTab, Workspace};
+        use crate::terminal::TerminalView;
+        use gpui::{
+            AppContext as _, Bounds, ClipboardItem, Focusable as _, Keystroke, WindowBounds,
+            WindowOptions, point, px, size,
+        };
+        use ssh_transport::TerminalViewport;
+        use std::sync::{Arc, Mutex};
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("nebulaterm-sudo-pwd-test-{}", core_model::new_id()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("workspace.db");
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let failure = Arc::new(Mutex::new(None::<String>));
+
+        gpui::Application::new().run({
+            let temp_dir = temp_dir.clone();
+            let db_path = db_path.clone();
+            let captured = captured.clone();
+            let failure = failure.clone();
+            move |cx| {
+                gpui_component::init(cx);
+                let _ = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(1400.), px(820.)),
+                        ))),
+                        show: true,
+                        focus: true,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let store = Store::open(&db_path).unwrap();
+                        let data = store.load().unwrap();
+                        let ws = cx.new(|cx| {
+                            let mut w = Workspace::new(store, data, temp_dir.clone(), window, cx);
+                            let term =
+                                cx.new(|cx| TerminalView::new_test_capture(captured.clone(), cx));
+                            w.sessions.push(SessionTab {
+                                id: "capture-sudo-tab".into(),
+                                label: "Capture Sudo".into(),
+                                host: None,
+                                terminal: term,
+                            });
+                            w.active_session = Some(0);
+                            w.page = Page::Terminal;
+                            w
+                        });
+
+                        let ws_drive = ws.clone();
+                        let window_handle = window.window_handle();
+                        cx.spawn(async move |cx| {
+                            smol::Timer::after(Duration::from_millis(120)).await;
+                            let prev_clipboard = cx
+                                .update(|cx| cx.read_from_clipboard())
+                                .ok()
+                                .flatten();
+
+                            let run_err: Result<(), String> = (async {
+                                // 1. 发送含 sudo 的多行命令：仅立即写入首行 sudo，后续行进入队列暂存
+                                window_handle
+                                    .update(cx, |_, window, cx| {
+                                        ws_drive.update(cx, |w, cx| {
+                                            w.terminal_cmd_input.update(cx, |state, cx| {
+                                                state.set_value(
+                                                    "sudo -k true\necho step2\necho step3",
+                                                    window,
+                                                    cx,
+                                                );
+                                                state.focus_handle(cx).focus(window);
+                                            });
+                                        });
+                                        window.refresh();
+                                    })
+                                    .map_err(|e| format!("focus cmd input failed: {e}"))?;
+                                smol::Timer::after(Duration::from_millis(60)).await;
+
+                                window_handle
+                                    .update(cx, |_, window, cx| {
+                                        let _ = window.dispatch_keystroke(
+                                            Keystroke::parse("enter").unwrap(),
+                                            cx,
+                                        );
+                                        let bytes = captured.lock().unwrap().clone();
+                                        if bytes != b"sudo -k true\r" {
+                                            return Err(format!(
+                                                "expected only first sudo segment, got {bytes:?}"
+                                            ));
+                                        }
+                                        let has_queue = ws_drive.read(cx).sessions[0]
+                                            .terminal
+                                            .read(cx)
+                                            .has_pending_command_queue();
+                                        if !has_queue {
+                                            return Err(
+                                                "remaining lines after sudo should be queued".into()
+                                            );
+                                        }
+                                        captured.lock().unwrap().clear();
+                                        Ok(())
+                                    })
+                                    .map_err(|e| format!("send multiline sudo failed: {e}"))??;
+
+                                // 2. 终端出现 `[sudo: authenticate] Password: `，自动切入单行掩码密码模式并转移焦点
+                                window_handle
+                                    .update(cx, |_, window, cx| {
+                                        let mut parser = vt100::Parser::new(10, 80, 0);
+                                        parser.process(
+                                            b"alice@ubuntu:~$ sudo -k true\r\n[sudo: authenticate] Password: ",
+                                        );
+                                        let vp = TerminalViewport::from_parser(&parser, 2);
+                                        ws_drive.update(cx, |w, cx| {
+                                            w.sessions[0]
+                                                .terminal
+                                                .update(cx, |view, cx| {
+                                                    view.set_test_viewport_for_test(vp, cx)
+                                                });
+                                            w.poll_active_terminal_password_prompt(window, cx);
+                                        });
+                                        window.refresh();
+                                    })
+                                    .map_err(|e| format!("enter password mode failed: {e}"))?;
+                                smol::Timer::after(Duration::from_millis(60)).await;
+
+                                window_handle
+                                    .update(cx, |_, window, cx| {
+                                        let w = ws_drive.read(cx);
+                                        if w.active_password_prompt.as_deref()
+                                            != Some("[sudo: authenticate] Password:")
+                                        {
+                                            return Err(format!(
+                                                "unexpected active_password_prompt: {:?}",
+                                                w.active_password_prompt
+                                            ));
+                                        }
+                                        if !w
+                                            .terminal_password_input
+                                            .read(cx)
+                                            .focus_handle(cx)
+                                            .is_focused(window)
+                                        {
+                                            return Err(
+                                                "focus should transfer from cmd input to password input"
+                                                    .into(),
+                                            );
+                                        }
+                                        // 粘贴带尾随换行的密码：自动去除首尾换行且不触发多行错误
+                                        // Windows 剪贴板监听进程可能在写入后瞬时占用句柄，确认可读后再派发 Ctrl+V。
+                                        for _ in 0..5 {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                "mySecret! \r\n".into(),
+                                            ));
+                                            if cx
+                                                .read_from_clipboard()
+                                                .and_then(|item| item.text())
+                                                .as_deref()
+                                                == Some("mySecret! \r\n")
+                                            {
+                                                break;
+                                            }
+                                            std::thread::sleep(Duration::from_millis(15));
+                                        }
+                                        let _ = window.dispatch_keystroke(
+                                            Keystroke::parse("ctrl-v").unwrap(),
+                                            cx,
+                                        );
+                                        let audit_before = ws_drive.read(cx).audit.len();
+                                        let _ = window.dispatch_keystroke(
+                                            Keystroke::parse("enter").unwrap(),
+                                            cx,
+                                        );
+                                        let bytes = captured.lock().unwrap().clone();
+                                        if bytes != b"mySecret! \r" {
+                                            return Err(format!(
+                                                "expected exact single-CR password payload, got {bytes:?}"
+                                            ));
+                                        }
+                                        let w_after = ws_drive.read(cx);
+                                        if !w_after
+                                            .terminal_password_input
+                                            .read(cx)
+                                            .value()
+                                            .is_empty()
+                                        {
+                                            return Err(
+                                                "password input must be cleared after submit".into(),
+                                            );
+                                        }
+                                        if w_after.audit.len() != audit_before {
+                                            return Err(
+                                                "password submission must not write audit events"
+                                                    .into(),
+                                            );
+                                        }
+                                        captured.lock().unwrap().clear();
+
+                                        // 粘贴多行内容到密码框：必须拦截并零写入，并给出错误提示
+                                        for _ in 0..5 {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                "line1\nline2".into(),
+                                            ));
+                                            if cx
+                                                .read_from_clipboard()
+                                                .and_then(|item| item.text())
+                                                .as_deref()
+                                                == Some("line1\nline2")
+                                            {
+                                                break;
+                                            }
+                                            std::thread::sleep(Duration::from_millis(15));
+                                        }
+                                        let _ = window.dispatch_keystroke(
+                                            Keystroke::parse("ctrl-v").unwrap(),
+                                            cx,
+                                        );
+                                        let w_multiline = ws_drive.read(cx);
+                                        if !w_multiline
+                                            .terminal_password_input
+                                            .read(cx)
+                                            .value()
+                                            .is_empty()
+                                        {
+                                            return Err(
+                                                "multiline paste into password box must be rejected"
+                                                    .into(),
+                                            );
+                                        }
+                                        if !w_multiline.notice_error {
+                                            return Err(
+                                                "multiline paste rejection should report error notice"
+                                                    .into(),
+                                            );
+                                        }
+                                        if !captured.lock().unwrap().is_empty() {
+                                            return Err(
+                                                "rejected multiline paste must write zero bytes"
+                                                    .into(),
+                                            );
+                                        }
+                                        Ok(())
+                                    })
+                                    .map_err(|e| format!("password submit step failed: {e}"))??;
+
+                                // 3. 离开密码提示态后退出密码模式并归还焦点至命令框
+                                window_handle
+                                    .update(cx, |_, window, cx| {
+                                        let mut parser = vt100::Parser::new(10, 80, 0);
+                                        parser.process(b"\x1b[?2004halice@ubuntu:~$ ");
+                                        let vp = TerminalViewport::from_parser(&parser, 3);
+                                        ws_drive.update(cx, |w, cx| {
+                                            w.sessions[0]
+                                                .terminal
+                                                .update(cx, |view, cx| {
+                                                    view.set_test_viewport_for_test(vp, cx)
+                                                });
+                                            w.poll_active_terminal_password_prompt(window, cx);
+                                        });
+                                        window.refresh();
+                                    })
+                                    .map_err(|e| format!("exit password mode failed: {e}"))?;
+                                smol::Timer::after(Duration::from_millis(60)).await;
+
+                                window_handle
+                                    .update(cx, |_, window, cx| {
+                                        let w = ws_drive.read(cx);
+                                        if w.active_password_prompt.is_some() {
+                                            return Err(
+                                                "password mode should exit when shell prompt returns"
+                                                    .to_owned(),
+                                            );
+                                        }
+                                        if !w
+                                            .terminal_cmd_input
+                                            .read(cx)
+                                            .focus_handle(cx)
+                                            .is_focused(window)
+                                        {
+                                            return Err(
+                                                "focus should return to cmd input after password mode exits"
+                                                    .to_owned(),
+                                            );
+                                        }
+                                        Ok(())
+                                    })
+                                    .map_err(|e| format!("verify exit failed: {e}"))??;
 
                                 Ok(())
                             })

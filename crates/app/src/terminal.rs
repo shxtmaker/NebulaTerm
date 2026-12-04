@@ -18,15 +18,19 @@ use ssh_transport::{
     ViewportCell, ZmodemDirection, ZmodemEvent,
 };
 use std::{
+    collections::VecDeque,
     fs::{File, OpenOptions},
     io::{BufWriter, Write},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use zeroize::Zeroize;
 
 const FONT: &str = "Consolas";
+const QUEUE_SETTLE_BRACKETED: Duration = Duration::from_millis(200);
+const QUEUE_SETTLE_PROMPT: Duration = Duration::from_millis(450);
 type CellPosition = (u16, u16);
 
 struct TerminalKeyBindings;
@@ -579,6 +583,181 @@ fn default_recording_file_path(dir: Option<&Path>) -> PathBuf {
 
 type FilesDroppedCallback = Rc<dyn Fn(Vec<PathBuf>, &mut Window, &mut App)>;
 
+/// 多行交互命令队列阶段：遇到 `sudo` 等可能触发密码认证的命令时暂停后续分段，避免被误读为错误密码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingQueuePhase {
+    /// 已发出含认证命令的分段，等待密码提示或当前命令结束。
+    WaitingAfterAuthCommand,
+    /// 已检测到交互密码提示，暂停后续命令直到用户完成认证。
+    PausedForPassword,
+    /// 用户已提交密码，等待认证结果（成功回 Shell、重试提示或失败中止）。
+    AwaitingAuthResult,
+    /// 检测到认证失败或重试次数耗尽，停止自动继续以防误执行后续命令。
+    PausedAfterAuthFailure,
+}
+
+#[derive(Debug)]
+struct PendingCommandQueue {
+    remaining_segments: VecDeque<String>,
+    phase: PendingQueuePhase,
+    last_observed_generation: u64,
+    last_activity_at: Instant,
+    saw_output_since_send: bool,
+    saw_bracketed_paste_off: bool,
+    baseline_prompt_prefix: Option<String>,
+    baseline_cursor_snapshot: (u16, String),
+    baseline_auth_failure_count: usize,
+}
+
+impl PendingCommandQueue {
+    fn new(
+        remaining_segments: VecDeque<String>,
+        viewport: &TerminalViewport,
+        now: Instant,
+    ) -> Self {
+        let (cur_row, _) = viewport.cursor_position();
+        Self {
+            remaining_segments,
+            phase: PendingQueuePhase::WaitingAfterAuthCommand,
+            last_observed_generation: viewport.generation,
+            last_activity_at: now,
+            saw_output_since_send: false,
+            saw_bracketed_paste_off: !viewport.bracketed_paste(),
+            baseline_prompt_prefix: extract_shell_prompt_prefix(viewport),
+            baseline_cursor_snapshot: (cur_row, viewport.row_text(cur_row)),
+            baseline_auth_failure_count: count_auth_failure_lines(viewport),
+        }
+    }
+
+    fn reset_after_send(
+        &mut self,
+        phase: PendingQueuePhase,
+        viewport: &TerminalViewport,
+        now: Instant,
+    ) {
+        let (cur_row, _) = viewport.cursor_position();
+        self.phase = phase;
+        self.last_observed_generation = viewport.generation;
+        self.last_activity_at = now;
+        self.saw_output_since_send = false;
+        self.saw_bracketed_paste_off = !viewport.bracketed_paste();
+        self.baseline_cursor_snapshot = (cur_row, viewport.row_text(cur_row));
+        self.baseline_auth_failure_count = count_auth_failure_lines(viewport);
+    }
+
+    fn remaining_line_count(&self) -> usize {
+        let count: usize = self
+            .remaining_segments
+            .iter()
+            .map(|seg| {
+                let body = seg.strip_suffix('\r').unwrap_or(seg);
+                body.split('\r')
+                    .filter(|line| !line.trim().is_empty())
+                    .count()
+            })
+            .sum();
+        count.max(usize::from(!self.remaining_segments.is_empty()))
+    }
+
+    fn pop_next_single_line(&mut self) -> Option<String> {
+        while let Some(front) = self.remaining_segments.front_mut() {
+            let trimmed = front.trim_start_matches('\r');
+            if trimmed.is_empty() {
+                self.remaining_segments.pop_front();
+                continue;
+            }
+            if let Some((first, rest)) = trimmed.split_once('\r') {
+                let line = format!("{first}\r");
+                if rest.trim_matches('\r').is_empty() {
+                    self.remaining_segments.pop_front();
+                } else {
+                    *front = rest.to_owned();
+                }
+                return Some(line);
+            }
+            let line = format!("{trimmed}\r");
+            self.remaining_segments.pop_front();
+            return Some(line);
+        }
+        None
+    }
+
+    fn tick(&mut self, viewport: &TerminalViewport, now: Instant) -> QueueTickAction {
+        if viewport.generation != self.last_observed_generation {
+            self.last_observed_generation = viewport.generation;
+            self.last_activity_at = now;
+            self.saw_output_since_send = true;
+        }
+        if !viewport.bracketed_paste() {
+            self.saw_bracketed_paste_off = true;
+        }
+
+        let at_password_prompt = detect_password_prompt(viewport).is_some();
+        if at_password_prompt {
+            let should_pause = match self.phase {
+                PendingQueuePhase::WaitingAfterAuthCommand => true,
+                PendingQueuePhase::AwaitingAuthResult => self.saw_output_since_send,
+                PendingQueuePhase::PausedForPassword
+                | PendingQueuePhase::PausedAfterAuthFailure => false,
+            };
+            if should_pause {
+                self.phase = PendingQueuePhase::PausedForPassword;
+                return QueueTickAction::StateChanged;
+            }
+            return QueueTickAction::None;
+        }
+
+        if self.saw_output_since_send
+            && self.phase != PendingQueuePhase::PausedAfterAuthFailure
+            && detect_new_auth_failure(
+                viewport,
+                self.baseline_auth_failure_count,
+                &self.baseline_cursor_snapshot,
+            )
+        {
+            self.phase = PendingQueuePhase::PausedAfterAuthFailure;
+            return QueueTickAction::StateChanged;
+        }
+
+        match self.phase {
+            PendingQueuePhase::PausedAfterAuthFailure => QueueTickAction::None,
+            PendingQueuePhase::PausedForPassword => {
+                // 光标已离开密码提示行（例如直接在终端画布提交了密码），转入等待认证结果。
+                self.phase = PendingQueuePhase::AwaitingAuthResult;
+                QueueTickAction::StateChanged
+            }
+            PendingQueuePhase::WaitingAfterAuthCommand | PendingQueuePhase::AwaitingAuthResult => {
+                if !self.saw_output_since_send || viewport.alternate_screen() {
+                    return QueueTickAction::None;
+                }
+                let quiet = now.saturating_duration_since(self.last_activity_at);
+                let bracketed_returned = self.saw_bracketed_paste_off && viewport.bracketed_paste();
+                let prompt_ready =
+                    looks_like_shell_prompt(viewport, self.baseline_prompt_prefix.as_deref());
+                let settled = if bracketed_returned && prompt_ready {
+                    quiet >= QUEUE_SETTLE_BRACKETED
+                } else if prompt_ready {
+                    quiet >= QUEUE_SETTLE_PROMPT
+                } else {
+                    false
+                };
+                if settled {
+                    QueueTickAction::SendNextSegment
+                } else {
+                    QueueTickAction::None
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueTickAction {
+    None,
+    StateChanged,
+    SendNextSegment,
+}
+
 pub struct TerminalView {
     backend: TerminalBackend,
     focus: FocusHandle,
@@ -595,6 +774,7 @@ pub struct TerminalView {
     default_log_dir: Option<PathBuf>,
     zmodem_state: Option<ZmodemUiState>,
     zmodem_download_dir: Option<PathBuf>,
+    pending_command_queue: Option<PendingCommandQueue>,
     dropped_files: Vec<PathBuf>,
     on_files_dropped_cb: Option<FilesDroppedCallback>,
     error: Option<String>,
@@ -680,6 +860,7 @@ impl TerminalView {
             default_log_dir: None,
             zmodem_state: None,
             zmodem_download_dir: None,
+            pending_command_queue: None,
             dropped_files: Vec::new(),
             on_files_dropped_cb: None,
             error: None,
@@ -924,16 +1105,198 @@ impl TerminalView {
         let bg_changed = self.drain_background_streams(cx);
         let now_finished = self.backend.is_finished();
         let next = self.backend.viewport_if_changed(self.viewport.generation);
-        if now_finished == self.finished && next.is_none() && !bg_changed {
-            return;
-        }
+        let mut changed = now_finished != self.finished || next.is_some() || bg_changed;
         self.finished = now_finished;
         if let Some(viewport) = next {
             self.apply_viewport(viewport);
         }
+        if self.finished {
+            if self.pending_command_queue.take().is_some() {
+                changed = true;
+            }
+        } else if self.advance_pending_command_queue() {
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
         // Keep reading after child exit: the PTY reader can still be
         // draining its final output. The task ends with the view.
         cx.notify();
+    }
+
+    fn advance_pending_command_queue(&mut self) -> bool {
+        let now = Instant::now();
+        let action = match self.pending_command_queue.as_mut() {
+            Some(queue) => queue.tick(&self.viewport, now),
+            None => return false,
+        };
+        match action {
+            QueueTickAction::None => false,
+            QueueTickAction::StateChanged => true,
+            QueueTickAction::SendNextSegment => {
+                let next_segment = self
+                    .pending_command_queue
+                    .as_mut()
+                    .and_then(|q| q.remaining_segments.pop_front());
+                let Some(segment) = next_segment else {
+                    self.pending_command_queue = None;
+                    return true;
+                };
+                if let Err(error) = self.send(segment.as_bytes()) {
+                    self.error = Some(format!(
+                        "{}: {error:#}",
+                        tr(self.lang, "terminal.cmd_not_sent")
+                    ));
+                    self.pending_command_queue = None;
+                    return true;
+                }
+                if let Some(queue) = self.pending_command_queue.as_mut() {
+                    if queue.remaining_segments.is_empty() {
+                        self.pending_command_queue = None;
+                    } else {
+                        queue.reset_after_send(
+                            PendingQueuePhase::WaitingAfterAuthCommand,
+                            &self.viewport,
+                            now,
+                        );
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// 返回当前终端光标行检测到的交互密码/口令提示文案（如 `[sudo: authenticate] Password:`）。
+    pub fn password_prompt_hint(&self) -> Option<String> {
+        if self.finished {
+            return None;
+        }
+        detect_password_prompt(&self.viewport)
+    }
+
+    /// 判断当前终端是否正处于交互式密码/口令提示状态。
+    pub fn is_at_password_prompt(&self) -> bool {
+        self.password_prompt_hint().is_some()
+    }
+
+    /// 判断当前终端是否存在因认证命令暂停的后续待发命令队列。
+    #[allow(dead_code)]
+    pub fn has_pending_command_queue(&self) -> bool {
+        self.pending_command_queue.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn set_test_viewport_for_test(
+        &mut self,
+        viewport: TerminalViewport,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_viewport(viewport);
+        let _ = self.advance_pending_command_queue();
+        cx.notify();
+    }
+
+    fn mark_password_submitted(&mut self) {
+        if let Some(queue) = self.pending_command_queue.as_mut() {
+            queue.reset_after_send(
+                PendingQueuePhase::AwaitingAuthResult,
+                &self.viewport,
+                Instant::now(),
+            );
+        }
+    }
+
+    /// 安全提交交互密码：仅去除首尾换行、拒绝多行与控制字符、单次附加单个 `\r` 并立即清零内存缓冲。
+    pub fn send_password_input(&mut self, input: &str, cx: &mut Context<Self>) -> Result<()> {
+        self.sync_viewport();
+        let mut payload = format_password_payload(input, self.lang)?;
+        let result = self.send(payload.as_bytes());
+        payload.zeroize();
+        result?;
+        self.mark_password_submitted();
+        cx.notify();
+        Ok(())
+    }
+
+    /// 手动仅发送暂停队列中的下一行（便于逐行放行）。
+    pub fn send_next_queued_line(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        self.sync_viewport();
+        let at_password = self.is_at_password_prompt();
+        let next_line = self
+            .pending_command_queue
+            .as_mut()
+            .and_then(PendingCommandQueue::pop_next_single_line);
+        let Some(line) = next_line else {
+            self.pending_command_queue = None;
+            cx.notify();
+            return Ok(());
+        };
+        if let Err(error) = self.send(line.as_bytes()) {
+            self.error = Some(format!(
+                "{}: {error:#}",
+                tr(self.lang, "terminal.cmd_not_sent")
+            ));
+            cx.notify();
+            return Err(error);
+        }
+        if let Some(queue) = self.pending_command_queue.as_mut() {
+            if queue.remaining_segments.is_empty() {
+                self.pending_command_queue = None;
+            } else {
+                let next_phase = if at_password {
+                    PendingQueuePhase::AwaitingAuthResult
+                } else {
+                    PendingQueuePhase::WaitingAfterAuthCommand
+                };
+                queue.reset_after_send(next_phase, &self.viewport, Instant::now());
+            }
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// 立即发送暂停队列中的下一分段（若仍有后续认证分段将继续保持分段保护）。
+    pub fn resume_queued_commands(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        self.sync_viewport();
+        let next_segment = self
+            .pending_command_queue
+            .as_mut()
+            .and_then(|q| q.remaining_segments.pop_front());
+        let Some(segment) = next_segment else {
+            self.pending_command_queue = None;
+            cx.notify();
+            return Ok(());
+        };
+        if let Err(error) = self.send(segment.as_bytes()) {
+            self.error = Some(format!(
+                "{}: {error:#}",
+                tr(self.lang, "terminal.cmd_not_sent")
+            ));
+            cx.notify();
+            return Err(error);
+        }
+        if let Some(queue) = self.pending_command_queue.as_mut() {
+            if queue.remaining_segments.is_empty() {
+                self.pending_command_queue = None;
+            } else {
+                queue.reset_after_send(
+                    PendingQueuePhase::WaitingAfterAuthCommand,
+                    &self.viewport,
+                    Instant::now(),
+                );
+            }
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// 取消并丢弃当前暂停队列中的全部剩余命令。
+    pub fn cancel_queued_commands(&mut self, cx: &mut Context<Self>) {
+        if self.pending_command_queue.take().is_some() {
+            self.notice = Some(tr(self.lang, "terminal.queue_cancelled").into());
+            cx.notify();
+        }
     }
 
     fn apply_viewport(&mut self, viewport: TerminalViewport) {
@@ -989,11 +1352,53 @@ impl TerminalView {
     }
 
     /// 发送已预先校验并格式化好的命令字节载荷，避免多目标广播时重复校验与构造。
+    /// 若载荷为包含 `sudo` / `su` / `doas` 等交互认证命令的多行脚本，自动在认证命令边界分段，
+    /// 先发送首段并将后续分段暂存于队列，防止后续行被认证提示误读为错误密码。
     pub fn send_prepared_command_payload(
         &mut self,
         payload: &[u8],
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.sync_viewport();
+        if let Ok(text) = std::str::from_utf8(payload) {
+            let mut segments: VecDeque<String> =
+                split_command_payload_for_interactive_auth(text).into();
+            if let Some(first) = segments.pop_front() {
+                self.send(first.as_bytes())?;
+                if !segments.is_empty() {
+                    let count = segments
+                        .iter()
+                        .map(|seg| {
+                            let body = seg.strip_suffix('\r').unwrap_or(seg);
+                            body.split('\r')
+                                .filter(|line| !line.trim().is_empty())
+                                .count()
+                        })
+                        .sum::<usize>()
+                        .max(1);
+                    self.pending_command_queue = Some(PendingCommandQueue::new(
+                        segments,
+                        &self.viewport,
+                        Instant::now(),
+                    ));
+                    self.notice = Some(match self.lang {
+                        Lang::Zh => format!(
+                            "检测到需认证的交互命令，已暂存后续 {count} 行待认证完成后发送。"
+                        ),
+                        Lang::En => format!(
+                            "Interactive auth command detected; queued {count} remaining line(s) until authentication completes."
+                        ),
+                    });
+                } else if matches!(
+                    self.pending_command_queue.as_ref().map(|q| q.phase),
+                    Some(PendingQueuePhase::PausedAfterAuthFailure)
+                ) {
+                    self.pending_command_queue = None;
+                }
+                cx.notify();
+                return Ok(());
+            }
+        }
         self.send(payload)?;
         cx.notify();
         Ok(())
@@ -1031,6 +1436,20 @@ impl TerminalView {
             return;
         };
         self.sync_viewport();
+        if self.is_at_password_prompt() {
+            match password_paste_bytes(&text) {
+                Ok(mut bytes) if !bytes.is_empty() => {
+                    self.send_input(&bytes, cx);
+                    bytes.zeroize();
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    self.notice = Some(tr(self.lang, "terminal.paste_blocked").into());
+                    cx.notify();
+                }
+            }
+            return;
+        }
         match text_input_bytes(&text, self.viewport.bracketed_paste()) {
             Ok(bytes) if !bytes.is_empty() => self.send_input(&bytes, cx),
             Ok(_) => {}
@@ -1197,7 +1616,16 @@ impl TerminalView {
             return;
         }
         if let Some(bytes) = key_bytes(key, self.viewport.application_cursor()) {
+            let at_password = self.is_at_password_prompt();
+            if matches!(bytes.as_slice(), [0x03] | [0x04])
+                && self.pending_command_queue.take().is_some()
+            {
+                self.notice = Some(tr(self.lang, "terminal.queue_cancelled").into());
+            }
             self.send_input(&bytes, cx);
+            if at_password && bytes.as_slice() == b"\r" {
+                self.mark_password_submitted();
+            }
             cx.stop_propagation();
             window.prevent_default();
         }
@@ -1740,6 +2168,105 @@ impl TerminalView {
         };
         Some(banner)
     }
+
+    fn render_command_queue_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let queue = self.pending_command_queue.as_ref()?;
+        let lang = self.lang;
+        let remaining = queue.remaining_line_count();
+        let (border_color, badge_icon, badge_color, message) = match queue.phase {
+            PendingQueuePhase::PausedForPassword => (
+                theme::amber(),
+                AppIcon::Lock,
+                theme::amber(),
+                match lang {
+                    Lang::Zh => format!("已暂停后续 {remaining} 行命令 · 等待密码认证完成"),
+                    Lang::En => {
+                        format!("Paused {remaining} remaining line(s) · Waiting for password auth")
+                    }
+                },
+            ),
+            PendingQueuePhase::WaitingAfterAuthCommand | PendingQueuePhase::AwaitingAuthResult => (
+                theme::accent(),
+                AppIcon::Pause,
+                theme::accent(),
+                match lang {
+                    Lang::Zh => format!("待发队列剩余 {remaining} 行 · 等待当前认证命令返回"),
+                    Lang::En => {
+                        format!("Queued {remaining} line(s) · Waiting for auth command to finish")
+                    }
+                },
+            ),
+            PendingQueuePhase::PausedAfterAuthFailure => (
+                theme::red(),
+                AppIcon::TriangleAlert,
+                theme::red(),
+                match lang {
+                    Lang::Zh => format!("认证失败，已停止自动发送后续 {remaining} 行命令"),
+                    Lang::En => {
+                        format!("Authentication failed · Stopped {remaining} remaining line(s)")
+                    }
+                },
+            ),
+        };
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .bg(theme::panel())
+                .border_t_1()
+                .border_color(border_color)
+                .text_xs()
+                .child(icon_badge(
+                    badge_icon,
+                    tr(lang, "terminal.queue_badge").to_owned(),
+                    badge_color,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme::text())
+                        .child(message),
+                )
+                .child(
+                    banner_btn(
+                        "cmd-queue-next-line",
+                        AppIcon::ArrowRight,
+                        tr(lang, "terminal.queue_send_next_line").to_owned(),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.send_next_queued_line(cx);
+                    })),
+                )
+                .child(
+                    banner_btn(
+                        "cmd-queue-resume",
+                        AppIcon::Play,
+                        tr(lang, "terminal.queue_resume_all").to_owned(),
+                        queue.phase != PendingQueuePhase::PausedForPassword,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.resume_queued_commands(cx);
+                    })),
+                )
+                .child(
+                    banner_btn(
+                        "cmd-queue-cancel",
+                        AppIcon::Close,
+                        tr(lang, "terminal.queue_cancel_remaining").to_owned(),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_queued_commands(cx);
+                    })),
+                ),
+        )
+    }
 }
 
 fn banner_btn(
@@ -1796,10 +2323,7 @@ impl Drop for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.backend.generation() != self.viewport.generation {
-            let next = self.backend.viewport();
-            self.apply_viewport(next);
-        }
+        self.sync_viewport();
         let layout_view = cx.entity();
         let paint_view = cx.entity();
         let lang = self.lang;
@@ -1819,6 +2343,7 @@ impl Render for TerminalView {
             )
         };
         let zmodem_banner = self.render_zmodem_banner(cx);
+        let queue_banner = self.render_command_queue_banner(cx);
         let recording = self.is_recording();
         let protocol = self.localized_protocol_label(lang);
         let proto_icon = self.protocol_icon();
@@ -1869,6 +2394,7 @@ impl Render for TerminalView {
                         .size_full(),
                     ),
             )
+            .when_some(queue_banner, |el, banner| el.child(banner))
             .when_some(zmodem_banner, |el, banner| el.child(banner))
             .child(
                 div()
@@ -2184,6 +2710,855 @@ pub(crate) fn format_command_payload(command: &str, lang: Lang) -> Result<String
         payload.push('\r');
     }
     Ok(payload)
+}
+
+/// 校验并构造交互式密码提交载荷：仅去除首尾误带的 `\r`/`\n`（完整保留密码内空格与符号），
+/// 拒绝空密码、内部多行或终端控制字符，保证仅附加单个 `\r`。
+pub(crate) fn format_password_payload(input: &str, lang: Lang) -> Result<String> {
+    let trimmed = input.trim_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        bail!("{}", tr(lang, "terminal.enter_password_first"));
+    }
+    if trimmed.contains(['\r', '\n']) {
+        bail!("{}", tr(lang, "terminal.password_multiline_err"));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| (ch.is_control() && ch != '\t') || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        bail!("{}", tr(lang, "terminal.password_ctrl_chars_err"));
+    }
+    Ok(format!("{trimmed}\r"))
+}
+
+/// 密码提示态下向终端画布粘贴的字节编码：去除首尾换行且强制关闭 bracketed paste 包裹，
+/// 避免 `\x1b[200~...\x1b[201~` 被 `sudo-rs` / `sudo` 误计为密码字符。
+pub(crate) fn password_paste_bytes(text: &str) -> Result<Vec<u8>> {
+    let trimmed = text.trim_matches(['\r', '\n']);
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        bail!("Password paste blocked: multiline or control characters detected.");
+    }
+    Ok(trimmed.as_bytes().to_vec())
+}
+
+fn contains_ascii_word(haystack_lower: &str, word: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let needle = word.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut offset = 0;
+    while let Some(pos) = haystack_lower[offset..].find(word) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn looks_like_log_prefix(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    let bytes = trimmed.as_bytes();
+    // YYYY-MM-DD / HH:MM:SS 日志前缀
+    let is_iso_date = bytes.len() >= 10
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-';
+    let is_time = bytes.len() >= 8
+        && bytes[0..2].iter().all(u8::is_ascii_digit)
+        && bytes[2] == b':'
+        && bytes[3..5].iter().all(u8::is_ascii_digit)
+        && bytes[5] == b':';
+    if is_iso_date || is_time {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    ["INFO ", "WARN ", "WARNING ", "ERROR ", "DEBUG ", "TRACE "]
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+}
+
+fn looks_like_shell_command_line(text: &str) -> bool {
+    ["$ ", "# ", "❯ ", "➜ "]
+        .iter()
+        .any(|delim| text.contains(delim))
+}
+
+fn match_password_prompt_candidate(candidate_raw: &str) -> Option<String> {
+    let trimmed = candidate_raw.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 兼容 sudo-rs `pwfeedback` 在提示符后回显的 `*` / `•` 掩码字符
+    let without_mask = trimmed
+        .trim_end_matches(|ch: char| ch == '*' || ch == '•' || ch.is_whitespace())
+        .trim_end();
+    let body = without_mask
+        .strip_suffix(':')
+        .or_else(|| without_mask.strip_suffix('：'))?
+        .trim();
+    if body.is_empty() || body.chars().count() > 200 {
+        return None;
+    }
+    if looks_like_shell_command_line(body)
+        || looks_like_log_prefix(body)
+        || body.contains(['=', '{', '}', ';', '|'])
+        || body.contains("http://")
+        || body.contains("https://")
+    {
+        return None;
+    }
+    let lower = body.to_ascii_lowercase();
+    if [
+        "authentication failed",
+        "sorry, try again",
+        "incorrect",
+        "permission denied",
+        "failed",
+        "error",
+        "warning",
+        "fatal",
+    ]
+    .iter()
+    .any(|bad| lower.contains(bad))
+    {
+        return None;
+    }
+    let matched = contains_ascii_word(&lower, "password")
+        || contains_ascii_word(&lower, "passphrase")
+        || contains_ascii_word(&lower, "passcode")
+        || contains_ascii_word(&lower, "otp")
+        || lower.contains("verification code")
+        || lower.contains("authenticator code")
+        || lower.contains("2fa code")
+        || lower.contains("enter pin")
+        || lower.contains("pin code")
+        || lower == "pin"
+        || lower.ends_with(" pin")
+        || body.contains("密码")
+        || body.contains("口令");
+    if matched {
+        Some(without_mask.trim().to_owned())
+    } else {
+        None
+    }
+}
+
+/// 检测终端当前光标所在行是否正处于交互式密码/口令提示状态（如 `sudo`、`sudo-rs`、`su`、`doas`、`ssh`、`passwd` 等）。
+pub(crate) fn detect_password_prompt(viewport: &TerminalViewport) -> Option<String> {
+    if viewport.alternate_screen() || viewport.scrollback() > 0 {
+        return None;
+    }
+    let (cur_row, _) = viewport.cursor_position();
+    let raw = viewport.row_text(cur_row);
+    if let Some(matched) = match_password_prompt_candidate(&raw) {
+        return Some(matched);
+    }
+    // 窄分屏下较长提示（如 SSH 私钥 passphrase）可能软换行到下一行：当上一行填满至右边界时拼接复检。
+    let (_, cols) = viewport.size();
+    if cur_row > 0
+        && cols > 0
+        && raw
+            .trim_end()
+            .trim_end_matches(|ch: char| ch == '*' || ch == '•' || ch.is_whitespace())
+            .ends_with([':', '：'])
+        && viewport
+            .cell(cur_row - 1, cols - 1)
+            .is_some_and(|cell| !cell.contents().is_empty())
+    {
+        let combined = format!("{}{}", viewport.row_text(cur_row - 1), raw);
+        return match_password_prompt_candidate(&combined);
+    }
+    None
+}
+
+fn is_auth_failure_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // 重试提示并非最终失败（用户仍可继续输入密码）
+    if lower.contains("try again") {
+        return false;
+    }
+    lower.contains("incorrect authentication attempts")
+        || lower.contains("incorrect password attempts")
+        || lower.contains("authentication failure")
+        || lower.contains("doas: authentication failed")
+        || lower.contains("sudo: authentication failed")
+        || lower.contains("timed out reading password")
+        || lower.contains("permission denied (")
+        || lower.contains("too many authentication failures")
+        || lower.contains("kinit: preauthentication failed")
+        || lower.contains("kinit: password incorrect")
+        || trimmed.contains("认证失败")
+        || trimmed.contains("鉴定故障")
+        || trimmed.contains("次错误密码尝试")
+        || trimmed.contains("密码尝试次数过多")
+}
+
+fn count_auth_failure_lines(viewport: &TerminalViewport) -> usize {
+    let (rows, _) = viewport.size();
+    (0..rows)
+        .filter(|&row| is_auth_failure_line(&viewport.row_text(row)))
+        .count()
+}
+
+fn detect_new_auth_failure(
+    viewport: &TerminalViewport,
+    baseline_count: usize,
+    baseline_cursor_snapshot: &(u16, String),
+) -> bool {
+    if viewport.alternate_screen() || viewport.scrollback() > 0 {
+        return false;
+    }
+    if count_auth_failure_lines(viewport) > baseline_count {
+        return true;
+    }
+    // 满屏滚动场景下，旧失败行可能滚出顶部导致总数不变；检查当前光标行及紧邻上一行
+    let (cur_row, _) = viewport.cursor_position();
+    let cur_text = viewport.row_text(cur_row);
+    if (cur_row, cur_text.as_str())
+        == (
+            baseline_cursor_snapshot.0,
+            baseline_cursor_snapshot.1.as_str(),
+        )
+    {
+        return false;
+    }
+    if is_auth_failure_line(&cur_text) {
+        return true;
+    }
+    cur_row
+        .checked_sub(1)
+        .is_some_and(|prev| is_auth_failure_line(&viewport.row_text(prev)))
+}
+
+fn is_bare_shell_prompt_line(raw: &str, cur_col: u16) -> bool {
+    let trimmed = raw.trim_end();
+    if trimmed.is_empty() || trimmed.chars().count() > 160 {
+        return false;
+    }
+    let Some(last) = trimmed.chars().last() else {
+        return false;
+    };
+    let has_trailing_space =
+        raw.len() > trimmed.len() || usize::from(cur_col) > trimmed.chars().count();
+    match last {
+        '$' | '#' | '%' | '❯' | '➜' | '»' => has_trailing_space,
+        '>' => {
+            // 排除 bash PS2 裸 `>` 续行提示与 HTML/XML 结尾标签
+            has_trailing_space
+                && trimmed.len() >= 3
+                && !trimmed.ends_with("/>")
+                && !trimmed.contains("</")
+                && (trimmed.starts_with("PS ")
+                    || trimmed.contains(":\\")
+                    || trimmed.contains('@')
+                    || trimmed.contains('~')
+                    || trimmed.contains('/'))
+        }
+        _ => false,
+    }
+}
+
+fn extract_shell_prompt_prefix(viewport: &TerminalViewport) -> Option<String> {
+    if viewport.alternate_screen()
+        || viewport.scrollback() > 0
+        || detect_password_prompt(viewport).is_some()
+    {
+        return None;
+    }
+    let (cur_row, cur_col) = viewport.cursor_position();
+    let raw = viewport.row_text(cur_row);
+    if is_bare_shell_prompt_line(&raw, cur_col) {
+        Some(raw.trim_end().to_owned())
+    } else {
+        None
+    }
+}
+
+fn looks_like_shell_prompt(viewport: &TerminalViewport, baseline_prefix: Option<&str>) -> bool {
+    if viewport.alternate_screen()
+        || viewport.scrollback() > 0
+        || detect_password_prompt(viewport).is_some()
+    {
+        return false;
+    }
+    let (cur_row, cur_col) = viewport.cursor_position();
+    let raw = viewport.row_text(cur_row);
+    let trimmed = raw.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(prefix) = baseline_prefix
+        && trimmed == prefix
+    {
+        return true;
+    }
+    is_bare_shell_prompt_line(&raw, cur_col)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellBlock {
+    If,
+    Loop,
+    Case,
+    Brace,
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn sudo_args_disable_prompt(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" || !arg.starts_with('-') || arg == "-" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-n" | "--non-interactive" | "--help" | "-V" | "--version"
+        ) {
+            return true;
+        }
+        // 带参数值的 sudo 选项，跳过其紧随参数值
+        if matches!(
+            arg,
+            "-u" | "-g" | "-p" | "-C" | "-D" | "-R" | "-T" | "-U" | "-r" | "-t" | "-h"
+        ) {
+            if arg == "-h" && i + 1 == args.len() {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if !arg.starts_with("--") && arg.len() > 2 {
+            // 组合短选项（如 `-kn`、`-nE`）
+            let flags = &arg[1..];
+            if flags.contains('n') || flags.contains('V') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn ssh_args_batch_mode(args: &[String]) -> bool {
+    for (idx, arg) in args.iter().enumerate() {
+        let lower = arg.to_ascii_lowercase();
+        if lower == "-obatchmode=yes" || lower == "batchmode=yes" {
+            return true;
+        }
+        if arg == "-o"
+            && let Some(next) = args.get(idx + 1)
+            && next.eq_ignore_ascii_case("batchmode=yes")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn clause_has_interactive_auth_command(words: &[String]) -> bool {
+    let mut idx = 0;
+    while idx < words.len() {
+        let w = words[idx].as_str();
+        if matches!(
+            w,
+            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "{" | "("
+        ) {
+            idx += 1;
+            continue;
+        }
+        if is_env_assignment(w) {
+            idx += 1;
+            continue;
+        }
+        let base = w.rsplit('/').next().unwrap_or(w);
+        match base {
+            "env" => {
+                idx += 1;
+                while idx < words.len() {
+                    let a = words[idx].as_str();
+                    if a == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(a, "-u" | "-C" | "-S" | "--unset" | "--chdir") {
+                        idx += 2;
+                        continue;
+                    }
+                    if a.starts_with('-') || is_env_assignment(a) {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "nohup" | "time" | "command" | "builtin" | "exec" => {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    if words[idx] == "-a" && base == "exec" {
+                        idx += 2;
+                    } else if words[idx] == "--" {
+                        idx += 1;
+                        break;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            "nice" => {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    if words[idx] == "-n" {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            "ionice" => {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    if matches!(words[idx].as_str(), "-c" | "-n") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            "timeout" => {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    if matches!(words[idx].as_str(), "-s" | "-k") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                // 跳过 timeout 时长参数
+                if idx < words.len() {
+                    idx += 1;
+                }
+            }
+            "xargs" => {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    if matches!(
+                        words[idx].as_str(),
+                        "-I" | "-n" | "-P" | "-L" | "-d" | "-E" | "-s"
+                    ) {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            "sudo" => {
+                return !sudo_args_disable_prompt(&words[idx + 1..]);
+            }
+            "ssh" | "scp" | "sftp" => {
+                return !ssh_args_batch_mode(&words[idx + 1..]);
+            }
+            "su" | "doas" | "pkexec" | "runuser" | "passwd" | "chsh" | "chfn" | "visudo"
+            | "sudoedit" | "kinit" | "login" => {
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// 解析单行 Shell 中的命令子句，判断是否调用了 `sudo` / `su` / `doas` / `ssh` 等可能提示密码的交互命令。
+pub(crate) fn line_has_interactive_auth_command(line: &str) -> bool {
+    let mut clauses: Vec<Vec<String>> = Vec::new();
+    let mut current_clause: Vec<String> = Vec::new();
+    let mut current_word = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+
+    let flush_word = |word: &mut String, clause: &mut Vec<String>| {
+        if !word.is_empty() {
+            clause.push(std::mem::take(word));
+        }
+    };
+    let flush_clause =
+        |word: &mut String, clause: &mut Vec<String>, clauses: &mut Vec<Vec<String>>| {
+            flush_word(word, clause);
+            if !clause.is_empty() {
+                clauses.push(std::mem::take(clause));
+            }
+        };
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current_word.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        current_word.push(next);
+                    }
+                } else if ch == '"' {
+                    quote = None;
+                } else {
+                    current_word.push(ch);
+                }
+            }
+            None => match ch {
+                '#' if current_word.is_empty() => break,
+                '\'' | '"' => quote = Some(ch),
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current_word.push(next);
+                    }
+                }
+                c if c.is_whitespace() => flush_word(&mut current_word, &mut current_clause),
+                ';' | '|' | '&' | '`' => {
+                    flush_clause(&mut current_word, &mut current_clause, &mut clauses);
+                    if matches!(ch, '|' | '&') && chars.peek() == Some(&ch) {
+                        chars.next();
+                    }
+                }
+                '$' if chars.peek() == Some(&'(') => {
+                    chars.next();
+                    flush_clause(&mut current_word, &mut current_clause, &mut clauses);
+                }
+                ')' => {
+                    flush_clause(&mut current_word, &mut current_clause, &mut clauses);
+                }
+                _ => current_word.push(ch),
+            },
+            _ => {}
+        }
+    }
+    flush_clause(&mut current_word, &mut current_clause, &mut clauses);
+    clauses
+        .iter()
+        .any(|words| clause_has_interactive_auth_command(words))
+}
+
+fn parse_heredoc_delimiter(rest: &str) -> Option<(String, bool)> {
+    let (strip_tabs, after_dash) = match rest.strip_prefix('-') {
+        Some(tail) => (true, tail),
+        None => (false, rest),
+    };
+    let trimmed = after_dash.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut delim = String::new();
+    let mut chars = trimmed.chars();
+    let mut quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    delim.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        delim.push(next);
+                    }
+                }
+                c if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')') => {
+                    break;
+                }
+                _ => delim.push(ch),
+            },
+        }
+    }
+    if delim.is_empty() {
+        None
+    } else {
+        Some((delim, strip_tabs))
+    }
+}
+
+fn update_shell_line_state(
+    line: &str,
+    quote_state: &mut Option<char>,
+    block_stack: &mut Vec<ShellBlock>,
+    active_heredoc: &mut Option<(String, bool)>,
+    prev_continued: &mut bool,
+) {
+    let mut at_cmd_pos = !*prev_continued;
+    let mut token = String::new();
+    let mut token_was_quoted = false;
+    let mut trailing_backslashes = 0usize;
+    let mut saw_comment = false;
+
+    let mut apply_token = |tok: &mut String, quoted: &mut bool, cmd_pos: &mut bool| {
+        if tok.is_empty() {
+            return;
+        }
+        if !*quoted {
+            match tok.as_str() {
+                "if" if *cmd_pos => {
+                    block_stack.push(ShellBlock::If);
+                    *cmd_pos = true;
+                }
+                "fi" => {
+                    if let Some(pos) = block_stack.iter().rposition(|b| *b == ShellBlock::If) {
+                        block_stack.truncate(pos);
+                    }
+                    *cmd_pos = false;
+                }
+                "for" | "while" | "until" | "select" if *cmd_pos => {
+                    block_stack.push(ShellBlock::Loop);
+                    *cmd_pos = matches!(tok.as_str(), "while" | "until");
+                }
+                "done" => {
+                    if let Some(pos) = block_stack.iter().rposition(|b| *b == ShellBlock::Loop) {
+                        block_stack.truncate(pos);
+                    }
+                    *cmd_pos = false;
+                }
+                "case" if *cmd_pos => {
+                    block_stack.push(ShellBlock::Case);
+                    *cmd_pos = false;
+                }
+                "esac" => {
+                    if let Some(pos) = block_stack.iter().rposition(|b| *b == ShellBlock::Case) {
+                        block_stack.truncate(pos);
+                    }
+                    *cmd_pos = false;
+                }
+                "{" => {
+                    block_stack.push(ShellBlock::Brace);
+                    *cmd_pos = true;
+                }
+                "}" => {
+                    if let Some(pos) = block_stack.iter().rposition(|b| *b == ShellBlock::Brace) {
+                        block_stack.truncate(pos);
+                    }
+                    *cmd_pos = false;
+                }
+                "then" | "else" | "elif" | "do" | "!" => {
+                    *cmd_pos = true;
+                }
+                t if t.ends_with("()") => {
+                    *cmd_pos = true;
+                }
+                t if *cmd_pos && is_env_assignment(t) => {}
+                _ => {
+                    *cmd_pos = false;
+                }
+            }
+        } else {
+            *cmd_pos = false;
+        }
+        tok.clear();
+        *quoted = false;
+    };
+
+    let mut iter = line.char_indices().peekable();
+    while let Some((byte_idx, ch)) = iter.next() {
+        match *quote_state {
+            Some('\'') => {
+                trailing_backslashes = 0;
+                if ch == '\'' {
+                    *quote_state = None;
+                }
+            }
+            Some('"') => {
+                if ch == '\\' {
+                    trailing_backslashes += 1;
+                    if iter.peek().is_some() {
+                        iter.next();
+                        trailing_backslashes = 0;
+                    }
+                } else {
+                    trailing_backslashes = 0;
+                    if ch == '"' {
+                        *quote_state = None;
+                    }
+                }
+            }
+            None => match ch {
+                '#' if token.is_empty() => {
+                    saw_comment = true;
+                    break;
+                }
+                '\'' | '"' => {
+                    trailing_backslashes = 0;
+                    *quote_state = Some(ch);
+                    token_was_quoted = true;
+                }
+                '\\' => {
+                    if iter.peek().is_some() {
+                        iter.next();
+                        trailing_backslashes = 0;
+                    } else {
+                        trailing_backslashes += 1;
+                    }
+                }
+                c if c.is_whitespace() => {
+                    trailing_backslashes = 0;
+                    apply_token(&mut token, &mut token_was_quoted, &mut at_cmd_pos);
+                }
+                ';' | '|' | '&' => {
+                    trailing_backslashes = 0;
+                    apply_token(&mut token, &mut token_was_quoted, &mut at_cmd_pos);
+                    if matches!(ch, '|' | '&') && iter.peek().is_some_and(|&(_, next)| next == ch) {
+                        iter.next();
+                    }
+                    at_cmd_pos = true;
+                }
+                '<' => {
+                    trailing_backslashes = 0;
+                    apply_token(&mut token, &mut token_was_quoted, &mut at_cmd_pos);
+                    if iter.peek().is_some_and(|&(_, next)| next == '<') {
+                        iter.next();
+                        if iter.peek().is_some_and(|&(_, next)| next == '<') {
+                            // `<<<` here-string，并非 heredoc
+                            iter.next();
+                        } else if active_heredoc.is_none() {
+                            let rest_start = byte_idx + 2;
+                            if let Some(parsed) = parse_heredoc_delimiter(&line[rest_start..]) {
+                                *active_heredoc = Some(parsed);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    trailing_backslashes = 0;
+                    token.push(ch);
+                }
+            },
+            _ => {}
+        }
+    }
+    apply_token(&mut token, &mut token_was_quoted, &mut at_cmd_pos);
+    *prev_continued = !saw_comment && *quote_state != Some('\'') && (trailing_backslashes % 2 == 1);
+}
+
+/// 将已格式化的多行命令载荷在交互认证命令（如 `sudo` / `su` / `doas` / `ssh`）顶层边界切分为多个分段。
+///
+/// - 不含交互认证命令的脚本保持单段原样返回，确保普通多行命令行为 100% 不变；
+/// - 处于 `if..fi` / `for..done` / `case..esac` / `{..}` / 引号 / heredoc / 反斜杠续行内部的语句不会被拦腰切断；
+/// - 认证命令后若仅剩空行，会抑制多余空 `\r`，防止直接被 `sudo` 消耗为空密码尝试。
+pub(crate) fn split_command_payload_for_interactive_auth(payload: &str) -> Vec<String> {
+    let body = payload.strip_suffix('\r').unwrap_or(payload);
+    if !body.contains('\r') {
+        return vec![payload.to_owned()];
+    }
+    let lines: Vec<&str> = body.split('\r').collect();
+    let mut block_stack: Vec<ShellBlock> = Vec::new();
+    let mut quote_state: Option<char> = None;
+    let mut active_heredoc: Option<(String, bool)> = None;
+    let mut prev_continued = false;
+
+    let mut segments: Vec<String> = Vec::new();
+    let mut current_lines: Vec<&str> = Vec::new();
+    let mut current_has_auth = false;
+
+    let emit_segment =
+        |lines_buf: &mut Vec<&str>, trim_leading_blank: bool, out: &mut Vec<String>| {
+            let slice: &[&str] = if trim_leading_blank {
+                let first_non_empty = lines_buf
+                    .iter()
+                    .position(|line| !line.trim().is_empty())
+                    .unwrap_or(lines_buf.len());
+                &lines_buf[first_non_empty..]
+            } else {
+                lines_buf.as_slice()
+            };
+            if !slice.is_empty() {
+                let mut joined = slice.join("\r");
+                joined.push('\r');
+                out.push(joined);
+            }
+            lines_buf.clear();
+        };
+
+    for line in lines {
+        if let Some((ref delim, strip_tabs)) = active_heredoc {
+            current_lines.push(line);
+            let candidate = if strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if candidate == delim {
+                active_heredoc = None;
+                if current_has_auth
+                    && block_stack.is_empty()
+                    && quote_state.is_none()
+                    && !prev_continued
+                {
+                    let trim_leading = !segments.is_empty();
+                    emit_segment(&mut current_lines, trim_leading, &mut segments);
+                    current_has_auth = false;
+                }
+            }
+            continue;
+        }
+
+        if quote_state.is_none() && line_has_interactive_auth_command(line) {
+            current_has_auth = true;
+        }
+        current_lines.push(line);
+        update_shell_line_state(
+            line,
+            &mut quote_state,
+            &mut block_stack,
+            &mut active_heredoc,
+            &mut prev_continued,
+        );
+        if current_has_auth
+            && active_heredoc.is_none()
+            && quote_state.is_none()
+            && block_stack.is_empty()
+            && !prev_continued
+        {
+            let trim_leading = !segments.is_empty();
+            emit_segment(&mut current_lines, trim_leading, &mut segments);
+            current_has_auth = false;
+        }
+    }
+
+    if segments.is_empty() {
+        return vec![payload.to_owned()];
+    }
+    if current_lines.iter().any(|line| !line.trim().is_empty()) {
+        emit_segment(&mut current_lines, true, &mut segments);
+    }
+    segments
 }
 
 fn text_input_bytes(text: &str, bracketed: bool) -> Result<Vec<u8>> {
@@ -2628,5 +4003,279 @@ mod tests {
         ));
         let s = ZmodemUiState::apply_event(s, ZmodemEvent::Cancelled);
         assert_eq!(s, None);
+    }
+
+    #[test]
+    fn detect_password_prompt_handles_common_prompts_and_rejects_false_positives() {
+        let viewport_from = |bytes: &[u8], rows: u16, cols: u16| -> TerminalViewport {
+            let mut parser = vt100::Parser::new(rows, cols, 100);
+            parser.process(bytes);
+            TerminalViewport::from_parser(&parser, 1)
+        };
+
+        for sample in [
+            "[sudo: authenticate] Password: ",
+            "[sudo: authenticate] Password: ****",
+            "[sudo] password for alice: ",
+            "[sudo] alice 的密码：",
+            "Password: ",
+            "alice@10.0.0.1's password: ",
+            "Enter passphrase for key '/home/alice/.ssh/id_ed25519': ",
+            "doas (alice@server) password: ",
+            "New password: ",
+            "Retype new password: ",
+            "Verification code: ",
+            "请输入口令：",
+        ] {
+            let vp = viewport_from(sample.as_bytes(), 8, 80);
+            assert!(
+                detect_password_prompt(&vp).is_some(),
+                "expected password prompt for {sample:?}"
+            );
+        }
+
+        // 窄分屏下较长 passphrase 提示发生软换行时也应正确识别。
+        let wrapped = viewport_from(
+            b"Enter passphrase for key '/home/alice/.ssh/id_ed25519': ",
+            6,
+            32,
+        );
+        assert!(detect_password_prompt(&wrapped).is_some());
+
+        // 负例：普通 Shell 命令行、错误行、已换行等待校验、日志/JSON、备用屏幕、回滚历史均不得误触发。
+        for negative in [
+            "alice@ubuntu:~$ echo Password:",
+            "root@ubuntu:/# grep password:",
+            "sudo: Authentication failed, try again.",
+            "sudo: maximum 3 incorrect authentication attempts",
+            "[sudo: authenticate] Password:\r\n",
+            "2026-12-05 INFO password:",
+            "{\"password\":",
+            "Enter username: ",
+            "\x1b[?1049h[sudo: authenticate] Password: ",
+        ] {
+            let vp = viewport_from(negative.as_bytes(), 8, 80);
+            assert_eq!(
+                detect_password_prompt(&vp),
+                None,
+                "unexpected password prompt match for {negative:?}"
+            );
+        }
+
+        // 向上回滚查看历史输出时不得误触发。
+        let mut parser = vt100::Parser::new(3, 60, 20);
+        parser.process(b"[sudo: authenticate] Password: \r\nline1\r\nline2\r\nline3\r\n");
+        parser.set_scrollback(2);
+        let scrolled = TerminalViewport::from_parser(&parser, 2);
+        assert_eq!(detect_password_prompt(&scrolled), None);
+    }
+
+    #[test]
+    fn split_command_payload_for_interactive_auth_protects_sudo_and_preserves_blocks() {
+        // 无认证命令：原样保持单段（包含原有空行）
+        assert_eq!(
+            split_command_payload_for_interactive_auth("cd /tmp\rls -la\rpwd\r"),
+            vec!["cd /tmp\rls -la\rpwd\r"]
+        );
+        assert_eq!(
+            split_command_payload_for_interactive_auth("if true; then\r  \techo ok\rfi\r\r"),
+            vec!["if true; then\r  \techo ok\rfi\r\r"]
+        );
+
+        // 经典复现：sudo 后跟多行命令，必须在 sudo 行切分，防止后续行被 sudo 当密码消耗 3 次失败
+        assert_eq!(
+            split_command_payload_for_interactive_auth(
+                "sudo -k true\recho step2\recho step3\recho step4\r"
+            ),
+            vec!["sudo -k true\r", "echo step2\recho step3\recho step4\r"]
+        );
+
+        // sudo 后仅跟多余空行：不附带多余空 \r，防止白白消耗一次空密码尝试
+        assert_eq!(
+            split_command_payload_for_interactive_auth("sudo -k true\r\r"),
+            vec!["sudo -k true\r"]
+        );
+
+        // 连续多个 sudo 命令分别切分
+        assert_eq!(
+            split_command_payload_for_interactive_auth(
+                "sudo apt update\rsudo apt upgrade -y\recho done\r"
+            ),
+            vec!["sudo apt update\r", "sudo apt upgrade -y\r", "echo done\r"]
+        );
+
+        // 复合语句块（if..fi）内含 sudo：不拦腰切断，在 fi 闭合后切分
+        assert_eq!(
+            split_command_payload_for_interactive_auth(
+                "if true; then\r  sudo apt update\rfi\recho done\r"
+            ),
+            vec!["if true; then\r  sudo apt update\rfi\r", "echo done\r"]
+        );
+
+        // Heredoc 正文里的 `sudo` 只是数据，不应触发切分
+        assert_eq!(
+            split_command_payload_for_interactive_auth(
+                "cat <<'EOF'\rsudo not executed\rEOF\recho done\r"
+            ),
+            vec!["cat <<'EOF'\rsudo not executed\rEOF\recho done\r"]
+        );
+
+        // `sudo tee <<'EOF'` 本身带 heredoc：等待 heredoc 闭合后再切分
+        assert_eq!(
+            split_command_payload_for_interactive_auth(
+                "sudo tee /etc/demo <<'EOF'\rhello\rEOF\recho done\r"
+            ),
+            vec!["sudo tee /etc/demo <<'EOF'\rhello\rEOF\r", "echo done\r"]
+        );
+
+        // 环境变量、包装器、绝对路径、逻辑链与反斜杠续行
+        assert_eq!(
+            split_command_payload_for_interactive_auth(
+                "FOO=1 env BAR=2 /usr/bin/sudo -E id\rwhoami\r"
+            ),
+            vec!["FOO=1 env BAR=2 /usr/bin/sudo -E id\r", "whoami\r"]
+        );
+        assert_eq!(
+            split_command_payload_for_interactive_auth("echo ok && sudo whoami\recho after\r"),
+            vec!["echo ok && sudo whoami\r", "echo after\r"]
+        );
+        assert_eq!(
+            split_command_payload_for_interactive_auth("sudo -k \\\r  true\recho after\r"),
+            vec!["sudo -k \\\r  true\r", "echo after\r"]
+        );
+
+        // 非交互 `sudo -n` / `ssh -o BatchMode=yes` 不切分
+        assert_eq!(
+            split_command_payload_for_interactive_auth("sudo -n true\recho ok\r"),
+            vec!["sudo -n true\recho ok\r"]
+        );
+        assert_eq!(
+            split_command_payload_for_interactive_auth(
+                "ssh -o BatchMode=yes host uptime\recho ok\r"
+            ),
+            vec!["ssh -o BatchMode=yes host uptime\recho ok\r"]
+        );
+    }
+
+    #[test]
+    fn format_password_payload_and_password_paste_bytes_are_strict_and_clean() {
+        // 仅去首尾换行，保留密码内与首尾空格及特殊字符，单次仅附带一个 `\r`
+        assert_eq!(
+            format_password_payload("\n  p@ss word!  \r\n\r\n", Lang::Zh).unwrap(),
+            "  p@ss word!  \r"
+        );
+        assert!(format_password_payload("", Lang::Zh).is_err());
+        assert!(format_password_payload("\r\n\n", Lang::En).is_err());
+        assert!(format_password_payload("pass1\npass2", Lang::Zh).is_err());
+        assert!(format_password_payload("abc\x1b[200~", Lang::En).is_err());
+
+        // 密码提示态粘贴：去首尾换行且不包裹 bracketed paste 转义序列、不自动附加 `\r`
+        assert_eq!(password_paste_bytes("mySecret!\r\n").unwrap(), b"mySecret!");
+        assert_eq!(password_paste_bytes("  spaced  \n").unwrap(), b"  spaced  ");
+        assert!(password_paste_bytes("line1\nline2").is_err());
+        assert!(password_paste_bytes("\x1b[201~bad").is_err());
+    }
+
+    #[test]
+    fn pending_command_queue_pauses_on_password_stops_on_failure_and_resumes_on_success() {
+        let mut parser = vt100::Parser::new(10, 80, 0);
+        parser.process(b"\x1b[?2004halice@ubuntu:~$ ");
+        let t0 = Instant::now();
+        let initial_vp = TerminalViewport::from_parser(&parser, 1);
+
+        // 1. 成功路径：暂停于密码提示 -> 重试提示继续保持暂停 -> 认证通过回 Shell 后自动放行下一段
+        let mut queue = PendingCommandQueue::new(
+            VecDeque::from(["echo step2\recho step3\r".to_owned()]),
+            &initial_vp,
+            t0,
+        );
+        parser.process(b"sudo -k true\r\n\x1b[?2004l[sudo: authenticate] Password: ");
+        let vp_prompt = TerminalViewport::from_parser(&parser, 2);
+        assert_eq!(
+            queue.tick(&vp_prompt, t0 + Duration::from_millis(50)),
+            QueueTickAction::StateChanged
+        );
+        assert_eq!(queue.phase, PendingQueuePhase::PausedForPassword);
+
+        // 提交错误密码进入等待结果，重试提示到达后必须重新暂停而非误发后续命令
+        queue.reset_after_send(
+            PendingQueuePhase::AwaitingAuthResult,
+            &vp_prompt,
+            t0 + Duration::from_millis(100),
+        );
+        parser.process(
+            b"\r\nsudo: Authentication failed, try again.\r\n[sudo: authenticate] Password: ",
+        );
+        let vp_retry = TerminalViewport::from_parser(&parser, 3);
+        assert_eq!(
+            queue.tick(&vp_retry, t0 + Duration::from_millis(200)),
+            QueueTickAction::StateChanged
+        );
+        assert_eq!(queue.phase, PendingQueuePhase::PausedForPassword);
+
+        // 提交正确密码，返回裸 Shell 提示符并恢复 bracketed paste，稳定后放行下一段
+        queue.reset_after_send(
+            PendingQueuePhase::AwaitingAuthResult,
+            &vp_retry,
+            t0 + Duration::from_millis(300),
+        );
+        parser.process(b"\r\n\x1b[?2004halice@ubuntu:~$ ");
+        let vp_ready = TerminalViewport::from_parser(&parser, 4);
+        assert_eq!(
+            queue.tick(&vp_ready, t0 + Duration::from_millis(350)),
+            QueueTickAction::None
+        );
+        assert_eq!(
+            queue.tick(
+                &vp_ready,
+                t0 + Duration::from_millis(350) + QUEUE_SETTLE_BRACKETED
+            ),
+            QueueTickAction::SendNextSegment
+        );
+
+        // 2. 失败路径：3 次失败耗尽后回到 Shell 提示符，必须转入 PausedAfterAuthFailure 绝不自动执行后续命令
+        let mut fail_parser = vt100::Parser::new(10, 80, 0);
+        fail_parser.process(b"\x1b[?2004halice@ubuntu:~$ ");
+        let vp0 = TerminalViewport::from_parser(&fail_parser, 1);
+        let mut fail_queue =
+            PendingCommandQueue::new(VecDeque::from(["rm -rf /tmp/demo\r".to_owned()]), &vp0, t0);
+        fail_parser.process(
+            b"sudo -k true\r\n\x1b[?2004l[sudo: authenticate] Password: \r\n\
+              sudo: Authentication failed, try again.\r\n\
+              sudo: maximum 3 incorrect authentication attempts\r\n\
+              \x1b[?2004halice@ubuntu:~$ ",
+        );
+        let vp_failed = TerminalViewport::from_parser(&fail_parser, 2);
+        assert_eq!(
+            fail_queue.tick(&vp_failed, t0 + Duration::from_millis(100)),
+            QueueTickAction::StateChanged
+        );
+        assert_eq!(fail_queue.phase, PendingQueuePhase::PausedAfterAuthFailure);
+        assert_eq!(
+            fail_queue.tick(&vp_failed, t0 + Duration::from_secs(5)),
+            QueueTickAction::None
+        );
+
+        // 3. 逐行放行验证
+        let mut step_queue = PendingCommandQueue::new(
+            VecDeque::from(["echo a\recho b\r".to_owned(), "echo c\r".to_owned()]),
+            &vp0,
+            t0,
+        );
+        assert_eq!(step_queue.remaining_line_count(), 3);
+        assert_eq!(
+            step_queue.pop_next_single_line().as_deref(),
+            Some("echo a\r")
+        );
+        assert_eq!(step_queue.remaining_line_count(), 2);
+        assert_eq!(
+            step_queue.pop_next_single_line().as_deref(),
+            Some("echo b\r")
+        );
+        assert_eq!(
+            step_queue.pop_next_single_line().as_deref(),
+            Some("echo c\r")
+        );
+        assert_eq!(step_queue.pop_next_single_line(), None);
     }
 }

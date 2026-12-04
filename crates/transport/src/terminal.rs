@@ -101,6 +101,7 @@ pub struct TerminalViewport {
     scrollback: usize,
     application_cursor: bool,
     bracketed_paste: bool,
+    alternate_screen: bool,
     cells: Vec<ViewportCell>,
 }
 
@@ -127,6 +128,7 @@ impl TerminalViewport {
             scrollback: screen.scrollback(),
             application_cursor: screen.application_cursor(),
             bracketed_paste: screen.bracketed_paste(),
+            alternate_screen: screen.alternate_screen(),
             cells,
         }
     }
@@ -147,6 +149,7 @@ impl TerminalViewport {
             scrollback: 0,
             application_cursor: false,
             bracketed_paste: false,
+            alternate_screen: false,
             cells: vec![ViewportCell::default(); usize::from(rows) * usize::from(cols)],
         }
     }
@@ -185,6 +188,36 @@ impl TerminalViewport {
 
     pub fn bracketed_paste(&self) -> bool {
         self.bracketed_paste
+    }
+
+    pub fn alternate_screen(&self) -> bool {
+        self.alternate_screen
+    }
+
+    /// 提取指定可见行的纯文本（去除行尾空白并跳过宽字符占位续格）。
+    pub fn row_text(&self, row: u16) -> String {
+        if row >= self.rows {
+            return String::new();
+        }
+        let start = usize::from(row) * usize::from(self.cols);
+        let end = start + usize::from(self.cols);
+        let row_cells = &self.cells[start..end];
+        let last_non_empty = row_cells
+            .iter()
+            .rposition(|cell| !cell.contents.is_empty())
+            .map_or(0, |index| index + 1);
+        let mut line = String::new();
+        for cell in &row_cells[..last_non_empty] {
+            if cell.is_wide_continuation {
+                continue;
+            }
+            if cell.contents.is_empty() {
+                line.push(' ');
+            } else {
+                line.push_str(&cell.contents);
+            }
+        }
+        line
     }
 
     /// 无分配比较两个视口的尺寸与可见 cell 文本，用于选区失效检测。
