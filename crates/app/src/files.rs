@@ -123,6 +123,95 @@ impl JobStatus {
 
 type SftpRunFn = Box<dyn FnOnce(&SftpClient) -> anyhow::Result<()> + Send>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobKind {
+    List,
+    Transfer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingFileBind {
+    pub host_id: String,
+    pub host_label: String,
+    pub expected_binding: SftpHostBinding,
+    /// true 表示由活跃终端自动绑定触发（需核对会话快照）；false 表示用户手动点击主机标签。
+    pub from_active_session: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FileBindUnavailableReason {
+    ConfigDrifted {
+        session_snapshot: Box<core_model::Host>,
+        current_host: Box<core_model::Host>,
+    },
+    ProtocolChanged {
+        session_snapshot: Box<core_model::Host>,
+        current_protocol: core_model::HostProtocol,
+    },
+    HostDeleted {
+        session_snapshot: Box<core_model::Host>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) enum FileBindState {
+    #[default]
+    Idle,
+    PendingBind(PendingFileBind),
+    Bound(SftpHostBinding),
+    Unavailable(Box<FileBindUnavailableReason>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SessionFileBindCheck {
+    Matched(Box<core_model::Host>),
+    Unavailable(Box<FileBindUnavailableReason>),
+}
+
+/// 完整比对会话建立时快照与主机库最新记录的 SFTP 绑定与协议支持；仅允许非连接元数据变更自动通过。
+pub(crate) fn evaluate_session_file_binding(
+    session_host: &core_model::Host,
+    current_hosts: &[core_model::Host],
+) -> SessionFileBindCheck {
+    let Some(current) = current_hosts.iter().find(|item| item.id == session_host.id) else {
+        return SessionFileBindCheck::Unavailable(Box::new(
+            FileBindUnavailableReason::HostDeleted {
+                session_snapshot: Box::new(session_host.clone()),
+            },
+        ));
+    };
+    if !current.protocol.supports_sftp() {
+        return SessionFileBindCheck::Unavailable(Box::new(
+            FileBindUnavailableReason::ProtocolChanged {
+                session_snapshot: Box::new(session_host.clone()),
+                current_protocol: current.protocol,
+            },
+        ));
+    }
+    if SftpHostBinding::from_host(current) != SftpHostBinding::from_host(session_host) {
+        return SessionFileBindCheck::Unavailable(Box::new(
+            FileBindUnavailableReason::ConfigDrifted {
+                session_snapshot: Box::new(session_host.clone()),
+                current_host: Box::new(current.clone()),
+            },
+        ));
+    }
+    SessionFileBindCheck::Matched(Box::new(current.clone()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemotePathAction {
+    Keep,
+    ResetToDot,
+    DefaultToDotIfEmpty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostSwitchPlan {
+    path_action: RemotePathAction,
+    enqueue_list_now: bool,
+}
+
 enum JobAction {
     List,
     Transfer {
@@ -131,8 +220,18 @@ enum JobAction {
     },
 }
 
+impl JobAction {
+    fn kind(&self) -> JobKind {
+        match self {
+            Self::List => JobKind::List,
+            Self::Transfer { .. } => JobKind::Transfer,
+        }
+    }
+}
+
 struct TransferJob {
     id: u64,
+    kind: JobKind,
     label: String,
     status: JobStatus,
     detail: String,
@@ -142,27 +241,400 @@ struct TransferJob {
     action: Option<JobAction>,
 }
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 struct SftpTarget {
     host: core_model::Host,
     path: String,
 }
 
-pub struct FilesState {
+/// 纯远端文件面板状态机，负责主机绑定、在途任务分级处置、挂起切换与目录就绪门禁。
+struct RemoteFileState {
     host_id: Option<String>,
+    remote_entries: Vec<RemoteEntry>,
+    selected_remote: Option<usize>,
+    loaded_remote_path: String,
+    loaded_host: Option<SftpHostBinding>,
+    bind_state: FileBindState,
+    /// 为 true 时表示用户已通过顶部主机标签手动显式接管目标，避免渲染期漂移检查反复覆盖。
+    manual_override: bool,
+    status: String,
+    queue: Vec<TransferJob>,
+    next_job: u64,
+}
+
+impl RemoteFileState {
+    fn new(lang: Lang) -> Self {
+        Self {
+            host_id: None,
+            remote_entries: Vec::new(),
+            selected_remote: None,
+            loaded_remote_path: String::new(),
+            loaded_host: None,
+            bind_state: FileBindState::Idle,
+            manual_override: false,
+            status: tr(lang, "files.initial_status").into(),
+            queue: Vec::new(),
+            next_job: 0,
+        }
+    }
+
+    pub(crate) fn clear_remote_listing(&mut self) {
+        self.remote_entries.clear();
+        self.loaded_host = None;
+        self.loaded_remote_path.clear();
+        self.selected_remote = None;
+    }
+
+    fn select_host_target(&mut self, next_host_id: Option<String>) {
+        self.host_id = next_host_id;
+        self.clear_remote_listing();
+    }
+
+    fn running_job(&self) -> bool {
+        self.queue
+            .iter()
+            .any(|job| job.status == JobStatus::Running)
+    }
+
+    /// 切主机时按任务类型分级处置：只读 List 立即取消以加速切换，实质 Transfer 绝不中断。
+    fn triage_in_flight_for_host_switch(&mut self, lang: Lang) {
+        for job in &mut self.queue {
+            if job.kind != JobKind::List {
+                continue;
+            }
+            match job.status {
+                JobStatus::Running => {
+                    job.cancel.store(true, Ordering::Release);
+                }
+                JobStatus::Queued => {
+                    job.status = JobStatus::Cancelled;
+                    job.detail = tr(lang, "files.job_cancelled_host_switch").into();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn list_operation_label(lang: Lang) -> String {
+        match lang {
+            Lang::Zh => "列出远程目录".into(),
+            Lang::En => "List directory".into(),
+        }
+    }
+
+    fn enqueue_job(
+        &mut self,
+        host: core_model::Host,
+        path: String,
+        operation: String,
+        action: JobAction,
+        prioritize_before_queued: bool,
+    ) -> u64 {
+        self.next_job += 1;
+        let id = self.next_job;
+        let job = TransferJob {
+            id,
+            kind: action.kind(),
+            label: operation,
+            status: JobStatus::Queued,
+            detail: String::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            host,
+            path,
+            action: Some(action),
+        };
+        if prioritize_before_queued {
+            let insert_at = self
+                .queue
+                .iter()
+                .position(|existing| existing.status == JobStatus::Queued)
+                .unwrap_or(self.queue.len());
+            self.queue.insert(insert_at, job);
+        } else {
+            self.queue.push(job);
+        }
+        id
+    }
+
+    fn unavailable_status_text(reason: &FileBindUnavailableReason, lang: Lang) -> String {
+        match reason {
+            FileBindUnavailableReason::ConfigDrifted { .. } => {
+                tr(lang, "files.drift_detail").into()
+            }
+            FileBindUnavailableReason::ProtocolChanged {
+                current_protocol, ..
+            } => format!(
+                "{} {} · {}",
+                tr(lang, "files.protocol_changed_detail_prefix"),
+                current_protocol.label(),
+                tr(lang, "files.protocol_changed_detail_suffix")
+            ),
+            FileBindUnavailableReason::HostDeleted { .. } => {
+                tr(lang, "files.host_deleted_detail").into()
+            }
+        }
+    }
+
+    fn enter_unavailable(&mut self, reason: Box<FileBindUnavailableReason>, lang: Lang) {
+        self.select_host_target(None);
+        self.triage_in_flight_for_host_switch(lang);
+        self.status = Self::unavailable_status_text(&reason, lang);
+        self.bind_state = FileBindState::Unavailable(reason);
+    }
+
+    fn request_auto_bind(
+        &mut self,
+        active_session_host: Option<&core_model::Host>,
+        current_hosts: &[core_model::Host],
+        lang: Lang,
+    ) -> HostSwitchPlan {
+        self.manual_override = false;
+        let Some(session_host) = active_session_host.filter(|host| host.protocol.supports_sftp())
+        else {
+            if matches!(
+                self.bind_state,
+                FileBindState::PendingBind(_) | FileBindState::Unavailable(_)
+            ) {
+                self.bind_state = FileBindState::Idle;
+            }
+            return HostSwitchPlan {
+                path_action: RemotePathAction::Keep,
+                enqueue_list_now: false,
+            };
+        };
+        let target_host = match evaluate_session_file_binding(session_host, current_hosts) {
+            SessionFileBindCheck::Matched(current) => current,
+            SessionFileBindCheck::Unavailable(reason) => {
+                self.enter_unavailable(reason, lang);
+                return HostSwitchPlan {
+                    path_action: RemotePathAction::Keep,
+                    enqueue_list_now: false,
+                };
+            }
+        };
+        let target_binding = SftpHostBinding::from_host(&target_host);
+        let host_changed = self.host_id.as_deref() != Some(target_host.id.as_str());
+        let already_bound = self.loaded_host.as_ref() == Some(&target_binding)
+            && self.bind_state == FileBindState::Bound(target_binding.clone());
+        let target_list_already_running = !host_changed
+            && matches!(self.bind_state, FileBindState::Idle)
+            && self.queue.iter().any(|job| {
+                job.status == JobStatus::Running
+                    && job.kind == JobKind::List
+                    && SftpHostBinding::from_host(&job.host) == target_binding
+            });
+        if already_bound || target_list_already_running {
+            return HostSwitchPlan {
+                path_action: RemotePathAction::DefaultToDotIfEmpty,
+                enqueue_list_now: false,
+            };
+        }
+        if self.running_job() {
+            self.select_host_target(Some(target_host.id.clone()));
+            self.triage_in_flight_for_host_switch(lang);
+            self.bind_state = FileBindState::PendingBind(PendingFileBind {
+                host_id: target_host.id.clone(),
+                host_label: target_host.label.clone(),
+                expected_binding: target_binding,
+                from_active_session: true,
+            });
+            self.status = format!(
+                "{} {}",
+                tr(lang, "files.pending_bind_prefix"),
+                target_host.label
+            );
+            return HostSwitchPlan {
+                path_action: RemotePathAction::ResetToDot,
+                enqueue_list_now: false,
+            };
+        }
+        let reset_path = host_changed
+            || matches!(
+                self.bind_state,
+                FileBindState::PendingBind(_) | FileBindState::Unavailable(_)
+            );
+        if reset_path {
+            self.select_host_target(Some(target_host.id.clone()));
+        }
+        self.triage_in_flight_for_host_switch(lang);
+        self.bind_state = FileBindState::Idle;
+        HostSwitchPlan {
+            path_action: if reset_path {
+                RemotePathAction::ResetToDot
+            } else {
+                RemotePathAction::DefaultToDotIfEmpty
+            },
+            enqueue_list_now: true,
+        }
+    }
+
+    fn request_manual_host_select(
+        &mut self,
+        target_host: &core_model::Host,
+        lang: Lang,
+    ) -> HostSwitchPlan {
+        self.manual_override = true;
+        self.select_host_target(Some(target_host.id.clone()));
+        self.triage_in_flight_for_host_switch(lang);
+        if self.running_job() {
+            self.bind_state = FileBindState::PendingBind(PendingFileBind {
+                host_id: target_host.id.clone(),
+                host_label: target_host.label.clone(),
+                expected_binding: SftpHostBinding::from_host(target_host),
+                from_active_session: false,
+            });
+            self.status = format!(
+                "{} {}",
+                tr(lang, "files.pending_bind_prefix"),
+                target_host.label
+            );
+        } else {
+            self.bind_state = FileBindState::Idle;
+        }
+        HostSwitchPlan {
+            path_action: RemotePathAction::DefaultToDotIfEmpty,
+            enqueue_list_now: false,
+        }
+    }
+
+    fn resolve_pending_bind(
+        &mut self,
+        active_session_host: Option<&core_model::Host>,
+        current_hosts: &[core_model::Host],
+        remote_path: &str,
+        lang: Lang,
+    ) -> bool {
+        if self.running_job() {
+            return false;
+        }
+        let FileBindState::PendingBind(pending) =
+            std::mem::replace(&mut self.bind_state, FileBindState::Idle)
+        else {
+            return false;
+        };
+        let resolved_host = if pending.from_active_session {
+            let Some(session_host) = active_session_host.filter(|session_host| {
+                session_host.id == pending.host_id && session_host.protocol.supports_sftp()
+            }) else {
+                self.clear_remote_listing();
+                return false;
+            };
+            match evaluate_session_file_binding(session_host, current_hosts) {
+                SessionFileBindCheck::Matched(current)
+                    if SftpHostBinding::from_host(&current) == pending.expected_binding =>
+                {
+                    Some(*current)
+                }
+                SessionFileBindCheck::Unavailable(reason) => {
+                    self.enter_unavailable(reason, lang);
+                    return false;
+                }
+                SessionFileBindCheck::Matched(_) => None,
+            }
+        } else {
+            current_hosts
+                .iter()
+                .find(|host| host.id == pending.host_id && host.protocol.supports_sftp())
+                .cloned()
+        };
+        let Some(host) = resolved_host else {
+            self.select_host_target(None);
+            self.status = tr(lang, "files.host_unavailable_before_switch").into();
+            return false;
+        };
+        let path = if remote_path.trim().is_empty() {
+            ".".to_owned()
+        } else {
+            remote_path.to_owned()
+        };
+        self.host_id = Some(host.id.clone());
+        self.enqueue_job(
+            host,
+            path,
+            Self::list_operation_label(lang),
+            JobAction::List,
+            true,
+        );
+        true
+    }
+
+    fn sync_active_session_drift(
+        &mut self,
+        files_view_visible: bool,
+        active_session_host: Option<&core_model::Host>,
+        current_hosts: &[core_model::Host],
+        lang: Lang,
+    ) {
+        if !files_view_visible || self.manual_override {
+            return;
+        }
+        let Some(session_host) = active_session_host.filter(|host| host.protocol.supports_sftp())
+        else {
+            return;
+        };
+        match evaluate_session_file_binding(session_host, current_hosts) {
+            SessionFileBindCheck::Unavailable(reason) => {
+                let already_same_unavailable = matches!(&self.bind_state, FileBindState::Unavailable(existing) if existing == &reason);
+                if !already_same_unavailable
+                    || self.host_id.is_some()
+                    || self.loaded_host.is_some()
+                    || !self.remote_entries.is_empty()
+                {
+                    self.enter_unavailable(reason, lang);
+                }
+            }
+            SessionFileBindCheck::Matched(_) => {
+                if matches!(self.bind_state, FileBindState::Unavailable(_)) {
+                    self.bind_state = FileBindState::Idle;
+                }
+            }
+        }
+    }
+
+    fn check_remote_ready(
+        &self,
+        hosts: &[core_model::Host],
+        input_remote_path: &str,
+    ) -> Result<SftpTarget, &'static str> {
+        if matches!(
+            self.bind_state,
+            FileBindState::PendingBind(_) | FileBindState::Unavailable(_)
+        ) {
+            return Err("files.wait_directory_load");
+        }
+        let Some(host) = self
+            .host_id
+            .as_ref()
+            .and_then(|id| hosts.iter().find(|host| &host.id == id))
+            .filter(|host| host.protocol.supports_sftp())
+            .cloned()
+        else {
+            return Err("files.select_host_first");
+        };
+        let binding = SftpHostBinding::from_host(&host);
+        let bound_matches = matches!(self.bind_state, FileBindState::Bound(ref b) if b == &binding);
+        if !bound_matches
+            || self.loaded_host.as_ref() != Some(&binding)
+            || self.loaded_remote_path != input_remote_path
+        {
+            Err("files.wait_directory_load")
+        } else {
+            Ok(SftpTarget {
+                host,
+                path: self.loaded_remote_path.clone(),
+            })
+        }
+    }
+}
+
+pub struct FilesState {
+    remote: RemoteFileState,
     remote_path: Entity<InputState>,
     local_path: PathBuf,
     local_entries: Vec<LocalEntry>,
-    remote_entries: Vec<RemoteEntry>,
     selected_local: Option<usize>,
-    selected_remote: Option<usize>,
     name: Entity<InputState>,
-    loaded_remote_path: String,
-    loaded_host: Option<SftpHostBinding>,
-    status: String,
     rx: Option<Receiver<JobResult>>,
-    queue: Vec<TransferJob>,
-    next_job: u64,
     pub editor: Option<editor::RemoteFileEditor>,
     pub(crate) editor_seq: u64,
 }
@@ -174,31 +646,25 @@ impl FilesState {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         let mut state = Self {
-            host_id: None,
+            remote: RemoteFileState::new(lang),
             remote_path: input(".", tr(lang, "files.remote_dir_placeholder"), window, cx),
             local_path,
             local_entries: Vec::new(),
-            remote_entries: Vec::new(),
             selected_local: None,
-            selected_remote: None,
             name: input("", tr(lang, "files.new_name_placeholder"), window, cx),
-            loaded_remote_path: String::new(),
-            loaded_host: None,
-            status: tr(lang, "files.initial_status").into(),
             rx: None,
-            queue: Vec::new(),
-            next_job: 0,
             editor: None,
             editor_seq: 0,
         };
         if let Err(error) = state.refresh_local() {
-            state.status = error.to_string();
+            state.remote.status = error.to_string();
         }
         state
     }
 
     pub fn active_transfer_count(&self) -> usize {
         let queued_or_running = self
+            .remote
             .queue
             .iter()
             .filter(|job| !job.status.finished())
@@ -218,10 +684,10 @@ impl FilesState {
             .update(cx, |s, cx| s.set_placeholder(remote_ph, window, cx));
         self.name
             .update(cx, |s, cx| s.set_placeholder(name_ph, window, cx));
-        if self.status == tr(Lang::En, "files.initial_status")
-            || self.status == tr(Lang::Zh, "files.initial_status")
+        if self.remote.status == tr(Lang::En, "files.initial_status")
+            || self.remote.status == tr(Lang::Zh, "files.initial_status")
         {
-            self.status = tr(lang, "files.initial_status").into();
+            self.remote.status = tr(lang, "files.initial_status").into();
         }
     }
 
@@ -313,6 +779,7 @@ struct FileViewState<'a> {
     loaded_remote_path: &'a mut String,
     loaded_host: &'a mut Option<SftpHostBinding>,
     selected_remote: &'a mut Option<usize>,
+    bind_state: &'a mut FileBindState,
     status: &'a mut String,
 }
 
@@ -324,11 +791,19 @@ fn apply_file_result_for_lang(
     result: FileResult,
     lang: Lang,
 ) -> (&'static str, bool) {
-    let selected_matches = view
-        .host_id
-        .as_ref()
-        .and_then(|id| view.hosts.iter().find(|host| &host.id == id))
-        .is_some_and(|host| SftpHostBinding::from_host(host) == result.host_binding);
+    let bind_accepts_result = !matches!(
+        view.bind_state,
+        FileBindState::PendingBind(_) | FileBindState::Unavailable(_)
+    );
+    let selected_matches = bind_accepts_result
+        && view
+            .host_id
+            .as_ref()
+            .and_then(|id| view.hosts.iter().find(|host| &host.id == id))
+            .is_some_and(|host| {
+                host.protocol.supports_sftp()
+                    && SftpHostBinding::from_host(host) == result.host_binding
+            });
     let job = queue.iter_mut().find(|job| job.id == job_id);
 
     match result.outcome {
@@ -340,7 +815,8 @@ fn apply_file_result_for_lang(
             if selected_matches {
                 *view.remote_entries = entries;
                 *view.loaded_remote_path = result.path;
-                *view.loaded_host = Some(result.host_binding);
+                *view.loaded_host = Some(result.host_binding.clone());
+                *view.bind_state = FileBindState::Bound(result.host_binding);
                 *view.selected_remote = None;
                 *view.status = match lang {
                     Lang::Zh => format!(
@@ -407,7 +883,8 @@ fn apply_file_result_for_lang(
             if selected_matches {
                 *view.remote_entries = entries;
                 *view.loaded_remote_path = result.path;
-                *view.loaded_host = Some(result.host_binding);
+                *view.loaded_host = Some(result.host_binding.clone());
+                *view.bind_state = FileBindState::Bound(result.host_binding);
                 *view.selected_remote = None;
                 *view.status = match lang {
                     Lang::Zh => format!(
@@ -477,11 +954,19 @@ fn apply_file_result_for_lang(
                     ),
                 }
             };
-            if changes_remote {
+            if changes_remote
+                && view
+                    .loaded_host
+                    .as_ref()
+                    .is_none_or(|binding| *binding == result.host_binding)
+            {
                 view.remote_entries.clear();
                 view.loaded_remote_path.clear();
                 *view.loaded_host = None;
                 *view.selected_remote = None;
+                if matches!(view.bind_state, FileBindState::Bound(b) if *b == result.host_binding) {
+                    *view.bind_state = FileBindState::Idle;
+                }
             }
             (audit_outcome, true)
         }
@@ -498,11 +983,19 @@ fn apply_file_result_for_lang(
                 Lang::Zh => format!("{} 已完成", result.operation),
                 Lang::En => format!("{} completed", result.operation),
             };
-            if changes_remote {
+            if changes_remote
+                && view
+                    .loaded_host
+                    .as_ref()
+                    .is_none_or(|binding| *binding == result.host_binding)
+            {
                 view.remote_entries.clear();
                 view.loaded_remote_path.clear();
                 *view.loaded_host = None;
                 *view.selected_remote = None;
+                if matches!(view.bind_state, FileBindState::Bound(b) if *b == result.host_binding) {
+                    *view.bind_state = FileBindState::Idle;
+                }
             }
             ("completed", true)
         }
@@ -556,37 +1049,48 @@ fn sync_sftp_host_state_for_lang(
     loaded_remote_path: &mut String,
     remote_entries: &mut Vec<RemoteEntry>,
     selected_remote: &mut Option<usize>,
+    bind_state: &mut FileBindState,
     queue: &mut [TransferJob],
     status: &mut String,
     lang: Lang,
 ) {
     let mut invalidated = false;
     if let Some(binding) = loaded_host.as_ref() {
-        let still_matches = hosts
-            .iter()
-            .any(|host| SftpHostBinding::from_host(host) == *binding)
-            && host_id.as_ref() == Some(&binding.id);
+        let still_matches = hosts.iter().any(|host| {
+            host.protocol.supports_sftp() && SftpHostBinding::from_host(host) == *binding
+        }) && host_id.as_ref() == Some(&binding.id);
         if !still_matches {
             remote_entries.clear();
             *loaded_host = None;
             loaded_remote_path.clear();
             *selected_remote = None;
+            if matches!(bind_state, FileBindState::Bound(_)) {
+                *bind_state = FileBindState::Idle;
+            }
             invalidated = true;
         }
+    } else if matches!(bind_state, FileBindState::Bound(_)) {
+        *bind_state = FileBindState::Idle;
     }
     let mut removed_selected = false;
     if let Some(selected_id) = host_id.as_ref()
-        && !hosts.iter().any(|host| &host.id == selected_id)
+        && !hosts
+            .iter()
+            .any(|host| &host.id == selected_id && host.protocol.supports_sftp())
     {
         *host_id = None;
         removed_selected = true;
     }
     for job in queue.iter_mut() {
-        if job.status == JobStatus::Queued && !hosts.iter().any(|host| host.id == job.host.id) {
+        if job.status == JobStatus::Queued
+            && !hosts
+                .iter()
+                .any(|host| host.id == job.host.id && host.protocol.supports_sftp())
+        {
             job.status = JobStatus::Cancelled;
             job.detail = match lang {
-                Lang::Zh => "任务启动前目标主机已被删除。".into(),
-                Lang::En => "Host was removed before start.".into(),
+                Lang::Zh => "任务启动前目标主机已被删除或不再支持 SFTP。".into(),
+                Lang::En => "Host was removed or no longer supports SFTP before start.".into(),
             };
         }
     }
@@ -614,6 +1118,7 @@ fn sync_sftp_host_state(
     loaded_remote_path: &mut String,
     remote_entries: &mut Vec<RemoteEntry>,
     selected_remote: &mut Option<usize>,
+    bind_state: &mut FileBindState,
     queue: &mut [TransferJob],
     status: &mut String,
 ) {
@@ -624,6 +1129,7 @@ fn sync_sftp_host_state(
         loaded_remote_path,
         remote_entries,
         selected_remote,
+        bind_state,
         queue,
         status,
         Lang::En,
@@ -641,9 +1147,11 @@ impl Workspace {
         saved_remote_path: &str,
         cx: &mut Context<Self>,
     ) {
-        let matches = self.files.loaded_host.as_ref() == Some(&SftpHostBinding::from_host(host))
-            && !self.files.loaded_remote_path.is_empty()
-            && saved_remote_path.starts_with(&self.files.loaded_remote_path);
+        let binding = SftpHostBinding::from_host(host);
+        let matches = self.files.remote.loaded_host.as_ref() == Some(&binding)
+            && self.files.remote.bind_state == FileBindState::Bound(binding)
+            && !self.files.remote.loaded_remote_path.is_empty()
+            && saved_remote_path.starts_with(&self.files.remote.loaded_remote_path);
         if matches && !self.running_job() {
             self.run_sftp_list(cx);
         }
@@ -653,15 +1161,83 @@ impl Workspace {
         let lang = self.lang();
         sync_sftp_host_state_for_lang(
             &self.data.hosts,
-            &mut self.files.host_id,
-            &mut self.files.loaded_host,
-            &mut self.files.loaded_remote_path,
-            &mut self.files.remote_entries,
-            &mut self.files.selected_remote,
-            &mut self.files.queue,
-            &mut self.files.status,
+            &mut self.files.remote.host_id,
+            &mut self.files.remote.loaded_host,
+            &mut self.files.remote.loaded_remote_path,
+            &mut self.files.remote.remote_entries,
+            &mut self.files.remote.selected_remote,
+            &mut self.files.remote.bind_state,
+            &mut self.files.remote.queue,
+            &mut self.files.remote.status,
             lang,
         );
+        let active_host = self.active_session_host();
+        self.files.remote.sync_active_session_drift(
+            self.files_view_visible,
+            active_host.as_ref(),
+            &self.data.hosts,
+            lang,
+        );
+    }
+
+    fn apply_host_switch_plan(
+        &mut self,
+        plan: HostSwitchPlan,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_remote_path_action(plan.path_action, window, cx);
+        if plan.enqueue_list_now {
+            self.run_sftp_list(cx);
+        }
+    }
+
+    /// 统一的 SFTP 主机切换入口，供自动绑定与手动点击主机标签共用。
+    fn select_sftp_host_target(
+        &mut self,
+        target_host: &core_model::Host,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        let plan = self
+            .files
+            .remote
+            .request_manual_host_select(target_host, lang);
+        self.apply_host_switch_plan(plan, window, cx);
+        cx.notify();
+    }
+
+    fn apply_remote_path_action(
+        &mut self,
+        action: RemotePathAction,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(window) = window else {
+            return;
+        };
+        match action {
+            RemotePathAction::Keep => {}
+            RemotePathAction::ResetToDot => {
+                self.files
+                    .remote_path
+                    .update(cx, |state, cx| state.set_value(".", window, cx));
+            }
+            RemotePathAction::DefaultToDotIfEmpty => {
+                if self.files.remote_path.read(cx).value().trim().is_empty() {
+                    self.files
+                        .remote_path
+                        .update(cx, |state, cx| state.set_value(".", window, cx));
+                }
+            }
+        }
+    }
+
+    fn active_session_host(&self) -> Option<core_model::Host> {
+        self.active_session
+            .and_then(|idx| self.sessions.get(idx))
+            .and_then(|tab| tab.host.clone())
     }
 
     /// 将文件管理面板绑定到当前活跃的 SSH 会话主机；若主机变化或尚未加载远端目录则自动刷新。
@@ -671,40 +1247,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.sync_sftp_host_config();
-        let active_sftp_host = self
-            .active_session
-            .and_then(|idx| self.sessions.get(idx))
-            .and_then(|tab| tab.host.as_ref())
-            .filter(|host| host.protocol.supports_sftp())
-            .cloned();
-        let Some(host) = active_sftp_host else {
-            return;
-        };
-        if !self.data.hosts.iter().any(|item| item.id == host.id) {
-            return;
-        }
-        let target_binding = SftpHostBinding::from_host(&host);
-        let host_changed = self.files.host_id.as_deref() != Some(host.id.as_str());
-        if host_changed {
-            if self.running_job() {
-                return;
-            }
-            self.files.host_id = Some(host.id);
-            self.files.remote_entries.clear();
-            self.files.loaded_host = None;
-            self.files.loaded_remote_path.clear();
-            self.files.selected_remote = None;
+        let active_host = self.active_session_host();
+        let lang = self.lang();
+        let plan =
             self.files
-                .remote_path
-                .update(cx, |state, cx| state.set_value(".", window, cx));
-        } else if self.files.remote_path.read(cx).value().trim().is_empty() {
-            self.files
-                .remote_path
-                .update(cx, |state, cx| state.set_value(".", window, cx));
-        }
-        if self.files.loaded_host.as_ref() != Some(&target_binding) && !self.running_job() {
-            self.run_sftp_list(cx);
-        }
+                .remote
+                .request_auto_bind(active_host.as_ref(), &self.data.hosts, lang);
+        self.apply_host_switch_plan(plan, Some(window), cx);
     }
 
     pub fn poll_files(&mut self, cx: &mut Context<Self>) {
@@ -715,38 +1264,44 @@ impl Workspace {
             let host_id = result.host_binding.id.clone();
             let operation = result.operation.clone();
             let (audit_outcome, refresh_local) = apply_file_result_for_lang(
-                &mut self.files.queue,
+                &mut self.files.remote.queue,
                 job_result.job_id,
                 FileViewState {
-                    host_id: &self.files.host_id,
+                    host_id: &self.files.remote.host_id,
                     hosts: &self.data.hosts,
-                    remote_entries: &mut self.files.remote_entries,
-                    loaded_remote_path: &mut self.files.loaded_remote_path,
-                    loaded_host: &mut self.files.loaded_host,
-                    selected_remote: &mut self.files.selected_remote,
-                    status: &mut self.files.status,
+                    remote_entries: &mut self.files.remote.remote_entries,
+                    loaded_remote_path: &mut self.files.remote.loaded_remote_path,
+                    loaded_host: &mut self.files.remote.loaded_host,
+                    selected_remote: &mut self.files.remote.selected_remote,
+                    bind_state: &mut self.files.remote.bind_state,
+                    status: &mut self.files.remote.status,
                 },
                 result,
                 lang,
             );
             if refresh_local && let Err(error) = self.files.refresh_local() {
-                self.files.status.push_str(&match lang {
+                self.files.remote.status.push_str(&match lang {
                     Lang::Zh => format!(" · 本地目录刷新失败：{error}"),
                     Lang::En => format!(" · Local refresh failed: {error}"),
                 });
             }
             self.record(Some(host_id), "sftp", &operation, audit_outcome);
             self.sync_sftp_host_config();
+            let active_host = self.active_session_host();
+            let remote_path = self.files.remote_path.read(cx).value().to_string();
+            self.files.remote.resolve_pending_bind(
+                active_host.as_ref(),
+                &self.data.hosts,
+                &remote_path,
+                lang,
+            );
             self.pump_queue(cx);
             cx.notify();
         }
     }
 
     fn running_job(&self) -> bool {
-        self.files
-            .queue
-            .iter()
-            .any(|job| job.status == JobStatus::Running)
+        self.files.remote.running_job()
     }
 
     fn pump_queue(&mut self, cx: &mut Context<Self>) {
@@ -756,6 +1311,7 @@ impl Workspace {
         let lang = self.lang();
         let Some(job) = self
             .files
+            .remote
             .queue
             .iter_mut()
             .find(|job| job.status == JobStatus::Queued)
@@ -777,7 +1333,7 @@ impl Workspace {
                     Lang::Zh => format!("读取已保存密码失败：{detail}"),
                     Lang::En => format!("Failed to load saved password: {detail}"),
                 };
-                self.files.status = match lang {
+                self.files.remote.status = match lang {
                     Lang::Zh => format!("{operation} 失败：{detail}"),
                     Lang::En => format!("{operation} failed: {detail}"),
                 };
@@ -791,7 +1347,7 @@ impl Workspace {
         let action = job.action.take().unwrap_or(JobAction::List);
         let (tx, rx) = mpsc::channel();
         self.files.rx = Some(rx);
-        self.files.status = format!(
+        self.files.remote.status = format!(
             "{operation} · {} · {}",
             host.label,
             tr(lang, "files.job_running")
@@ -843,6 +1399,7 @@ impl Workspace {
         let lang = self.lang();
         let Some(host) = self
             .files
+            .remote
             .host_id
             .as_ref()
             .and_then(|id| self.data.hosts.iter().find(|host| &host.id == id))
@@ -851,22 +1408,18 @@ impl Workspace {
             self.message(tr(lang, "files.select_host_first"), true, cx);
             return;
         };
+        if !host.protocol.supports_sftp() {
+            self.message(tr(lang, "files.host_not_sftp"), true, cx);
+            return;
+        }
         let path = self.files.remote_path.read(cx).value().to_string();
         if path.trim().is_empty() {
             self.message(tr(lang, "files.enter_remote_dir"), true, cx);
             return;
         }
-        self.files.next_job += 1;
-        self.files.queue.push(TransferJob {
-            id: self.files.next_job,
-            label: operation,
-            status: JobStatus::Queued,
-            detail: String::new(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            host,
-            path,
-            action: Some(action),
-        });
+        self.files
+            .remote
+            .enqueue_job(host, path, operation, action, false);
         self.pump_queue(cx);
     }
 
@@ -897,26 +1450,17 @@ impl Workspace {
 
     fn remote_ready(&mut self, cx: &mut Context<Self>) -> Option<SftpTarget> {
         let lang = self.lang();
-        let Some(host) = self
+        let input_path = self.files.remote_path.read(cx).value().to_string();
+        match self
             .files
-            .host_id
-            .as_ref()
-            .and_then(|id| self.data.hosts.iter().find(|host| &host.id == id))
-            .cloned()
-        else {
-            self.message(tr(lang, "files.select_host_first"), true, cx);
-            return None;
-        };
-        if self.files.loaded_host.as_ref() != Some(&SftpHostBinding::from_host(&host))
-            || self.files.loaded_remote_path != self.files.remote_path.read(cx).value().as_str()
+            .remote
+            .check_remote_ready(&self.data.hosts, &input_path)
         {
-            self.message(tr(lang, "files.wait_directory_load"), true, cx);
-            None
-        } else {
-            Some(SftpTarget {
-                host,
-                path: self.files.loaded_remote_path.clone(),
-            })
+            Ok(target) => Some(target),
+            Err(key) => {
+                self.message(tr(lang, key), true, cx);
+                None
+            }
         }
     }
 
@@ -1051,8 +1595,9 @@ impl Workspace {
         };
         let Some(entry) = self
             .files
+            .remote
             .selected_remote
-            .and_then(|i| self.files.remote_entries.get(i))
+            .and_then(|i| self.files.remote.remote_entries.get(i))
         else {
             self.message(tr(lang, "files.select_remote_first"), true, cx);
             return;
@@ -1181,8 +1726,9 @@ impl Workspace {
         if rename || delete {
             let Some(entry) = self
                 .files
+                .remote
                 .selected_remote
-                .and_then(|i| self.files.remote_entries.get(i))
+                .and_then(|i| self.files.remote.remote_entries.get(i))
             else {
                 self.message(tr(lang, "files.select_remote_item"), true, cx);
                 return;
@@ -1318,7 +1864,7 @@ impl Workspace {
                 );
             }
         }
-        self.files.status = match lang {
+        self.files.remote.status = match lang {
             Lang::Zh => format!(
                 "已将 {count} 个拖入条目加入上传队列，目标路径：{}",
                 target.path
@@ -1394,23 +1940,16 @@ impl Workspace {
                 root.child(
                     div().px_6().py_3().flex().flex_wrap().gap_2().children(
                         sftp_hosts.iter().enumerate().map(|(index, host)| {
-                            let id = host.id.clone();
-                            let active = self.files.host_id.as_ref() == Some(&host.id);
+                            let host_for_click = host.clone();
+                            let active = self.files.remote.host_id.as_ref() == Some(&host.id);
                             select_chip_with_icon(
                                 ("sftp-host", index),
                                 Some(AppIcon::Server),
                                 host.label.clone(),
                                 active,
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.running_job() {
-                                    this.files.host_id = Some(id.clone());
-                                    this.files.remote_entries.clear();
-                                    this.files.loaded_host = None;
-                                    this.files.loaded_remote_path.clear();
-                                    this.files.selected_remote = None;
-                                    cx.notify();
-                                }
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_sftp_host_target(&host_for_click, Some(window), cx);
                             }))
                         }),
                     ),
@@ -1423,6 +1962,13 @@ impl Workspace {
                     tr(lang, "files.no_ssh_hosts_detail").to_owned(),
                 ))
             })
+            .when_some(
+                match &self.files.remote.bind_state {
+                    FileBindState::Unavailable(reason) => Some((**reason).clone()),
+                    _ => None,
+                },
+                |root, reason| root.child(self.render_bind_unavailable_banner(reason, lang, cx)),
+            )
             .child(
                 div()
                     .flex()
@@ -1738,14 +2284,17 @@ impl Workspace {
                                     .overflow_y_scroll()
                                     .flex_1()
                                     .min_h_0()
-                                    .children(self.files.remote_entries.iter().enumerate().map(
+                                    .children(self.files.remote.remote_entries.iter().enumerate().map(
                                         |(index, entry)| {
-                                            let path =
-                                                remote_join(&self.files.loaded_remote_path, &entry.name);
+                                            let path = remote_join(
+                                                &self.files.remote.loaded_remote_path,
+                                                &entry.name,
+                                            );
                                             let edit_path = path.clone();
                                             let edit_label = tr(lang, "files.edit_file").to_owned();
                                             let open_label = tr(lang, "common.open").to_owned();
-                                            let selected = self.files.selected_remote == Some(index);
+                                            let selected =
+                                                self.files.remote.selected_remote == Some(index);
                                             div()
                                                 .id(("remote-file", index))
                                                 .h(px(38.))
@@ -1867,7 +2416,7 @@ impl Workspace {
                                                         }),
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.files.selected_remote = Some(index);
+                                                    this.files.remote.selected_remote = Some(index);
                                                     cx.notify();
                                                 }))
                                         },
@@ -1948,14 +2497,14 @@ impl Workspace {
                                 })),
                             ),
                     )
-                    .when(!self.files.queue.is_empty(), |body| {
+                    .when(!self.files.remote.queue.is_empty(), |body| {
                         body.child(self.render_transfer_queue(cx))
                     })
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme::muted())
-                            .child(self.files.status.clone()),
+                            .child(self.files.remote.status.clone()),
                     ),
             )
             .when_some(self.files.editor.as_ref(), |body, editor| {
@@ -1963,70 +2512,206 @@ impl Workspace {
             })
     }
 
+    fn render_bind_unavailable_banner(
+        &self,
+        reason: FileBindUnavailableReason,
+        lang: Lang,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (title, endpoint_line, detail, reconnect_host) = match reason {
+            FileBindUnavailableReason::ConfigDrifted {
+                session_snapshot,
+                current_host,
+            } => (
+                tr(lang, "files.drift_title").to_owned(),
+                Some(format!(
+                    "{}: {}:{}  →  {}: {}:{}",
+                    tr(lang, "files.drift_session_endpoint"),
+                    session_snapshot.destination(),
+                    session_snapshot.port,
+                    tr(lang, "files.drift_current_endpoint"),
+                    current_host.destination(),
+                    current_host.port
+                )),
+                tr(lang, "files.drift_detail").to_owned(),
+                Some(*current_host),
+            ),
+            FileBindUnavailableReason::ProtocolChanged {
+                session_snapshot,
+                current_protocol,
+            } => (
+                tr(lang, "files.protocol_changed_title").to_owned(),
+                Some(format!(
+                    "{} ({}:{})  →  {}",
+                    session_snapshot.label,
+                    session_snapshot.destination(),
+                    session_snapshot.port,
+                    current_protocol.label()
+                )),
+                format!(
+                    "{} {} · {}",
+                    tr(lang, "files.protocol_changed_detail_prefix"),
+                    current_protocol.label(),
+                    tr(lang, "files.protocol_changed_detail_suffix")
+                ),
+                None,
+            ),
+            FileBindUnavailableReason::HostDeleted { session_snapshot } => (
+                tr(lang, "files.host_deleted_title").to_owned(),
+                Some(format!(
+                    "{} ({}:{})",
+                    session_snapshot.label,
+                    session_snapshot.destination(),
+                    session_snapshot.port
+                )),
+                tr(lang, "files.host_deleted_detail").to_owned(),
+                None,
+            ),
+        };
+
+        div()
+            .id("files-bind-unavailable-banner")
+            .mx_6()
+            .mb_3()
+            .px_4()
+            .py_3()
+            .rounded_lg()
+            .bg(theme::amber_soft())
+            .border_1()
+            .border_color(theme::amber())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2p5()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .mt(px(2.))
+                            .flex_shrink_0()
+                            .text_color(theme::amber())
+                            .child(crate::icons::icon(AppIcon::TriangleAlert, 16.)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::amber())
+                                    .child(title),
+                            )
+                            .when_some(endpoint_line, |col, line| {
+                                col.child(
+                                    div()
+                                        .text_xs()
+                                        .font_family("Consolas")
+                                        .text_color(theme::text())
+                                        .child(line),
+                                )
+                            })
+                            .child(div().text_xs().text_color(theme::muted()).child(detail)),
+                    ),
+            )
+            .when_some(reconnect_host, |row, host| {
+                row.child(
+                    primary_icon_button(
+                        "files-reconnect-latest",
+                        AppIcon::Plug,
+                        tr(lang, "files.drift_reconnect_btn").to_owned(),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.connect(Some(host.clone()), window, cx);
+                    })),
+                )
+            })
+    }
+
     fn render_transfer_queue(&self, cx: &mut Context<Self>) -> Div {
         let lang = self.lang();
-        let rows = self.files.queue.iter().enumerate().map(|(index, job)| {
-            let id = job.id;
-            let cancellable = matches!(job.status, JobStatus::Queued | JobStatus::Running);
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_2p5()
-                .py_1p5()
-                .rounded_md()
-                .bg(theme::panel())
-                .border_1()
-                .border_color(theme::subtle_border())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .child(job.label.clone()),
-                )
-                .child(badge(job.status.display_label(lang), job.status.color()))
-                .when(!job.detail.is_empty(), |row| {
-                    row.child(
+        let rows = self
+            .files
+            .remote
+            .queue
+            .iter()
+            .enumerate()
+            .map(|(index, job)| {
+                let id = job.id;
+                let cancellable = matches!(job.status, JobStatus::Queued | JobStatus::Running);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(theme::panel())
+                    .border_1()
+                    .border_color(theme::subtle_border())
+                    .child(
                         div()
-                            .text_xs()
-                            .text_color(theme::muted())
-                            .max_w(px(260.))
+                            .flex_1()
+                            .min_w_0()
                             .truncate()
-                            .child(job.detail.clone()),
+                            .text_xs()
+                            .child(job.label.clone()),
                     )
-                })
-                .when(cancellable, |row| {
-                    row.child(
-                        compact_icon_button(
-                            ("cancel-transfer", index),
-                            AppIcon::Close,
-                            tr(lang, "common.cancel").to_owned(),
+                    .child(badge(job.status.display_label(lang), job.status.color()))
+                    .when(!job.detail.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::muted())
+                                .max_w(px(260.))
+                                .truncate()
+                                .child(job.detail.clone()),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let lang = this.lang();
-                            if let Some(job) = this.files.queue.iter_mut().find(|job| job.id == id)
-                            {
-                                match job.status {
-                                    JobStatus::Queued => {
-                                        job.status = JobStatus::Cancelled;
-                                        job.detail = match lang {
-                                            Lang::Zh => "在启动前从队列中移除。".into(),
-                                            Lang::En => "Removed from queue before start.".into(),
-                                        };
+                    })
+                    .when(cancellable, |row| {
+                        row.child(
+                            compact_icon_button(
+                                ("cancel-transfer", index),
+                                AppIcon::Close,
+                                tr(lang, "common.cancel").to_owned(),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    let lang = this.lang();
+                                    if let Some(job) =
+                                        this.files.remote.queue.iter_mut().find(|job| job.id == id)
+                                    {
+                                        match job.status {
+                                            JobStatus::Queued => {
+                                                job.status = JobStatus::Cancelled;
+                                                job.detail = match lang {
+                                                    Lang::Zh => "在启动前从队列中移除。".into(),
+                                                    Lang::En => {
+                                                        "Removed from queue before start.".into()
+                                                    }
+                                                };
+                                            }
+                                            JobStatus::Running => {
+                                                job.cancel.store(true, Ordering::Release);
+                                            }
+                                            _ => {}
+                                        }
                                     }
-                                    JobStatus::Running => {
-                                        job.cancel.store(true, Ordering::Release);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            cx.notify();
-                        })),
-                    )
-                })
-        });
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    })
+            });
         div()
             .flex()
             .flex_col()
@@ -2044,7 +2729,7 @@ impl Workspace {
                             .child(format!(
                                 "{} · {}",
                                 tr(lang, "files.transfers_title"),
-                                self.files.queue.len()
+                                self.files.remote.queue.len()
                             )),
                     )
                     .child(
@@ -2054,7 +2739,7 @@ impl Workspace {
                             tr(lang, "files.clear_finished").to_owned(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.files.queue.retain(|job| !job.status.finished());
+                            this.files.remote.queue.retain(|job| !job.status.finished());
                             cx.notify();
                         })),
                     ),
@@ -2075,15 +2760,21 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        FileResult, FileViewState, JobStatus, SftpHostBinding, SftpJobOutcome, TransferJob,
-        apply_file_result, load_host_askpass, plan_dropped_uploads, sync_sftp_host_state,
+        FileBindState, FileBindUnavailableReason, FileResult, FileViewState, JobAction, JobKind,
+        JobStatus, RemoteFileState, RemotePathAction, SessionFileBindCheck, SftpHostBinding,
+        SftpJobOutcome, TransferJob, apply_file_result, apply_file_result_for_lang,
+        evaluate_session_file_binding, load_host_askpass, plan_dropped_uploads,
+        sync_sftp_host_state, sync_sftp_host_state_for_lang,
     };
-    use core_model::Host;
+    use core_model::{Host, HostProtocol, i18n::Lang};
     use ssh_transport::RemoteEntry;
     use std::{
         path::PathBuf,
         prelude::v1::test,
-        sync::{Arc, atomic::AtomicBool},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
     };
     use workspace_store::Store;
 
@@ -2103,9 +2794,25 @@ mod tests {
         }
     }
 
+    fn make_host(id: &str, label: &str, address: &str) -> Host {
+        Host {
+            id: id.into(),
+            label: label.into(),
+            address: address.into(),
+            port: 22,
+            username: "deploy".into(),
+            ..Host::default()
+        }
+    }
+
     fn make_job(id: u64, host: Host, status: JobStatus) -> TransferJob {
+        make_job_with_kind(id, host, status, JobKind::Transfer)
+    }
+
+    fn make_job_with_kind(id: u64, host: Host, status: JobStatus, kind: JobKind) -> TransferJob {
         TransferJob {
             id,
+            kind,
             label: format!("Job {id}"),
             status,
             detail: String::new(),
@@ -2165,6 +2872,7 @@ mod tests {
         let mut loaded_remote_path = "/srv".to_string();
         let mut loaded_host = Some(binding.clone());
         let mut selected_remote = Some(0);
+        let mut bind_state = FileBindState::Bound(binding.clone());
         let mut status = String::new();
         let (audit, refresh_local) = apply_file_result(
             &mut queue,
@@ -2176,6 +2884,7 @@ mod tests {
                 loaded_remote_path: &mut loaded_remote_path,
                 loaded_host: &mut loaded_host,
                 selected_remote: &mut selected_remote,
+                bind_state: &mut bind_state,
                 status: &mut status,
             },
             FileResult {
@@ -2210,6 +2919,7 @@ mod tests {
         let mut loaded_remote_path = "/srv".to_string();
         let mut loaded_host = Some(binding.clone());
         let mut selected_remote = Some(0);
+        let mut bind_state = FileBindState::Bound(binding.clone());
         let mut status = String::new();
         let (audit, refresh_local) = apply_file_result(
             &mut queue,
@@ -2221,6 +2931,7 @@ mod tests {
                 loaded_remote_path: &mut loaded_remote_path,
                 loaded_host: &mut loaded_host,
                 selected_remote: &mut selected_remote,
+                bind_state: &mut bind_state,
                 status: &mut status,
             },
             FileResult {
@@ -2254,6 +2965,7 @@ mod tests {
                 loaded_remote_path: &mut loaded_remote_path,
                 loaded_host: &mut loaded_host,
                 selected_remote: &mut selected_remote,
+                bind_state: &mut bind_state,
                 status: &mut status,
             },
             FileResult {
@@ -2285,6 +2997,7 @@ mod tests {
                 loaded_remote_path: &mut loaded_remote_path,
                 loaded_host: &mut loaded_host,
                 selected_remote: &mut selected_remote,
+                bind_state: &mut bind_state,
                 status: &mut status,
             },
             FileResult {
@@ -2323,6 +3036,7 @@ mod tests {
         let mut loaded_remote_path = String::new();
         let mut loaded_host = None;
         let mut selected_remote = Some(0);
+        let mut bind_state = FileBindState::Idle;
         let mut status = String::new();
         let (audit, _) = apply_file_result(
             &mut queue,
@@ -2334,6 +3048,7 @@ mod tests {
                 loaded_remote_path: &mut loaded_remote_path,
                 loaded_host: &mut loaded_host,
                 selected_remote: &mut selected_remote,
+                bind_state: &mut bind_state,
                 status: &mut status,
             },
             FileResult {
@@ -2353,7 +3068,8 @@ mod tests {
         assert!(selected_remote.is_none());
 
         // sync_sftp_host_state 在主机配置变更时清空旧列表
-        loaded_host = Some(old_binding);
+        loaded_host = Some(old_binding.clone());
+        bind_state = FileBindState::Bound(old_binding);
         loaded_remote_path = "/srv".into();
         remote_entries.push(RemoteEntry {
             name: "old.txt".into(),
@@ -2369,10 +3085,12 @@ mod tests {
             &mut loaded_remote_path,
             &mut remote_entries,
             &mut selected_remote,
+            &mut bind_state,
             &mut queue,
             &mut status,
         );
         assert!(loaded_host.is_none());
+        assert_eq!(bind_state, FileBindState::Idle);
         assert!(remote_entries.is_empty());
         assert!(loaded_remote_path.is_empty());
         assert!(selected_remote.is_none());
@@ -2386,6 +3104,7 @@ mod tests {
             &mut loaded_remote_path,
             &mut remote_entries,
             &mut selected_remote,
+            &mut bind_state,
             &mut queue,
             &mut status,
         );
@@ -2443,5 +3162,660 @@ mod tests {
         store.save_host_password("host-1", "s3cr3t").unwrap();
         let secret = load_host_askpass(&store, "host-1").unwrap().unwrap();
         assert_eq!(secret.as_bytes(), b"s3cr3t");
+    }
+
+    #[test]
+    fn t01_list_in_flight_cancelled_and_rebound_on_host_switch() {
+        let host_a = make_host("host-a", "Alpha", "a.invalid");
+        let host_b = make_host("host-b", "Beta", "b.invalid");
+        let hosts = vec![host_a.clone(), host_b.clone()];
+        let binding_a = SftpHostBinding::from_host(&host_a);
+        let binding_b = SftpHostBinding::from_host(&host_b);
+
+        for outcome_case in ["ok", "err", "cancelled"] {
+            let mut state = RemoteFileState::new(Lang::En);
+            state.host_id = Some(host_a.id.clone());
+            state.loaded_host = Some(binding_a.clone());
+            state.loaded_remote_path = ".".into();
+            state.bind_state = FileBindState::Bound(binding_a.clone());
+            state.remote_entries = vec![RemoteEntry {
+                name: "from-a.txt".into(),
+                is_dir: false,
+                size: Some(10),
+            }];
+            state.queue.push(make_job_with_kind(
+                1,
+                host_a.clone(),
+                JobStatus::Running,
+                JobKind::List,
+            ));
+            state.next_job = 1;
+
+            // 会话 A 正在列目录时切到会话 B 打开文件
+            let plan = state.request_auto_bind(Some(&host_b), &hosts, Lang::En);
+            assert_eq!(plan.path_action, RemotePathAction::ResetToDot);
+            assert!(!plan.enqueue_list_now);
+            assert!(
+                state.queue[0].cancel.load(Ordering::Acquire),
+                "case {outcome_case}: in-flight List for A must be cancelled"
+            );
+            assert!(
+                state.remote_entries.is_empty() && state.loaded_host.is_none(),
+                "case {outcome_case}: stale listing of A must be cleared immediately"
+            );
+            assert!(
+                state.check_remote_ready(&hosts, ".").is_err(),
+                "case {outcome_case}: remote_ready must be unavailable before B loads"
+            );
+            assert!(matches!(
+                &state.bind_state,
+                FileBindState::PendingBind(p) if p.host_id == host_b.id && p.from_active_session
+            ));
+
+            // A 的旧任务无论成功/失败/取消返回，都不允许回填 A 的目录，且必须自动为 B 排入 List
+            let outcome = match outcome_case {
+                "ok" => SftpJobOutcome::List(Ok(vec![RemoteEntry {
+                    name: "late-a.txt".into(),
+                    is_dir: false,
+                    size: Some(42),
+                }])),
+                "err" => SftpJobOutcome::List(Err(anyhow::anyhow!("network timeout"))),
+                _ => SftpJobOutcome::List(Err(anyhow::anyhow!("SFTP operation cancelled"))),
+            };
+            apply_file_result_for_lang(
+                &mut state.queue,
+                1,
+                FileViewState {
+                    host_id: &state.host_id,
+                    hosts: &hosts,
+                    remote_entries: &mut state.remote_entries,
+                    loaded_remote_path: &mut state.loaded_remote_path,
+                    loaded_host: &mut state.loaded_host,
+                    selected_remote: &mut state.selected_remote,
+                    bind_state: &mut state.bind_state,
+                    status: &mut state.status,
+                },
+                FileResult {
+                    outcome,
+                    host_binding: binding_a.clone(),
+                    path: ".".into(),
+                    operation: "List directory".into(),
+                },
+                Lang::En,
+            );
+            assert!(
+                state.remote_entries.is_empty() && state.loaded_host.is_none(),
+                "case {outcome_case}: A result must be discarded"
+            );
+            assert!(state.check_remote_ready(&hosts, ".").is_err());
+
+            let enqueued = state.resolve_pending_bind(Some(&host_b), &hosts, ".", Lang::En);
+            assert!(enqueued, "case {outcome_case}: must enqueue List for B");
+            let b_job = state
+                .queue
+                .iter()
+                .find(|j| j.status == JobStatus::Queued)
+                .expect("B list job must be queued");
+            assert_eq!(b_job.kind, JobKind::List);
+            assert_eq!(b_job.host.id, host_b.id);
+            let b_job_id = b_job.id;
+
+            // B 的 List 执行成功前仍不可操作
+            state
+                .queue
+                .iter_mut()
+                .find(|j| j.id == b_job_id)
+                .unwrap()
+                .status = JobStatus::Running;
+            assert!(state.check_remote_ready(&hosts, ".").is_err());
+
+            apply_file_result_for_lang(
+                &mut state.queue,
+                b_job_id,
+                FileViewState {
+                    host_id: &state.host_id,
+                    hosts: &hosts,
+                    remote_entries: &mut state.remote_entries,
+                    loaded_remote_path: &mut state.loaded_remote_path,
+                    loaded_host: &mut state.loaded_host,
+                    selected_remote: &mut state.selected_remote,
+                    bind_state: &mut state.bind_state,
+                    status: &mut state.status,
+                },
+                FileResult {
+                    outcome: SftpJobOutcome::List(Ok(vec![RemoteEntry {
+                        name: "from-b.txt".into(),
+                        is_dir: false,
+                        size: Some(7),
+                    }])),
+                    host_binding: binding_b.clone(),
+                    path: ".".into(),
+                    operation: "List directory".into(),
+                },
+                Lang::En,
+            );
+            let ready = state
+                .check_remote_ready(&hosts, ".")
+                .expect("remote_ready must point to B once B List succeeds");
+            assert_eq!(ready.host.id, host_b.id);
+            assert_eq!(state.bind_state, FileBindState::Bound(binding_b.clone()));
+            assert_eq!(state.remote_entries.len(), 1);
+            assert_eq!(state.remote_entries[0].name, "from-b.txt");
+        }
+    }
+
+    #[test]
+    fn t01_transfer_in_flight_preserved_and_pending_list_prioritized() {
+        let host_a = make_host("host-a", "Alpha", "a.invalid");
+        let host_b = make_host("host-b", "Beta", "b.invalid");
+        let hosts = vec![host_a.clone(), host_b.clone()];
+        let binding_a = SftpHostBinding::from_host(&host_a);
+
+        let mut state = RemoteFileState::new(Lang::En);
+        state.host_id = Some(host_a.id.clone());
+        state.loaded_host = Some(binding_a.clone());
+        state.loaded_remote_path = "/srv".into();
+        state.bind_state = FileBindState::Bound(binding_a.clone());
+        state.remote_entries = vec![RemoteEntry {
+            name: "a.bin".into(),
+            is_dir: false,
+            size: Some(100),
+        }];
+        // A 有一个运行中的 Transfer 与一个排队中的 Transfer
+        state.queue.push(make_job_with_kind(
+            1,
+            host_a.clone(),
+            JobStatus::Running,
+            JobKind::Transfer,
+        ));
+        state.queue.push(make_job_with_kind(
+            2,
+            host_a.clone(),
+            JobStatus::Queued,
+            JobKind::Transfer,
+        ));
+        state.next_job = 2;
+
+        // 切到 B 打开文件：绝不取消 A 的 Transfer，但立刻清空旧列表并阻断 remote_ready
+        let plan = state.request_auto_bind(Some(&host_b), &hosts, Lang::En);
+        assert_eq!(plan.path_action, RemotePathAction::ResetToDot);
+        assert!(!plan.enqueue_list_now);
+        assert!(!state.queue[0].cancel.load(Ordering::Acquire));
+        assert_eq!(state.queue[0].status, JobStatus::Running);
+        assert_eq!(state.queue[1].status, JobStatus::Queued);
+        assert!(state.remote_entries.is_empty());
+        assert!(state.check_remote_ready(&hosts, ".").is_err());
+
+        // A 的第一个传输完成并返回刷新列表：旧刷新列表必须被丢弃
+        apply_file_result_for_lang(
+            &mut state.queue,
+            1,
+            FileViewState {
+                host_id: &state.host_id,
+                hosts: &hosts,
+                remote_entries: &mut state.remote_entries,
+                loaded_remote_path: &mut state.loaded_remote_path,
+                loaded_host: &mut state.loaded_host,
+                selected_remote: &mut state.selected_remote,
+                bind_state: &mut state.bind_state,
+                status: &mut state.status,
+            },
+            FileResult {
+                outcome: SftpJobOutcome::Action {
+                    action: Ok(()),
+                    refresh: Some(Ok(vec![RemoteEntry {
+                        name: "after-upload-a.bin".into(),
+                        is_dir: false,
+                        size: Some(200),
+                    }])),
+                    changes_remote: true,
+                },
+                host_binding: binding_a,
+                path: "/srv".into(),
+                operation: "Upload a.bin".into(),
+            },
+            Lang::En,
+        );
+        assert_eq!(state.queue[0].status, JobStatus::Done);
+        assert!(state.remote_entries.is_empty());
+        assert!(state.loaded_host.is_none());
+
+        // B 的列目录任务必须插到 A 剩余排队 Transfer 之前优先执行
+        assert!(state.resolve_pending_bind(Some(&host_b), &hosts, ".", Lang::En));
+        let queued: Vec<_> = state
+            .queue
+            .iter()
+            .filter(|job| job.status == JobStatus::Queued)
+            .collect();
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[0].kind, JobKind::List);
+        assert_eq!(queued[0].host.id, host_b.id);
+        assert_eq!(queued[1].kind, JobKind::Transfer);
+        assert_eq!(queued[1].host.id, host_a.id);
+    }
+
+    #[test]
+    fn t01_latest_wins_pending_bind_b_overwritten_by_c() {
+        let host_a = make_host("host-a", "Alpha", "a.invalid");
+        let host_b = make_host("host-b", "Beta", "b.invalid");
+        let host_c = make_host("host-c", "Gamma", "c.invalid");
+        let hosts = vec![host_a.clone(), host_b.clone(), host_c.clone()];
+        let binding_a = SftpHostBinding::from_host(&host_a);
+        let binding_c = SftpHostBinding::from_host(&host_c);
+
+        for a_ok in [true, false] {
+            let mut state = RemoteFileState::new(Lang::En);
+            state.host_id = Some(host_a.id.clone());
+            state.loaded_host = Some(binding_a.clone());
+            state.loaded_remote_path = ".".into();
+            state.bind_state = FileBindState::Bound(binding_a.clone());
+            state.queue.push(make_job_with_kind(
+                1,
+                host_a.clone(),
+                JobStatus::Running,
+                JobKind::Transfer,
+            ));
+            state.next_job = 1;
+
+            // A 忙时先切 B 再切 C：仅保留 C
+            state.request_auto_bind(Some(&host_b), &hosts, Lang::En);
+            state.request_auto_bind(Some(&host_c), &hosts, Lang::En);
+            assert!(matches!(
+                &state.bind_state,
+                FileBindState::PendingBind(p) if p.host_id == host_c.id
+            ));
+            assert!(state.check_remote_ready(&hosts, ".").is_err());
+
+            let outcome = if a_ok {
+                SftpJobOutcome::Action {
+                    action: Ok(()),
+                    refresh: Some(Ok(vec![])),
+                    changes_remote: false,
+                }
+            } else {
+                SftpJobOutcome::Action {
+                    action: Err(anyhow::anyhow!("transfer failed")),
+                    refresh: None,
+                    changes_remote: false,
+                }
+            };
+            apply_file_result_for_lang(
+                &mut state.queue,
+                1,
+                FileViewState {
+                    host_id: &state.host_id,
+                    hosts: &hosts,
+                    remote_entries: &mut state.remote_entries,
+                    loaded_remote_path: &mut state.loaded_remote_path,
+                    loaded_host: &mut state.loaded_host,
+                    selected_remote: &mut state.selected_remote,
+                    bind_state: &mut state.bind_state,
+                    status: &mut state.status,
+                },
+                FileResult {
+                    outcome,
+                    host_binding: binding_a.clone(),
+                    path: ".".into(),
+                    operation: "Download a.bin".into(),
+                },
+                Lang::En,
+            );
+
+            assert!(state.resolve_pending_bind(Some(&host_c), &hosts, ".", Lang::En));
+            // 队列中绝不能出现指向 B 的任务，且仅向 C 发起 List
+            assert!(!state.queue.iter().any(|j| j.host.id == host_b.id));
+            let c_job = state
+                .queue
+                .iter()
+                .find(|j| j.status == JobStatus::Queued)
+                .expect("C list job must be queued");
+            assert_eq!(c_job.host.id, host_c.id);
+            assert_eq!(c_job.kind, JobKind::List);
+            assert!(state.check_remote_ready(&hosts, ".").is_err());
+
+            // C 完成后方可用
+            let c_id = c_job.id;
+            state
+                .queue
+                .iter_mut()
+                .find(|j| j.id == c_id)
+                .unwrap()
+                .status = JobStatus::Running;
+            apply_file_result_for_lang(
+                &mut state.queue,
+                c_id,
+                FileViewState {
+                    host_id: &state.host_id,
+                    hosts: &hosts,
+                    remote_entries: &mut state.remote_entries,
+                    loaded_remote_path: &mut state.loaded_remote_path,
+                    loaded_host: &mut state.loaded_host,
+                    selected_remote: &mut state.selected_remote,
+                    bind_state: &mut state.bind_state,
+                    status: &mut state.status,
+                },
+                FileResult {
+                    outcome: SftpJobOutcome::List(Ok(vec![])),
+                    host_binding: binding_c.clone(),
+                    path: ".".into(),
+                    operation: "List directory".into(),
+                },
+                Lang::En,
+            );
+            assert_eq!(
+                state.check_remote_ready(&hosts, ".").unwrap().host.id,
+                host_c.id
+            );
+        }
+    }
+
+    #[test]
+    fn t01_manual_host_click_cancels_pending_auto_bind_and_non_ssh_clears_pending() {
+        let host_a = make_host("host-a", "Alpha", "a.invalid");
+        let host_b = make_host("host-b", "Beta", "b.invalid");
+        let host_c = make_host("host-c", "Gamma", "c.invalid");
+        let hosts = vec![host_a.clone(), host_b.clone(), host_c.clone()];
+
+        let mut state = RemoteFileState::new(Lang::En);
+        state.host_id = Some(host_a.id.clone());
+        state.queue.push(make_job_with_kind(
+            1,
+            host_a.clone(),
+            JobStatus::Running,
+            JobKind::Transfer,
+        ));
+        state.next_job = 1;
+
+        // 活跃会话自动绑定到 B（挂起）
+        state.request_auto_bind(Some(&host_b), &hosts, Lang::En);
+        assert!(matches!(
+            &state.bind_state,
+            FileBindState::PendingBind(p) if p.host_id == host_b.id && p.from_active_session
+        ));
+
+        // 用户手动点击主机标签 C：覆盖挂起的自动绑定，且标记为手动触发
+        state.request_manual_host_select(&host_c, Lang::En);
+        assert_eq!(state.host_id.as_deref(), Some(host_c.id.as_str()));
+        assert!(matches!(
+            &state.bind_state,
+            FileBindState::PendingBind(p) if p.host_id == host_c.id && !p.from_active_session
+        ));
+
+        // 任务结束后自动切到手动选择的 C，而不是旧的 B
+        state.queue[0].status = JobStatus::Done;
+        assert!(state.resolve_pending_bind(Some(&host_b), &hosts, "/data", Lang::En));
+        let queued: Vec<_> = state
+            .queue
+            .iter()
+            .filter(|j| j.status == JobStatus::Queued)
+            .collect();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].host.id, host_c.id);
+        assert_eq!(queued[0].path, "/data");
+
+        // 切到非 SSH 会话时清除残留 PendingBind
+        state.enqueue_job(
+            host_a.clone(),
+            ".".into(),
+            "List directory".into(),
+            JobAction::List,
+            false,
+        );
+        state.queue.last_mut().unwrap().status = JobStatus::Running;
+        state.request_auto_bind(Some(&host_b), &hosts, Lang::En);
+        assert!(matches!(state.bind_state, FileBindState::PendingBind(_)));
+        state.request_auto_bind(None, &hosts, Lang::En);
+        assert_eq!(state.bind_state, FileBindState::Idle);
+    }
+
+    #[test]
+    fn t02_metadata_only_host_edits_still_auto_bind_and_match() {
+        let session_snapshot = sample_host();
+        let mut edited = session_snapshot.clone();
+        edited.label = "Alpha Renamed".into();
+        edited.group = "Staging".into();
+        edited.tags = vec!["api".into(), "blue".into()];
+        edited.favorite = true;
+        let hosts = vec![edited.clone()];
+
+        assert_eq!(
+            evaluate_session_file_binding(&session_snapshot, &hosts),
+            SessionFileBindCheck::Matched(Box::new(edited.clone()))
+        );
+
+        let mut state = RemoteFileState::new(Lang::En);
+        let plan = state.request_auto_bind(Some(&session_snapshot), &hosts, Lang::En);
+        assert!(plan.enqueue_list_now);
+        assert_eq!(plan.path_action, RemotePathAction::ResetToDot);
+        assert_eq!(state.host_id.as_deref(), Some(session_snapshot.id.as_str()));
+        assert_eq!(state.bind_state, FileBindState::Idle);
+    }
+
+    #[test]
+    fn t02_connection_field_drift_blocks_auto_bind_fail_closed() {
+        let base = sample_host();
+        let base_binding = SftpHostBinding::from_host(&base);
+        type HostMutator = fn(&mut Host);
+        let cases: [(&str, HostMutator); 5] = [
+            ("address", |h| h.address = "edited.invalid".into()),
+            ("port", |h| h.port = 2222),
+            ("username", |h| h.username = "root".into()),
+            ("identity_file", |h| {
+                h.identity_file = Some(PathBuf::from("C:\\keys\\other_key"));
+            }),
+            ("jump_host", |h| {
+                h.jump_host = Some("other@bastion:2222".into());
+            }),
+        ];
+
+        for (field_name, mutate) in cases {
+            let mut edited = base.clone();
+            mutate(&mut edited);
+            let hosts = vec![edited.clone()];
+
+            assert_eq!(
+                evaluate_session_file_binding(&base, &hosts),
+                SessionFileBindCheck::Unavailable(Box::new(
+                    FileBindUnavailableReason::ConfigDrifted {
+                        session_snapshot: Box::new(base.clone()),
+                        current_host: Box::new(edited.clone()),
+                    }
+                )),
+                "field {field_name} drift must return ConfigDrifted"
+            );
+
+            // 旧会话已加载旧目录，配置漂移后再打开文件面板必须 fail-closed
+            let mut state = RemoteFileState::new(Lang::En);
+            state.host_id = Some(base.id.clone());
+            state.loaded_host = Some(base_binding.clone());
+            state.loaded_remote_path = ".".into();
+            state.bind_state = FileBindState::Bound(base_binding.clone());
+            state.remote_entries = vec![RemoteEntry {
+                name: "old.txt".into(),
+                is_dir: false,
+                size: Some(12),
+            }];
+
+            let plan = state.request_auto_bind(Some(&base), &hosts, Lang::En);
+            assert!(
+                !plan.enqueue_list_now,
+                "field {field_name}: must not auto-enqueue SFTP list for drifted host"
+            );
+            assert!(state.queue.is_empty());
+            assert!(state.host_id.is_none());
+            assert!(state.remote_entries.is_empty());
+            assert!(state.loaded_host.is_none());
+            assert!(state.check_remote_ready(&hosts, ".").is_err());
+            assert!(matches!(
+                &state.bind_state,
+                FileBindState::Unavailable(reason)
+                    if matches!(
+                        reason.as_ref(),
+                        FileBindUnavailableReason::ConfigDrifted {
+                            session_snapshot,
+                            current_host,
+                        } if session_snapshot.address == base.address
+                            && current_host.as_ref() == &edited
+                    )
+            ));
+        }
+
+        // 在文件视图可见期间主机配置被编辑：sync_active_session_drift 立刻转入 Unavailable；
+        // 但若用户手动点选主机标签接管，则不得被后续 sync 覆盖回 Unavailable。
+        let mut edited = base.clone();
+        edited.address = "edited.invalid".into();
+        let hosts = vec![edited.clone()];
+        let mut state = RemoteFileState::new(Lang::En);
+        state.host_id = Some(base.id.clone());
+        state.loaded_host = Some(base_binding.clone());
+        state.loaded_remote_path = ".".into();
+        state.bind_state = FileBindState::Bound(base_binding);
+        state.remote_entries.push(RemoteEntry {
+            name: "stale.txt".into(),
+            is_dir: false,
+            size: Some(3),
+        });
+        state.sync_active_session_drift(true, Some(&base), &hosts, Lang::En);
+        assert!(state.remote_entries.is_empty());
+        assert!(state.host_id.is_none());
+        assert!(matches!(
+            &state.bind_state,
+            FileBindState::Unavailable(reason)
+                if matches!(
+                    reason.as_ref(),
+                    FileBindUnavailableReason::ConfigDrifted { .. }
+                )
+        ));
+
+        // 用户手动点击主机 Chip 接管后，sync 不应把手动选择覆盖回 Unavailable
+        state.request_manual_host_select(&edited, Lang::En);
+        assert_eq!(state.host_id.as_deref(), Some(edited.id.as_str()));
+        assert_eq!(state.bind_state, FileBindState::Idle);
+        state.sync_active_session_drift(true, Some(&base), &hosts, Lang::En);
+        assert_eq!(state.host_id.as_deref(), Some(edited.id.as_str()));
+        assert_eq!(state.bind_state, FileBindState::Idle);
+
+        // 等待挂起绑定期间目标主机发生漂移：resolve_pending_bind 必须 fail-closed 转入 Unavailable 且零入队
+        let host_a = make_host("host-a", "Alpha", "a.invalid");
+        let mut pending_state = RemoteFileState::new(Lang::En);
+        pending_state.host_id = Some(host_a.id.clone());
+        pending_state.queue.push(make_job_with_kind(
+            1,
+            host_a.clone(),
+            JobStatus::Running,
+            JobKind::Transfer,
+        ));
+        pending_state.next_job = 1;
+        pending_state.request_auto_bind(Some(&base), &[host_a.clone(), base.clone()], Lang::En);
+        assert!(matches!(
+            pending_state.bind_state,
+            FileBindState::PendingBind(_)
+        ));
+        pending_state.queue[0].status = JobStatus::Done;
+        let enqueued = pending_state.resolve_pending_bind(
+            Some(&base),
+            &[host_a, edited.clone()],
+            ".",
+            Lang::En,
+        );
+        assert!(!enqueued);
+        assert_eq!(pending_state.queue.len(), 1);
+        assert!(pending_state.host_id.is_none());
+        assert_eq!(
+            pending_state.bind_state,
+            FileBindState::Unavailable(Box::new(FileBindUnavailableReason::ConfigDrifted {
+                session_snapshot: Box::new(base),
+                current_host: Box::new(edited),
+            }))
+        );
+    }
+
+    #[test]
+    fn t02_protocol_changed_to_non_sftp_blocks_auto_bind() {
+        let base = sample_host();
+        for protocol in [
+            HostProtocol::Telnet,
+            HostProtocol::Serial,
+            HostProtocol::Rdp,
+        ] {
+            let mut edited = base.clone();
+            edited.protocol = protocol;
+            let hosts = vec![edited];
+
+            assert_eq!(
+                evaluate_session_file_binding(&base, &hosts),
+                SessionFileBindCheck::Unavailable(Box::new(
+                    FileBindUnavailableReason::ProtocolChanged {
+                        session_snapshot: Box::new(base.clone()),
+                        current_protocol: protocol,
+                    }
+                ))
+            );
+
+            let mut state = RemoteFileState::new(Lang::En);
+            let plan = state.request_auto_bind(Some(&base), &hosts, Lang::En);
+            assert!(!plan.enqueue_list_now);
+            assert!(state.queue.is_empty());
+            assert!(state.host_id.is_none());
+            assert_eq!(
+                state.bind_state,
+                FileBindState::Unavailable(Box::new(FileBindUnavailableReason::ProtocolChanged {
+                    session_snapshot: Box::new(base.clone()),
+                    current_protocol: protocol,
+                }))
+            );
+            assert!(state.check_remote_ready(&hosts, ".").is_err());
+        }
+    }
+
+    #[test]
+    fn t02_host_deleted_blocks_auto_bind_and_cancels_queued_jobs() {
+        let base = sample_host();
+        let binding = SftpHostBinding::from_host(&base);
+        assert_eq!(
+            evaluate_session_file_binding(&base, &[]),
+            SessionFileBindCheck::Unavailable(Box::new(FileBindUnavailableReason::HostDeleted {
+                session_snapshot: Box::new(base.clone()),
+            }))
+        );
+
+        let mut state = RemoteFileState::new(Lang::En);
+        state.host_id = Some(base.id.clone());
+        state.loaded_host = Some(binding.clone());
+        state.loaded_remote_path = ".".into();
+        state.bind_state = FileBindState::Bound(binding);
+        state.queue.push(make_job_with_kind(
+            1,
+            base.clone(),
+            JobStatus::Queued,
+            JobKind::Transfer,
+        ));
+        state.next_job = 1;
+
+        sync_sftp_host_state_for_lang(
+            &[],
+            &mut state.host_id,
+            &mut state.loaded_host,
+            &mut state.loaded_remote_path,
+            &mut state.remote_entries,
+            &mut state.selected_remote,
+            &mut state.bind_state,
+            &mut state.queue,
+            &mut state.status,
+            Lang::En,
+        );
+        assert_eq!(state.queue[0].status, JobStatus::Cancelled);
+
+        let plan = state.request_auto_bind(Some(&base), &[], Lang::En);
+        assert!(!plan.enqueue_list_now);
+        assert_eq!(state.queue.len(), 1);
+        assert!(state.host_id.is_none());
+        assert_eq!(
+            state.bind_state,
+            FileBindState::Unavailable(Box::new(FileBindUnavailableReason::HostDeleted {
+                session_snapshot: Box::new(base),
+            }))
+        );
+        assert!(state.check_remote_ready(&[], ".").is_err());
     }
 }

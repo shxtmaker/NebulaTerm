@@ -674,6 +674,11 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
         "发送到全部活跃终端",
     ),
     ("broadcast.active_count", "Broadcast Targets", "广播目标数"),
+    (
+        "broadcast.all_targets_closed",
+        "All broadcast target sessions were closed before confirmation; nothing was sent.",
+        "确认前所有广播目标会话均已关闭，未发送任何命令。",
+    ),
     // Resource Monitor
     ("monitor.title", "System Resources", "系统资源监控"),
     (
@@ -975,6 +980,72 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     ),
     ("files.job_failed", "Failed", "失败"),
     ("files.job_cancelled", "Cancelled", "已取消"),
+    (
+        "files.job_cancelled_host_switch",
+        "Cancelled because the active SFTP host switched.",
+        "因切换活动 SFTP 主机已自动取消。",
+    ),
+    (
+        "files.pending_bind_prefix",
+        "Waiting for the current task to finish before switching to",
+        "正在等待当前任务结束后自动切换至",
+    ),
+    (
+        "files.host_unavailable_before_switch",
+        "Target SFTP host changed or was removed before switching. Select a host and reload.",
+        "等待切换期间目标 SFTP 主机配置已变更或被移除，请重新选择主机后再加载。",
+    ),
+    (
+        "files.host_not_sftp",
+        "Selected host does not support SFTP.",
+        "所选主机协议不支持 SFTP 文件管理。",
+    ),
+    (
+        "files.drift_title",
+        "Session host configuration changed",
+        "当前终端对应的主机配置已变更",
+    ),
+    (
+        "files.drift_session_endpoint",
+        "Active session",
+        "旧会话连接",
+    ),
+    ("files.drift_current_endpoint", "Saved host", "主机库最新"),
+    (
+        "files.drift_detail",
+        "Automatic SFTP access to the updated host was blocked. Reconnect the terminal with the latest settings or select a host above manually.",
+        "已阻止自动访问修改后的主机地址，请重新连接终端或在上方手动选择主机后再加载目录。",
+    ),
+    (
+        "files.drift_reconnect_btn",
+        "Reconnect with Latest Config",
+        "用最新配置重连终端",
+    ),
+    (
+        "files.protocol_changed_title",
+        "Host protocol no longer supports SFTP",
+        "该主机协议已不再支持 SFTP",
+    ),
+    (
+        "files.protocol_changed_detail_prefix",
+        "This host protocol was changed to",
+        "该主机协议已修改为",
+    ),
+    (
+        "files.protocol_changed_detail_suffix",
+        "Automatic SFTP loading is disabled for this session. Reconnect or manually select another SSH host above.",
+        "当前旧会话无法自动加载 SFTP，请重新连接或在上方手动选择其他 SSH 主机。",
+    ),
+    (
+        "files.host_deleted_title",
+        "Session host was deleted from workspace",
+        "当前终端对应的主机记录已被删除",
+    ),
+    (
+        "files.host_deleted_detail",
+        "This terminal's host entry was removed from the workspace. Automatic SFTP loading is blocked; manually select another SSH host above.",
+        "工作区中已找不到当前终端对应的主机记录，无法自动加载 SFTP，请在上方手动选择其他 SSH 主机。",
+    ),
     (
         "files.select_host_first",
         "Select an SFTP host first.",
@@ -1348,8 +1419,8 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "ai.reviewed_cmd_hint",
-        "Copy a suggestion here only after reviewing it. The next dialog shows the exact target and command. AI never runs commands itself.",
-        "仅在人工确认后将建议命令粘贴到此处。下一步将展示精确目标与命令，AI 绝不会自动执行。",
+        "Copy a suggestion here only after reviewing it. Press Enter to review target & command, Shift+Enter for a newline. AI never runs commands itself.",
+        "仅在人工确认后将建议命令粘贴到此处。按 Enter 打开目标核对确认窗，Shift+Enter 换行；AI 绝不会自动执行。",
     ),
     (
         "ai.review_target_cmd",
@@ -1630,11 +1701,28 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
         "Review before execution",
         "执行前人工审核",
     ),
+    (
+        "confirm.broadcast_title",
+        "Review broadcast before execution",
+        "广播执行前人工核对",
+    ),
     ("confirm.send_target", "Target", "目标终端"),
+    ("confirm.broadcast_targets", "Broadcast targets", "广播目标"),
+    ("confirm.broadcast_sessions_unit", "sessions", "个会话"),
+    (
+        "confirm.broadcast_confirm",
+        "Confirm Broadcast",
+        "确认广播发送",
+    ),
     (
         "confirm.send_warning",
         "This sends the exact command to the selected terminal. Confirm it is at a shell prompt. Commands may change or delete remote data; AI output is not trusted.",
         "该操作将把上述完整命令直接发送至选定终端并执行。请确认终端处于 Shell 提示符状态，命令可能会修改或删除远程数据，切勿盲信 AI 输出。",
+    ),
+    (
+        "confirm.broadcast_warning",
+        "This sends the exact script below to every listed terminal session. Confirm all targets are ready at a shell prompt before proceeding.",
+        "该操作将把下方完整脚本同时发送至上述全部终端会话并执行。请逐一核对目标列表并确认各终端处于 Shell 提示符状态。",
     ),
     (
         "confirm.host_key_title",

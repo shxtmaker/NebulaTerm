@@ -1479,6 +1479,7 @@ impl Workspace {
                                                     Ok(()) => this.request_command(
                                                         send.clone(),
                                                         Some(snippet_id.clone()),
+                                                        crate::shell::CommandRequestSource::LibrarySnippet,
                                                         cx,
                                                     ),
                                                     Err(error) => this.message(

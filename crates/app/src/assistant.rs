@@ -1067,10 +1067,28 @@ impl Workspace {
                             .flex()
                             .flex_col()
                             .gap_2p5()
-                            .child(field(
-                                tr(lang, "ai.reviewed_cmd_label").to_owned(),
-                                &self.assistant.command,
-                            ))
+                            .child(
+                                div()
+                                    .id("assistant-cmd-input-wrap")
+                                    .key_context(crate::shell::ASSISTANT_CMD_CONTEXT)
+                                    .on_action(cx.listener(
+                                        |this, _: &crate::shell::ReviewAssistantCommand, _, cx| {
+                                            this.review_assistant_command(cx);
+                                        },
+                                    ))
+                                    .on_action(cx.listener(
+                                        |this,
+                                         _: &crate::shell::PasteAssistantCommand,
+                                         window,
+                                         cx| {
+                                            this.paste_assistant_command_input(window, cx);
+                                        },
+                                    ))
+                                    .child(field(
+                                        tr(lang, "ai.reviewed_cmd_label").to_owned(),
+                                        &self.assistant.command,
+                                    )),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -1085,11 +1103,7 @@ impl Workspace {
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.request_command(
-                                            this.assistant.command.read(cx).value().to_string(),
-                                            None,
-                                            cx,
-                                        )
+                                        this.review_assistant_command(cx);
                                     },
                                 )),
                             ),

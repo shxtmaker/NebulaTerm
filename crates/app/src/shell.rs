@@ -32,6 +32,8 @@ const NOTICE_AUTO_DISMISS_AFTER: Duration = Duration::from_secs(30);
 pub(crate) const AUDIT_PAGE_SIZE: usize = 200;
 const TERMINAL_CMD_CONTEXT: &str = "TerminalCommandInput";
 const CMD_CTX: &str = "TerminalCommandInput > Input";
+pub(crate) const ASSISTANT_CMD_CONTEXT: &str = "AssistantCommandInput";
+const AI_CMD_CTX: &str = "AssistantCommandInput > Input";
 
 actions!(
     workspace,
@@ -43,7 +45,9 @@ actions!(
         CloseTerminal,
         NextTerminal,
         SendTerminalCommand,
-        PasteTerminalCommand
+        PasteTerminalCommand,
+        ReviewAssistantCommand,
+        PasteAssistantCommand
     ]
 );
 
@@ -65,6 +69,20 @@ pub struct SessionTab {
     pub terminal: Entity<TerminalView>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandTarget {
+    pub session_id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandRequestSource {
+    QuickBar,
+    BottomBroadcast,
+    LibrarySnippet,
+    AssistantReviewed,
+}
+
 #[derive(Clone)]
 pub enum Confirmation {
     DeleteHost(String),
@@ -77,10 +95,11 @@ pub enum Confirmation {
         target_has_existing_db: bool,
     },
     SendCommand {
-        session_id: String,
-        label: String,
+        targets: Vec<CommandTarget>,
+        is_broadcast: bool,
         command: String,
         snippet_id: Option<String>,
+        source: CommandRequestSource,
     },
     TrustHostKey {
         request_id: String,
@@ -90,6 +109,397 @@ pub enum Confirmation {
         target: String,
         prompt: String,
     },
+}
+
+#[derive(Clone, Debug)]
+struct SessionTargetDescriptor<'a> {
+    id: &'a str,
+    label: &'a str,
+    host: Option<&'a Host>,
+}
+
+enum CommandTriggerDecision {
+    DirectUnicast { session_id: String, payload: String },
+    RequireConfirmation(Confirmation),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfirmedDispatchOutcome {
+    sent: usize,
+    skipped_closed: usize,
+    failed: usize,
+    first_error: Option<String>,
+    clear_bottom_input: bool,
+    notice: String,
+    notice_error: bool,
+    audit_action: Option<&'static str>,
+    audit_host_id: Option<String>,
+    audit_detail: Option<String>,
+    audit_outcome: Option<&'static str>,
+}
+
+fn format_session_target_label(tab_label: &str, host: Option<&Host>, lang: Lang) -> String {
+    if let Some(host) = host {
+        if host.protocol.requires_network_endpoint() {
+            format!("{} · {}:{}", host.label, host.destination(), host.port)
+        } else {
+            format!("{} · {}", host.label, host.destination())
+        }
+    } else if !tab_label.trim().is_empty() {
+        tab_label.to_owned()
+    } else {
+        tr(lang, "terminal.local_computer").into()
+    }
+}
+
+fn build_single_command_confirmation(
+    sessions: &[SessionTargetDescriptor<'_>],
+    active_session: Option<usize>,
+    command: String,
+    snippet_id: Option<String>,
+    source: CommandRequestSource,
+    lang: Lang,
+) -> Result<Confirmation, String> {
+    crate::terminal::format_command_payload(&command, lang).map_err(|err| err.to_string())?;
+    let Some(tab) = active_session.and_then(|i| sessions.get(i)) else {
+        return Err(tr(lang, "terminal.open_session_first").into());
+    };
+    Ok(Confirmation::SendCommand {
+        targets: vec![CommandTarget {
+            session_id: tab.id.to_owned(),
+            label: format_session_target_label(tab.label, tab.host, lang),
+        }],
+        is_broadcast: false,
+        command,
+        snippet_id,
+        source,
+    })
+}
+
+fn build_broadcast_command_confirmation(
+    sessions: &[SessionTargetDescriptor<'_>],
+    command: String,
+    snippet_id: Option<String>,
+    source: CommandRequestSource,
+    lang: Lang,
+) -> Result<Confirmation, String> {
+    crate::terminal::format_command_payload(&command, lang).map_err(|err| err.to_string())?;
+    if sessions.is_empty() {
+        return Err(tr(lang, "terminal.open_session_first").into());
+    }
+    let targets = sessions
+        .iter()
+        .map(|tab| CommandTarget {
+            session_id: tab.id.to_owned(),
+            label: format_session_target_label(tab.label, tab.host, lang),
+        })
+        .collect();
+    Ok(Confirmation::SendCommand {
+        targets,
+        is_broadcast: true,
+        command,
+        snippet_id,
+        source,
+    })
+}
+
+/// 终端快捷命令栏触发决策：无论单播或广播、单行或多行，一律先弹出目标核对确认窗。
+fn plan_quick_bar_command(
+    sessions: &[SessionTargetDescriptor<'_>],
+    active_session: Option<usize>,
+    broadcast_mode: bool,
+    command: String,
+    snippet_id: Option<String>,
+    lang: Lang,
+) -> Result<CommandTriggerDecision, String> {
+    let confirm = if broadcast_mode {
+        build_broadcast_command_confirmation(
+            sessions,
+            command,
+            snippet_id,
+            CommandRequestSource::QuickBar,
+            lang,
+        )?
+    } else {
+        build_single_command_confirmation(
+            sessions,
+            active_session,
+            command,
+            snippet_id,
+            CommandRequestSource::QuickBar,
+            lang,
+        )?
+    };
+    Ok(CommandTriggerDecision::RequireConfirmation(confirm))
+}
+
+/// 底栏命令输入框触发决策：单播保留直发并单次构造载荷；开启广播时一律先弹出目标核对确认窗。
+fn plan_bottom_input_command(
+    sessions: &[SessionTargetDescriptor<'_>],
+    active_session: Option<usize>,
+    broadcast_mode: bool,
+    command: String,
+    lang: Lang,
+) -> Result<CommandTriggerDecision, String> {
+    if broadcast_mode {
+        let confirm = build_broadcast_command_confirmation(
+            sessions,
+            command,
+            None,
+            CommandRequestSource::BottomBroadcast,
+            lang,
+        )?;
+        return Ok(CommandTriggerDecision::RequireConfirmation(confirm));
+    }
+    let payload =
+        crate::terminal::format_command_payload(&command, lang).map_err(|err| err.to_string())?;
+    let Some(tab) = active_session.and_then(|i| sessions.get(i)) else {
+        return Err(tr(lang, "terminal.open_session_first").into());
+    };
+    Ok(CommandTriggerDecision::DirectUnicast {
+        session_id: tab.id.to_owned(),
+        payload,
+    })
+}
+
+fn format_send_command_confirmation_dialog(
+    targets: &[CommandTarget],
+    is_broadcast: bool,
+    command: &str,
+    lang: Lang,
+) -> (&'static str, String, Option<String>, &'static str) {
+    if is_broadcast {
+        let header = match lang {
+            Lang::Zh => format!(
+                "{}（共 {} {}）：",
+                tr(lang, "confirm.broadcast_targets"),
+                targets.len(),
+                tr(lang, "confirm.broadcast_sessions_unit")
+            ),
+            Lang::En => format!(
+                "{} ({} {}):",
+                tr(lang, "confirm.broadcast_targets"),
+                targets.len(),
+                tr(lang, "confirm.broadcast_sessions_unit")
+            ),
+        };
+        let target_list = targets
+            .iter()
+            .map(|target| format!("  - {}", target.label))
+            .collect::<Vec<_>>()
+            .join("\n");
+        (
+            tr(lang, "confirm.broadcast_title"),
+            format!(
+                "{header}\n{target_list}\n\n{}",
+                tr(lang, "confirm.broadcast_warning")
+            ),
+            Some(command.to_owned()),
+            tr(lang, "confirm.broadcast_confirm"),
+        )
+    } else {
+        let label = targets
+            .first()
+            .map(|target| target.label.as_str())
+            .unwrap_or("");
+        (
+            tr(lang, "confirm.send_title"),
+            format!(
+                "{}: {label}\n\n{}",
+                tr(lang, "confirm.send_target"),
+                tr(lang, "confirm.send_warning")
+            ),
+            Some(command.to_owned()),
+            tr(lang, "common.confirm"),
+        )
+    }
+}
+
+fn dispatch_confirmed_command(
+    targets: &[CommandTarget],
+    is_broadcast: bool,
+    command: &str,
+    snippet_id: Option<&str>,
+    source: CommandRequestSource,
+    lang: Lang,
+    mut try_send_by_id: impl FnMut(&str, &[u8]) -> Option<Result<Option<String>, String>>,
+) -> ConfirmedDispatchOutcome {
+    let payload = match crate::terminal::format_command_payload(command, lang) {
+        Ok(payload) => payload,
+        Err(err) => {
+            return ConfirmedDispatchOutcome {
+                sent: 0,
+                skipped_closed: 0,
+                failed: 0,
+                first_error: Some(err.to_string()),
+                clear_bottom_input: false,
+                notice: err.to_string(),
+                notice_error: true,
+                audit_action: None,
+                audit_host_id: None,
+                audit_detail: None,
+                audit_outcome: None,
+            };
+        }
+    };
+    let mut sent = 0usize;
+    let mut skipped_closed = 0usize;
+    let mut failed = 0usize;
+    let mut first_error = None;
+    let mut single_host_id = None;
+    for target in targets {
+        match try_send_by_id(&target.session_id, payload.as_bytes()) {
+            None => skipped_closed += 1,
+            Some(Ok(host_id)) => {
+                sent += 1;
+                if single_host_id.is_none() {
+                    single_host_id = host_id;
+                }
+            }
+            Some(Err(error)) => {
+                failed += 1;
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    if !is_broadcast {
+        if sent > 0 {
+            let label = targets
+                .first()
+                .map(|target| target.label.as_str())
+                .unwrap_or("");
+            return ConfirmedDispatchOutcome {
+                sent,
+                skipped_closed,
+                failed,
+                first_error,
+                clear_bottom_input: false,
+                notice: tr(lang, "terminal.cmd_sent").into(),
+                notice_error: false,
+                audit_action: Some("command.send"),
+                audit_host_id: single_host_id,
+                audit_detail: Some(command_audit_detail(label, snippet_id)),
+                audit_outcome: Some("sent to terminal; verify output"),
+            };
+        }
+        if failed > 0 {
+            return ConfirmedDispatchOutcome {
+                sent,
+                skipped_closed,
+                failed,
+                first_error: first_error.clone(),
+                clear_bottom_input: false,
+                notice: format!(
+                    "{}: {}",
+                    tr(lang, "terminal.cmd_not_sent"),
+                    first_error.unwrap_or_default()
+                ),
+                notice_error: true,
+                audit_action: None,
+                audit_host_id: None,
+                audit_detail: None,
+                audit_outcome: None,
+            };
+        }
+        return ConfirmedDispatchOutcome {
+            sent,
+            skipped_closed,
+            failed,
+            first_error,
+            clear_bottom_input: false,
+            notice: tr(lang, "terminal.session_closed_err").into(),
+            notice_error: true,
+            audit_action: None,
+            audit_host_id: None,
+            audit_detail: None,
+            audit_outcome: None,
+        };
+    }
+
+    if sent == 0 && failed == 0 {
+        return ConfirmedDispatchOutcome {
+            sent,
+            skipped_closed,
+            failed,
+            first_error,
+            clear_bottom_input: false,
+            notice: tr(lang, "broadcast.all_targets_closed").into(),
+            notice_error: true,
+            audit_action: None,
+            audit_host_id: None,
+            audit_detail: None,
+            audit_outcome: None,
+        };
+    }
+
+    if sent > 0 {
+        let summary = if skipped_closed > 0 {
+            format!("broadcast ({sent} sent, {skipped_closed} closed skipped)")
+        } else {
+            format!("broadcast ({sent} sessions)")
+        };
+        let notice = match (lang, skipped_closed > 0, failed > 0) {
+            (Lang::Zh, false, false) => format!("已广播至 {sent} 个终端会话。"),
+            (Lang::En, false, false) => format!("Broadcast sent to {sent} session(s)."),
+            (Lang::Zh, true, false) => {
+                format!("已广播至 {sent} 个终端会话，跳过 {skipped_closed} 个已关闭会话。")
+            }
+            (Lang::En, true, false) => format!(
+                "Broadcast sent to {sent} session(s); skipped {skipped_closed} closed session(s)."
+            ),
+            (Lang::Zh, false, true) => {
+                format!("已广播至 {sent} 个终端会话，{failed} 个失败。")
+            }
+            (Lang::En, false, true) => {
+                format!("Broadcast sent to {sent} session(s); {failed} failed.")
+            }
+            (Lang::Zh, true, true) => format!(
+                "已广播至 {sent} 个终端会话，跳过 {skipped_closed} 个已关闭会话，{failed} 个失败。"
+            ),
+            (Lang::En, true, true) => format!(
+                "Broadcast sent to {sent} session(s); skipped {skipped_closed} closed session(s); {failed} failed."
+            ),
+        };
+        return ConfirmedDispatchOutcome {
+            sent,
+            skipped_closed,
+            failed,
+            first_error,
+            clear_bottom_input: source == CommandRequestSource::BottomBroadcast,
+            notice,
+            notice_error: failed > 0,
+            audit_action: Some("command.broadcast"),
+            audit_host_id: None,
+            audit_detail: Some(command_audit_detail(&summary, snippet_id)),
+            audit_outcome: Some("sent to open sessions"),
+        };
+    }
+
+    let notice = match (lang, skipped_closed > 0) {
+        (Lang::Zh, true) => {
+            format!("广播失败：{failed} 个终端发送失败，跳过 {skipped_closed} 个已关闭会话。")
+        }
+        (Lang::En, true) => format!(
+            "Broadcast failed: {failed} session(s) failed; skipped {skipped_closed} closed session(s)."
+        ),
+        (Lang::Zh, false) => format!("广播失败：{failed} 个终端发送失败。"),
+        (Lang::En, false) => format!("Broadcast failed: {failed} session(s) failed."),
+    };
+    ConfirmedDispatchOutcome {
+        sent,
+        skipped_closed,
+        failed,
+        first_error,
+        clear_bottom_input: false,
+        notice,
+        notice_error: true,
+        audit_action: None,
+        audit_host_id: None,
+        audit_detail: None,
+        audit_outcome: None,
+    }
 }
 
 enum PendingConnectResult {
@@ -302,6 +712,59 @@ fn is_monitor_visible(
     monitor_drawer_visible: bool,
 ) -> bool {
     !window_hidden && page == Page::Terminal && !files_view_visible && monitor_drawer_visible
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TerminalSubviewState {
+    files_visible: bool,
+    monitor_visible: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TerminalSubviewTransition {
+    next: TerminalSubviewState,
+    bind_files: bool,
+    focus_terminal_index: Option<usize>,
+    sync_monitor_target: bool,
+    switch_monitor_to_remote: bool,
+}
+
+fn next_monitor_toggle_target(current: TerminalSubviewState) -> TerminalSubviewState {
+    if current.files_visible {
+        TerminalSubviewState {
+            files_visible: false,
+            monitor_visible: true,
+        }
+    } else {
+        TerminalSubviewState {
+            files_visible: false,
+            monitor_visible: !current.monitor_visible,
+        }
+    }
+}
+
+fn plan_terminal_subview_transition(
+    current: TerminalSubviewState,
+    requested_files: bool,
+    requested_monitor: bool,
+    active_session: Option<usize>,
+    session_count: usize,
+    active_has_ssh_host: bool,
+) -> TerminalSubviewTransition {
+    let next = TerminalSubviewState {
+        files_visible: requested_files,
+        monitor_visible: requested_monitor,
+    };
+    let valid_active = active_session.filter(|&idx| idx < session_count);
+    let leaving_files = current.files_visible && !next.files_visible;
+    let opening_monitor = !next.files_visible && next.monitor_visible;
+    TerminalSubviewTransition {
+        next,
+        bind_files: next.files_visible,
+        focus_terminal_index: if leaving_files { valid_active } else { None },
+        sync_monitor_target: opening_monitor,
+        switch_monitor_to_remote: opening_monitor && active_has_ssh_host,
+    }
 }
 
 /// 构造安全的会话日志文件名。
@@ -881,6 +1344,16 @@ impl Workspace {
             KeyBinding::new("cmd-v", PasteTerminalCommand, Some(CMD_CTX)),
             #[cfg(not(target_os = "macos"))]
             KeyBinding::new("ctrl-v", PasteTerminalCommand, Some(CMD_CTX)),
+            KeyBinding::new("enter", ReviewAssistantCommand, Some(AI_CMD_CTX)),
+            KeyBinding::new(
+                "shift-enter",
+                InputEnter { secondary: true },
+                Some(AI_CMD_CTX),
+            ),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-v", PasteAssistantCommand, Some(AI_CMD_CTX)),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-v", PasteAssistantCommand, Some(AI_CMD_CTX)),
         ]);
         let focus = cx.focus_handle();
         focus.focus(window);
@@ -1286,21 +1759,69 @@ impl Workspace {
             .is_some_and(|host| host.protocol == HostProtocol::Ssh)
     }
 
+    fn focus_active_terminal(&self, window: &mut Window, cx: &Context<Self>) {
+        if let Some(tab) = self.active_session.and_then(|i| self.sessions.get(i)) {
+            tab.terminal.read(cx).focus_handle().focus(window);
+        }
+    }
+
+    fn apply_terminal_subview(
+        &mut self,
+        files_visible: bool,
+        monitor_visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = TerminalSubviewState {
+            files_visible: self.files_view_visible,
+            monitor_visible: self.monitor_drawer_visible,
+        };
+        let transition = plan_terminal_subview_transition(
+            current,
+            files_visible,
+            monitor_visible,
+            self.active_session,
+            self.sessions.len(),
+            self.active_session_has_ssh_host(),
+        );
+        self.files_view_visible = transition.next.files_visible;
+        self.monitor_drawer_visible = transition.next.monitor_visible;
+        if transition.bind_files {
+            self.bind_files_to_active_session(window, cx);
+        }
+        if transition.focus_terminal_index.is_some() {
+            self.focus_active_terminal(window, cx);
+        }
+        if transition.sync_monitor_target {
+            self.sync_monitor_target(cx);
+        }
+        if transition.switch_monitor_to_remote {
+            self.monitor.update(cx, |mon, cx| {
+                if mon.mode() != crate::terminal::monitor_ui::MonitorMode::Remote {
+                    mon.set_mode(crate::terminal::monitor_ui::MonitorMode::Remote, cx);
+                }
+            });
+        }
+        self.sync_terminal_visibility(cx);
+        self.sync_monitor_visibility(cx);
+        cx.notify();
+    }
+
     fn set_terminal_files_visible(
         &mut self,
         visible: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.files_view_visible = visible;
-        if visible {
-            self.bind_files_to_active_session(window, cx);
-        } else if let Some(tab) = self.active_session.and_then(|i| self.sessions.get(i)) {
-            tab.terminal.read(cx).focus_handle().focus(window);
-        }
-        self.sync_terminal_visibility(cx);
-        self.sync_monitor_visibility(cx);
-        cx.notify();
+        self.apply_terminal_subview(visible, self.monitor_drawer_visible, window, cx);
+    }
+
+    fn toggle_terminal_monitor_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = next_monitor_toggle_target(TerminalSubviewState {
+            files_visible: self.files_view_visible,
+            monitor_visible: self.monitor_drawer_visible,
+        });
+        self.apply_terminal_subview(target.files_visible, target.monitor_visible, window, cx);
     }
 
     fn sync_monitor_target(&mut self, cx: &mut Context<Self>) {
@@ -2879,84 +3400,29 @@ impl Workspace {
         cx.notify();
     }
 
-    fn send_command_to_targets(
+    fn trigger_quick_bar_command(
         &mut self,
-        command: &str,
-        snippet_id: Option<&str>,
+        command: String,
+        snippet_id: Option<String>,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         let lang = self.lang();
-        if let Err(err) = crate::terminal::format_command_payload(command, lang) {
-            self.message(err.to_string(), true, cx);
-            return false;
+        let descriptors = self.session_target_descriptors();
+        match plan_quick_bar_command(
+            &descriptors,
+            self.active_session,
+            self.broadcast_mode,
+            command,
+            snippet_id,
+            lang,
+        ) {
+            Ok(CommandTriggerDecision::RequireConfirmation(confirm)) => {
+                self.confirmation = Some(confirm);
+                cx.notify();
+            }
+            Ok(CommandTriggerDecision::DirectUnicast { .. }) => {}
+            Err(error) => self.message(error, true, cx),
         }
-        if self.sessions.is_empty() {
-            self.message(tr(lang, "terminal.open_session_first"), true, cx);
-            return false;
-        }
-
-        let delivered = if self.broadcast_mode {
-            let mut sent = 0usize;
-            let mut failed = 0usize;
-            for tab in &self.sessions {
-                let res = tab
-                    .terminal
-                    .update(cx, |view, cx| view.send_command_line(command, cx));
-                match res {
-                    Ok(()) => sent += 1,
-                    Err(_) => failed += 1,
-                }
-            }
-            let detail = command_audit_detail(&format!("broadcast ({sent} sessions)"), snippet_id);
-            self.record(None, "command.broadcast", &detail, "sent to open sessions");
-            if failed > 0 {
-                self.message(
-                    match lang {
-                        Lang::Zh => format!("已广播至 {sent} 个终端会话，{failed} 个失败。"),
-                        Lang::En => {
-                            format!("Broadcast sent to {sent} session(s); {failed} failed.")
-                        }
-                    },
-                    true,
-                    cx,
-                );
-            } else {
-                self.message(
-                    match lang {
-                        Lang::Zh => format!("已广播至 {sent} 个活跃终端会话。"),
-                        Lang::En => format!("Broadcast sent to {sent} session(s)."),
-                    },
-                    false,
-                    cx,
-                );
-            }
-            sent > 0
-        } else if let Some(tab) = self.active_session.and_then(|i| self.sessions.get(i)) {
-            let host_id = tab.host.as_ref().map(|h| h.id.clone());
-            let label = tab.label.clone();
-            match tab
-                .terminal
-                .update(cx, |view, cx| view.send_command_line(command, cx))
-            {
-                Ok(()) => {
-                    let detail = command_audit_detail(&label, snippet_id);
-                    self.record(host_id, "command.send", &detail, "sent to terminal");
-                    true
-                }
-                Err(error) => {
-                    self.message(
-                        format!("{}: {error}", tr(lang, "terminal.cmd_not_sent")),
-                        true,
-                        cx,
-                    );
-                    false
-                }
-            }
-        } else {
-            false
-        };
-        cx.notify();
-        delivered
     }
 
     fn send_terminal_command_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2964,22 +3430,83 @@ impl Workspace {
         if cmd.trim().is_empty() {
             return;
         }
-        if self.send_command_to_targets(&cmd, None, cx) {
-            self.terminal_cmd_input
-                .update(cx, |state, cx| state.set_value("", window, cx));
+        let lang = self.lang();
+        let descriptors = self.session_target_descriptors();
+        match plan_bottom_input_command(
+            &descriptors,
+            self.active_session,
+            self.broadcast_mode,
+            cmd,
+            lang,
+        ) {
+            Ok(CommandTriggerDecision::RequireConfirmation(confirm)) => {
+                self.confirmation = Some(confirm);
+                cx.notify();
+            }
+            Ok(CommandTriggerDecision::DirectUnicast {
+                session_id,
+                payload,
+            }) => {
+                if let Some(tab) = self.sessions.iter().find(|tab| tab.id == session_id) {
+                    let host_id = tab.host.as_ref().map(|h| h.id.clone());
+                    let label = tab.label.clone();
+                    match tab.terminal.update(cx, |view, cx| {
+                        view.send_prepared_command_payload(payload.as_bytes(), cx)
+                    }) {
+                        Ok(()) => {
+                            let detail = command_audit_detail(&label, None);
+                            self.record(host_id, "command.send", &detail, "sent to terminal");
+                            self.terminal_cmd_input
+                                .update(cx, |state, cx| state.set_value("", window, cx));
+                        }
+                        Err(error) => {
+                            self.message(
+                                format!("{}: {error}", tr(lang, "terminal.cmd_not_sent")),
+                                true,
+                                cx,
+                            );
+                        }
+                    }
+                } else {
+                    self.message(tr(lang, "terminal.session_closed_err"), true, cx);
+                }
+                cx.notify();
+            }
+            Err(error) => self.message(error, true, cx),
         }
     }
 
-    fn paste_terminal_command_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn paste_normalized_text_into(
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
         let normalized = crate::terminal::normalize_multiline_paste(&text);
-        self.terminal_cmd_input.update(cx, |state, cx| {
+        input.update(cx, |state, cx| {
             state.replace(normalized, window, cx);
             let pos = state.cursor_position();
             state.set_cursor_position(pos, window, cx);
         });
+    }
+
+    fn paste_terminal_command_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        Self::paste_normalized_text_into(&self.terminal_cmd_input, window, cx);
+    }
+
+    pub(crate) fn paste_assistant_command_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        Self::paste_normalized_text_into(&self.assistant.command, window, cx);
+    }
+
+    pub(crate) fn review_assistant_command(&mut self, cx: &mut Context<Self>) {
+        let cmd = self.assistant.command.read(cx).value().to_string();
+        self.request_command(cmd, None, CommandRequestSource::AssistantReviewed, cx);
     }
 
     pub fn confirm_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3076,36 +3603,40 @@ impl Workspace {
                 }
             }
             Confirmation::SendCommand {
-                session_id,
-                label,
+                targets,
+                is_broadcast,
                 command,
                 snippet_id,
+                source,
             } => {
-                if let Some(tab) = self.sessions.iter().find(|tab| tab.id == session_id) {
-                    let host_id = tab.host.as_ref().map(|host| host.id.clone());
-                    let result = tab
-                        .terminal
-                        .update(cx, |view, cx| view.send_command_line(&command, cx));
-                    match result {
-                        Ok(()) => {
-                            let detail = command_audit_detail(&label, snippet_id.as_deref());
-                            self.record(
-                                host_id,
-                                "command.send",
-                                &detail,
-                                "sent to terminal; verify output",
-                            );
-                            self.message(tr(lang, "terminal.cmd_sent"), false, cx);
-                        }
-                        Err(error) => self.message(
-                            format!("{}: {error}", tr(lang, "terminal.cmd_not_sent")),
-                            true,
-                            cx,
-                        ),
-                    }
-                } else {
-                    self.message(tr(lang, "terminal.session_closed_err"), true, cx);
+                let outcome = dispatch_confirmed_command(
+                    &targets,
+                    is_broadcast,
+                    &command,
+                    snippet_id.as_deref(),
+                    source,
+                    lang,
+                    |session_id, payload| {
+                        let tab = self.sessions.iter().find(|tab| tab.id == session_id)?;
+                        let host_id = tab.host.as_ref().map(|host| host.id.clone());
+                        let res = tab.terminal.update(cx, |view, cx| {
+                            view.send_prepared_command_payload(payload, cx)
+                        });
+                        Some(res.map(|()| host_id).map_err(|err| err.to_string()))
+                    },
+                );
+                if let (Some(action), Some(detail), Some(audit_outcome)) = (
+                    outcome.audit_action,
+                    outcome.audit_detail.as_deref(),
+                    outcome.audit_outcome,
+                ) {
+                    self.record(outcome.audit_host_id, action, detail, audit_outcome);
                 }
+                if outcome.clear_bottom_input {
+                    self.terminal_cmd_input
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                }
+                self.message(outcome.notice, outcome.notice_error, cx);
             }
             Confirmation::TrustHostKey {
                 request_id,
@@ -3132,33 +3663,50 @@ impl Workspace {
         cx.notify();
     }
 
+    fn session_target_descriptors(&self) -> Vec<SessionTargetDescriptor<'_>> {
+        self.sessions
+            .iter()
+            .map(|tab| SessionTargetDescriptor {
+                id: tab.id.as_str(),
+                label: tab.label.as_str(),
+                host: tab.host.as_ref(),
+            })
+            .collect()
+    }
+
+    fn request_single_command(
+        &mut self,
+        command: String,
+        snippet_id: Option<String>,
+        source: CommandRequestSource,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        let descriptors = self.session_target_descriptors();
+        match build_single_command_confirmation(
+            &descriptors,
+            self.active_session,
+            command,
+            snippet_id,
+            source,
+            lang,
+        ) {
+            Ok(confirm) => {
+                self.confirmation = Some(confirm);
+                cx.notify();
+            }
+            Err(error) => self.message(error, true, cx),
+        }
+    }
+
     pub fn request_command(
         &mut self,
         command: String,
         snippet_id: Option<String>,
+        source: CommandRequestSource,
         cx: &mut Context<Self>,
     ) {
-        let lang = self.lang();
-        if let Err(err) = crate::terminal::format_command_payload(&command, lang) {
-            self.message(err.to_string(), true, cx);
-            return;
-        }
-        if let Some(tab) = self.active_session.and_then(|i| self.sessions.get(i)) {
-            let label = tab
-                .host
-                .as_ref()
-                .map(|host| format!("{} · {}:{}", host.label, host.destination(), host.port))
-                .unwrap_or_else(|| tr(lang, "terminal.local_computer").into());
-            self.confirmation = Some(Confirmation::SendCommand {
-                session_id: tab.id.clone(),
-                label,
-                command,
-                snippet_id,
-            });
-            cx.notify();
-        } else {
-            self.message(tr(lang, "terminal.open_session_first"), true, cx);
-        }
+        self.request_single_command(command, snippet_id, source, cx);
     }
 
     // ------------------------------------------------------------------------
@@ -5593,31 +6141,7 @@ impl Workspace {
                             .text_color(theme::accent())
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if this.files_view_visible {
-                            this.files_view_visible = false;
-                            this.monitor_drawer_visible = true;
-                            if let Some(tab) =
-                                this.active_session.and_then(|i| this.sessions.get(i))
-                            {
-                                tab.terminal.read(cx).focus_handle().focus(window);
-                            }
-                        } else {
-                            this.monitor_drawer_visible = !this.monitor_drawer_visible;
-                        }
-                        this.sync_monitor_target(cx);
-                        if this.monitor_drawer_visible && this.active_session_has_ssh_host() {
-                            this.monitor.update(cx, |mon, cx| {
-                                if mon.mode() != crate::terminal::monitor_ui::MonitorMode::Remote {
-                                    mon.set_mode(
-                                        crate::terminal::monitor_ui::MonitorMode::Remote,
-                                        cx,
-                                    );
-                                }
-                            });
-                        }
-                        this.sync_terminal_visibility(cx);
-                        this.sync_monitor_visibility(cx);
-                        cx.notify();
+                        this.toggle_terminal_monitor_drawer(window, cx);
                     })),
                 )
                 .when(!files_open, |bar| {
@@ -5651,7 +6175,12 @@ impl Workspace {
             body = body.child(toolbar);
 
             if files_open {
-                body = body.child(div().flex_1().min_h_0().child(self.render_files(window, cx)));
+                body = body.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.render_files(window, cx)),
+                );
             } else {
                 body = body
                     // 快捷命令栏
@@ -5681,19 +6210,21 @@ impl Workspace {
                                         )
                                         .child(format!("{}:", tr(lang, "snippet.title"))),
                                 )
-                                .children(self.data.snippets.iter().enumerate().map(|(idx, snip)| {
-                                    let cmd = snip.command.clone();
-                                    let snip_id = snip.id.clone();
-                                    compact_button(("quick-cmd", idx), snip.name.clone())
-                                        .h(px(24.))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let _ = this.send_command_to_targets(
-                                                &cmd,
-                                                Some(&snip_id),
-                                                cx,
-                                            );
-                                        }))
-                                })),
+                                .children(self.data.snippets.iter().enumerate().map(
+                                    |(idx, snip)| {
+                                        let cmd = snip.command.clone();
+                                        let snip_id = snip.id.clone();
+                                        compact_button(("quick-cmd", idx), snip.name.clone())
+                                            .h(px(24.))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.trigger_quick_bar_command(
+                                                    cmd.clone(),
+                                                    Some(snip_id.clone()),
+                                                    cx,
+                                                );
+                                            }))
+                                    },
+                                )),
                         )
                     })
                     // 终端视口 + 可选资源监控侧边抽屉
@@ -5755,10 +6286,12 @@ impl Workspace {
                                         .border_color(theme::amber())
                                         .text_color(theme::amber())
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.broadcast_mode = !this.broadcast_mode;
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.broadcast_mode = !this.broadcast_mode;
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
                                 div()
@@ -5785,9 +6318,11 @@ impl Workspace {
                                     AppIcon::Send,
                                     tr(lang, "ai.send").to_owned(),
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.send_terminal_command_input(window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.send_terminal_command_input(window, cx);
+                                    },
+                                )),
                             ),
                     );
             }
@@ -5829,19 +6364,28 @@ impl Workspace {
                     tr(lang, "common.cancel"),
                     tr(lang, "common.confirm"),
                 ),
-                Confirmation::SendCommand { label, command, .. } => (
-                    tr(lang, "confirm.send_title"),
-                    format!(
-                        "{}: {label}\n\n{command}\n\n{}",
-                        tr(lang, "confirm.send_target"),
-                        tr(lang, "confirm.send_warning")
-                    ),
-                    None,
-                    AppIcon::TriangleAlert,
-                    false,
-                    tr(lang, "common.cancel"),
-                    tr(lang, "common.confirm"),
-                ),
+                Confirmation::SendCommand {
+                    targets,
+                    is_broadcast,
+                    command,
+                    ..
+                } => {
+                    let (title, desc, mono, confirm_lbl) = format_send_command_confirmation_dialog(
+                        targets,
+                        *is_broadcast,
+                        command,
+                        lang,
+                    );
+                    (
+                        title,
+                        desc,
+                        mono,
+                        AppIcon::TriangleAlert,
+                        false,
+                        tr(lang, "common.cancel"),
+                        confirm_lbl,
+                    )
+                }
                 Confirmation::DeleteHost(_) => (
                     tr(lang, "host.delete_title"),
                     tr(lang, "host.delete_desc").to_owned(),
@@ -5934,7 +6478,10 @@ impl Workspace {
                             .when_some(mono_detail, |box_div, detail| {
                                 box_div.child(
                                     div()
+                                        .id("confirmation-mono-detail")
                                         .w_full()
+                                        .max_h(px(260.))
+                                        .overflow_y_scroll()
                                         .p_3()
                                         .rounded_lg()
                                         .bg(theme::background())
@@ -6575,16 +7122,22 @@ fn active_after_close(active: Option<usize>, closed: usize, remaining: usize) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        Confirmation, GroupInputResolution, MergeOutcome, NOTICE_AUTO_DISMISS_AFTER, Page,
-        PersistOutcome, active_after_close, command_audit_detail, import_confirmation_description,
-        import_confirmation_description_for_lang, is_monitor_visible, is_terminal_visible,
-        make_session_log_filename, merge_and_save_workspace,
-        merge_and_save_workspace_with_credential_for_lang, persist_workspace,
-        persist_workspace_with_credential_for_lang, resolve_group_input,
-        should_auto_dismiss_notice, validate_new_group_only, validate_settings_preferences,
+        CommandRequestSource, CommandTarget, CommandTriggerDecision, Confirmation,
+        GroupInputResolution, MergeOutcome, NOTICE_AUTO_DISMISS_AFTER, Page, PersistOutcome,
+        SessionTargetDescriptor, TerminalSubviewState, active_after_close,
+        build_broadcast_command_confirmation, build_single_command_confirmation,
+        command_audit_detail, dispatch_confirmed_command, format_send_command_confirmation_dialog,
+        import_confirmation_description, import_confirmation_description_for_lang,
+        is_monitor_visible, is_terminal_visible, make_session_log_filename,
+        merge_and_save_workspace, merge_and_save_workspace_with_credential_for_lang,
+        next_monitor_toggle_target, persist_workspace, persist_workspace_with_credential_for_lang,
+        plan_bottom_input_command, plan_quick_bar_command, plan_terminal_subview_transition,
+        resolve_group_input, should_auto_dismiss_notice, validate_new_group_only,
+        validate_settings_preferences,
     };
     use core_model::{AuditEvent, Host, Preferences, WorkspaceData, i18n::Lang};
     use std::{
+        collections::HashMap,
         path::PathBuf,
         prelude::v1::test,
         time::{Duration, Instant},
@@ -6613,16 +7166,22 @@ mod tests {
         let store = Store::memory().unwrap();
         let command = "curl -fsSL https://internal.example --user SECRET_TOKEN";
         let snippet_confirm = Confirmation::SendCommand {
-            session_id: "s1".into(),
-            label: "Prod · deploy@10.0.0.5:22".into(),
+            targets: vec![CommandTarget {
+                session_id: "s1".into(),
+                label: "Prod · deploy@10.0.0.5:22".into(),
+            }],
+            is_broadcast: false,
             command: command.into(),
             snippet_id: Some("snip-42".into()),
+            source: CommandRequestSource::LibrarySnippet,
         };
         if let Confirmation::SendCommand {
-            label, snippet_id, ..
+            targets,
+            snippet_id,
+            ..
         } = &snippet_confirm
         {
-            let detail = command_audit_detail(label, snippet_id.as_deref());
+            let detail = command_audit_detail(&targets[0].label, snippet_id.as_deref());
             let event = AuditEvent::new(
                 Some("h1".into()),
                 "command.send",
@@ -6633,16 +7192,22 @@ mod tests {
         }
 
         let reviewed_confirm = Confirmation::SendCommand {
-            session_id: "s2".into(),
-            label: "LOCAL COMPUTER".into(),
+            targets: vec![CommandTarget {
+                session_id: "s2".into(),
+                label: "LOCAL COMPUTER".into(),
+            }],
+            is_broadcast: false,
             command: command.into(),
             snippet_id: None,
+            source: CommandRequestSource::AssistantReviewed,
         };
         if let Confirmation::SendCommand {
-            label, snippet_id, ..
+            targets,
+            snippet_id,
+            ..
         } = &reviewed_confirm
         {
-            let detail = command_audit_detail(label, snippet_id.as_deref());
+            let detail = command_audit_detail(&targets[0].label, snippet_id.as_deref());
             let event = AuditEvent::new(
                 None,
                 "command.send",
@@ -6786,12 +7351,48 @@ mod tests {
 
     #[test]
     fn terminal_visibility_only_marks_active_and_split_on_terminal_page() {
-        assert!(is_terminal_visible(Page::Terminal, false, Some(0), Some(2), 0));
-        assert!(!is_terminal_visible(Page::Terminal, false, Some(0), Some(2), 1));
-        assert!(is_terminal_visible(Page::Terminal, false, Some(0), Some(2), 2));
-        assert!(!is_terminal_visible(Page::Terminal, true, Some(0), Some(2), 0));
-        assert!(!is_terminal_visible(Page::Terminal, true, Some(0), Some(2), 2));
-        assert!(!is_terminal_visible(Page::Hosts, false, Some(0), Some(2), 0));
+        assert!(is_terminal_visible(
+            Page::Terminal,
+            false,
+            Some(0),
+            Some(2),
+            0
+        ));
+        assert!(!is_terminal_visible(
+            Page::Terminal,
+            false,
+            Some(0),
+            Some(2),
+            1
+        ));
+        assert!(is_terminal_visible(
+            Page::Terminal,
+            false,
+            Some(0),
+            Some(2),
+            2
+        ));
+        assert!(!is_terminal_visible(
+            Page::Terminal,
+            true,
+            Some(0),
+            Some(2),
+            0
+        ));
+        assert!(!is_terminal_visible(
+            Page::Terminal,
+            true,
+            Some(0),
+            Some(2),
+            2
+        ));
+        assert!(!is_terminal_visible(
+            Page::Hosts,
+            false,
+            Some(0),
+            Some(2),
+            0
+        ));
     }
 
     #[test]
@@ -7223,6 +7824,739 @@ mod tests {
             (pw_w - form_field_width).abs() <= 1.0,
             "Host editor password input width ({pw_w}px) does not match sibling form fields ({form_field_width}px)"
         );
+    }
+
+    fn t03_sample_host(id: &str, label: &str, addr: &str) -> Host {
+        Host {
+            id: id.into(),
+            label: label.into(),
+            address: addr.into(),
+            port: 22,
+            username: "ops".into(),
+            ..Host::default()
+        }
+    }
+
+    #[test]
+    fn t03_quick_bar_multiline_requires_confirmation_in_unicast_and_broadcast() {
+        let host_a = t03_sample_host("h-a", "Alpha", "a.example");
+        let host_b = t03_sample_host("h-b", "Beta", "b.example");
+        let sessions = vec![
+            SessionTargetDescriptor {
+                id: "tab-a",
+                label: "Alpha",
+                host: Some(&host_a),
+            },
+            SessionTargetDescriptor {
+                id: "tab-b",
+                label: "Beta",
+                host: Some(&host_b),
+            },
+        ];
+        let script = "one\n\ntwo".to_owned();
+
+        // 1. 单播快捷栏：必须弹出单目标确认窗，确认前零发送
+        let unicast = plan_quick_bar_command(
+            &sessions,
+            Some(0),
+            false,
+            script.clone(),
+            Some("snip-1".into()),
+            Lang::En,
+        )
+        .expect("quick bar unicast should succeed");
+        match unicast {
+            CommandTriggerDecision::RequireConfirmation(Confirmation::SendCommand {
+                targets,
+                is_broadcast,
+                command,
+                source,
+                ..
+            }) => {
+                assert!(!is_broadcast);
+                assert_eq!(source, CommandRequestSource::QuickBar);
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].session_id, "tab-a");
+                assert_eq!(command, script);
+                let (_, desc, mono, _) = format_send_command_confirmation_dialog(
+                    &targets,
+                    is_broadcast,
+                    &command,
+                    Lang::En,
+                );
+                assert!(desc.contains("Alpha"));
+                assert_eq!(mono.as_deref(), Some("one\n\ntwo"));
+            }
+            _ => panic!("expected RequireConfirmation for quick bar unicast"),
+        }
+
+        // 2. 广播快捷栏：必须弹出多目标广播确认窗，确认前零发送
+        let broadcast = plan_quick_bar_command(
+            &sessions,
+            Some(0),
+            true,
+            script.clone(),
+            Some("snip-1".into()),
+            Lang::Zh,
+        )
+        .expect("quick bar broadcast should succeed");
+        match broadcast {
+            CommandTriggerDecision::RequireConfirmation(Confirmation::SendCommand {
+                targets,
+                is_broadcast,
+                command,
+                source,
+                ..
+            }) => {
+                assert!(is_broadcast);
+                assert_eq!(source, CommandRequestSource::QuickBar);
+                assert_eq!(targets.len(), 2);
+                assert_eq!(targets[0].session_id, "tab-a");
+                assert_eq!(targets[1].session_id, "tab-b");
+                let (_, desc, mono, _) = format_send_command_confirmation_dialog(
+                    &targets,
+                    is_broadcast,
+                    &command,
+                    Lang::Zh,
+                );
+                assert!(desc.contains("Alpha") && desc.contains("Beta"));
+                assert!(desc.contains("2"));
+                assert_eq!(mono.as_deref(), Some("one\n\ntwo"));
+            }
+            _ => panic!("expected RequireConfirmation for quick bar broadcast"),
+        }
+    }
+
+    #[test]
+    fn t03_bottom_broadcast_requires_confirmation_and_unicast_direct_sends() {
+        let host_a = t03_sample_host("h-a", "Alpha", "a.example");
+        let host_b = t03_sample_host("h-b", "Beta", "b.example");
+        let sessions = vec![
+            SessionTargetDescriptor {
+                id: "tab-a",
+                label: "Alpha",
+                host: Some(&host_a),
+            },
+            SessionTargetDescriptor {
+                id: "tab-b",
+                label: "Beta",
+                host: Some(&host_b),
+            },
+        ];
+        let script = "one\n\ntwo".to_owned();
+
+        // 底栏单播：保持直发并只构造一次载荷
+        let unicast =
+            plan_bottom_input_command(&sessions, Some(1), false, script.clone(), Lang::En)
+                .expect("bottom unicast should succeed");
+        match unicast {
+            CommandTriggerDecision::DirectUnicast {
+                session_id,
+                payload,
+            } => {
+                assert_eq!(session_id, "tab-b");
+                assert_eq!(payload, "one\r\rtwo\r");
+            }
+            _ => panic!("expected DirectUnicast for bottom unicast"),
+        }
+
+        // 底栏广播：必须弹出确认窗（取消零发送且不清空输入），确认后两会话均收到 one\r\rtwo\r 且清空底栏
+        let broadcast =
+            plan_bottom_input_command(&sessions, Some(0), true, script.clone(), Lang::En)
+                .expect("bottom broadcast should succeed");
+        let Confirmation::SendCommand {
+            targets,
+            is_broadcast,
+            command,
+            snippet_id,
+            source,
+        } = (match broadcast {
+            CommandTriggerDecision::RequireConfirmation(c) => c,
+            _ => panic!("expected RequireConfirmation for bottom broadcast"),
+        })
+        else {
+            unreachable!()
+        };
+        assert!(is_broadcast);
+        assert_eq!(source, CommandRequestSource::BottomBroadcast);
+
+        let mut writes: HashMap<String, Vec<u8>> = HashMap::new();
+        let outcome = dispatch_confirmed_command(
+            &targets,
+            is_broadcast,
+            &command,
+            snippet_id.as_deref(),
+            source,
+            Lang::En,
+            |sid, payload| {
+                writes
+                    .entry(sid.to_owned())
+                    .or_default()
+                    .extend_from_slice(payload);
+                Some(Ok(None))
+            },
+        );
+        assert_eq!(outcome.sent, 2);
+        assert_eq!(outcome.skipped_closed, 0);
+        assert_eq!(outcome.failed, 0);
+        assert!(outcome.clear_bottom_input);
+        assert_eq!(
+            writes.get("tab-a").map(Vec::as_slice),
+            Some(&b"one\r\rtwo\r"[..])
+        );
+        assert_eq!(
+            writes.get("tab-b").map(Vec::as_slice),
+            Some(&b"one\r\rtwo\r"[..])
+        );
+    }
+
+    #[test]
+    fn t03_broadcast_freeze_handles_added_closed_replaced_and_all_closed_sessions() {
+        let host_a = t03_sample_host("h-a", "Alpha", "a.example");
+        let host_b = t03_sample_host("h-b", "Beta", "b.example");
+        let initial_sessions = vec![
+            SessionTargetDescriptor {
+                id: "tab-a",
+                label: "Alpha",
+                host: Some(&host_a),
+            },
+            SessionTargetDescriptor {
+                id: "tab-b",
+                label: "Beta",
+                host: Some(&host_b),
+            },
+        ];
+
+        let Confirmation::SendCommand {
+            targets,
+            is_broadcast,
+            command,
+            snippet_id,
+            source,
+        } = build_broadcast_command_confirmation(
+            &initial_sessions,
+            "echo ok".into(),
+            None,
+            CommandRequestSource::BottomBroadcast,
+            Lang::En,
+        )
+        .unwrap()
+        else {
+            unreachable!()
+        };
+
+        // 1. 确认前新增会话 C：仅 A/B 收到，C 零写入
+        let live_with_c = ["tab-a", "tab-b", "tab-c"];
+        let mut writes: HashMap<String, Vec<u8>> = HashMap::new();
+        let outcome = dispatch_confirmed_command(
+            &targets,
+            is_broadcast,
+            &command,
+            snippet_id.as_deref(),
+            source,
+            Lang::En,
+            |sid, payload| {
+                if live_with_c.contains(&sid) {
+                    writes
+                        .entry(sid.to_owned())
+                        .or_default()
+                        .extend_from_slice(payload);
+                    Some(Ok(None))
+                } else {
+                    None
+                }
+            },
+        );
+        assert_eq!(outcome.sent, 2);
+        assert_eq!(outcome.skipped_closed, 0);
+        assert!(!writes.contains_key("tab-c"));
+
+        // 2. 确认前关闭 B 并在同位置新建会话 D（不同 session_id）：仅 A 收到，D 零写入，skipped_closed == 1
+        let live_replaced = ["tab-a", "tab-d"];
+        let mut writes: HashMap<String, Vec<u8>> = HashMap::new();
+        let outcome = dispatch_confirmed_command(
+            &targets,
+            is_broadcast,
+            &command,
+            snippet_id.as_deref(),
+            source,
+            Lang::En,
+            |sid, payload| {
+                if live_replaced.contains(&sid) {
+                    writes
+                        .entry(sid.to_owned())
+                        .or_default()
+                        .extend_from_slice(payload);
+                    Some(Ok(None))
+                } else {
+                    None
+                }
+            },
+        );
+        assert_eq!(outcome.sent, 1);
+        assert_eq!(outcome.skipped_closed, 1);
+        assert_eq!(
+            writes.get("tab-a").map(Vec::as_slice),
+            Some(&b"echo ok\r"[..])
+        );
+        assert!(!writes.contains_key("tab-d"));
+        assert!(outcome.notice.contains("1 closed"));
+        assert!(outcome.clear_bottom_input);
+
+        // 3. 确认前关闭全部目标：零写入、报错、保留底栏草稿
+        let writes: HashMap<String, Vec<u8>> = HashMap::new();
+        let outcome = dispatch_confirmed_command(
+            &targets,
+            is_broadcast,
+            &command,
+            snippet_id.as_deref(),
+            source,
+            Lang::En,
+            |sid, payload| {
+                let _ = (sid, payload);
+                None
+            },
+        );
+        assert_eq!(outcome.sent, 0);
+        assert_eq!(outcome.skipped_closed, 2);
+        assert!(writes.is_empty());
+        assert!(outcome.notice_error);
+        assert!(!outcome.clear_bottom_input);
+    }
+
+    #[test]
+    fn t03_library_and_assistant_freeze_single_active_session_even_during_broadcast() {
+        let host_a = t03_sample_host("h-a", "Alpha", "a.example");
+        let host_b = t03_sample_host("h-b", "Beta", "b.example");
+        let sessions = vec![
+            SessionTargetDescriptor {
+                id: "tab-a",
+                label: "Alpha",
+                host: Some(&host_a),
+            },
+            SessionTargetDescriptor {
+                id: "tab-b",
+                label: "Beta",
+                host: Some(&host_b),
+            },
+        ];
+
+        for source in [
+            CommandRequestSource::LibrarySnippet,
+            CommandRequestSource::AssistantReviewed,
+        ] {
+            let confirm = build_single_command_confirmation(
+                &sessions,
+                Some(1),
+                "uname -a".into(),
+                None,
+                source,
+                Lang::En,
+            )
+            .unwrap();
+            let Confirmation::SendCommand {
+                targets,
+                is_broadcast,
+                source: actual_source,
+                ..
+            } = confirm
+            else {
+                unreachable!()
+            };
+            assert!(!is_broadcast);
+            assert_eq!(actual_source, source);
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].session_id, "tab-b");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires interactive Windows GPUI session; run with --ignored"]
+    fn real_workspace_ai_and_terminal_input_key_dispatch() {
+        use super::{SessionTab, Workspace};
+        use crate::terminal::TerminalView;
+        use gpui::{
+            AppContext as _, Bounds, ClipboardItem, Focusable as _, Keystroke, WindowBounds,
+            WindowOptions, point, px, size,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "nebulaterm-key-dispatch-test-{}",
+            core_model::new_id()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("workspace.db");
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let failure = Arc::new(Mutex::new(None::<String>));
+
+        gpui::Application::new().run({
+            let temp_dir = temp_dir.clone();
+            let db_path = db_path.clone();
+            let captured = captured.clone();
+            let failure = failure.clone();
+            move |cx| {
+                gpui_component::init(cx);
+                let _ = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(1400.), px(820.)),
+                        ))),
+                        show: true,
+                        focus: true,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let store = Store::open(&db_path).unwrap();
+                        let data = store.load().unwrap();
+                        let ws = cx.new(|cx| {
+                            let mut w = Workspace::new(store, data, temp_dir.clone(), window, cx);
+                            let term = cx.new(|cx| TerminalView::new_test_capture(captured.clone(), cx));
+                            w.sessions.push(SessionTab {
+                                id: "capture-tab-1".into(),
+                                label: "Capture Terminal".into(),
+                                host: None,
+                                terminal: term,
+                            });
+                            w.active_session = Some(0);
+                            w.page = Page::Terminal;
+                            w.ai_visible = true;
+                            w
+                        });
+
+                        let ws_drive = ws.clone();
+                        let window_handle = window.window_handle();
+                        cx.spawn(async move |cx| {
+                            // 等待首帧完成绘制以构建完整 GPUI dispatch tree
+                            smol::Timer::after(Duration::from_millis(120)).await;
+
+                            let prev_clipboard = cx
+                                .update(|cx| cx.read_from_clipboard())
+                                .ok()
+                                .flatten();
+
+                            let run_err: Result<(), String> = (async {
+                                // 1. 聚焦底栏输入：Shift+Enter 插入换行，Enter（单播）发送载荷并清空输入
+                                window_handle
+                                    .update(cx, |_, window, cx| {
+                                        ws_drive.update(cx, |w, cx| {
+                                            w.terminal_cmd_input.update(cx, |state, cx| {
+                                                state.set_value("", window, cx);
+                                                state.replace("alpha", window, cx);
+                                                state.focus_handle(cx).focus(window);
+                                            });
+                                        });
+                                        window.refresh();
+                                    })
+                                    .map_err(|e| format!("focus terminal input failed: {e}"))?;
+                                smol::Timer::after(Duration::from_millis(60)).await;
+
+                                window_handle
+                                    .update(cx, |_, window, cx| {
+                                        let _ = window.dispatch_keystroke(
+                                            Keystroke::parse("shift-enter").unwrap(),
+                                            cx,
+                                        );
+                                        let val = ws_drive
+                                            .read(cx)
+                                            .terminal_cmd_input
+                                            .read(cx)
+                                            .value()
+                                            .to_string();
+                                        if val != "alpha\n" {
+                                            return Err(format!(
+                                                "bottom input Shift+Enter expected 'alpha\\n', got {val:?}"
+                                            ));
+                                        }
+                                        if !captured.lock().unwrap().is_empty() {
+                                            return Err(
+                                                "bottom input Shift+Enter must not write to terminal".into()
+                                            );
+                                        }
+                                        ws_drive.update(cx, |w, cx| {
+                                            w.terminal_cmd_input.update(cx, |state, cx| {
+                                                state.set_value("alpha\nbeta", window, cx);
+                                            });
+                                        });
+                                        let _ = window.dispatch_keystroke(
+                                            Keystroke::parse("enter").unwrap(),
+                                            cx,
+                                        );
+                                        let after = ws_drive
+                                            .read(cx)
+                                            .terminal_cmd_input
+                                            .read(cx)
+                                            .value()
+                                            .to_string();
+                                        if !after.is_empty() {
+                                            return Err(format!(
+                                                "bottom unicast Enter should clear input, got {after:?}"
+                                            ));
+                                        }
+                                        let bytes = captured.lock().unwrap().clone();
+                                        if bytes != b"alpha\rbeta\r" {
+                                            return Err(format!(
+                                                "bottom unicast Enter wrote {bytes:?}, expected b\"alpha\\rbeta\\r\""
+                                            ));
+                                        }
+                                        captured.lock().unwrap().clear();
+                                        Ok(())
+                                    })
+                                    .map_err(|e| format!("bottom input step failed: {e}"))??;
+
+                                // 2. 聚焦 AI 审核框：Shift+Enter 插入换行且不弹窗、零写入
+                                window_handle
+                                    .update(cx, |_, window, cx| {
+                                        ws_drive.update(cx, |w, cx| {
+                                            w.assistant.command.update(cx, |state, cx| {
+                                                state.set_value("", window, cx);
+                                                state.replace("step1", window, cx);
+                                                state.focus_handle(cx).focus(window);
+                                            });
+                                        });
+                                        window.refresh();
+                                    })
+                                    .map_err(|e| format!("focus assistant input failed: {e}"))?;
+                                smol::Timer::after(Duration::from_millis(60)).await;
+
+                                window_handle
+                                    .update(cx, |_, window, cx| {
+                                        let _ = window.dispatch_keystroke(
+                                            Keystroke::parse("shift-enter").unwrap(),
+                                            cx,
+                                        );
+                                        let w = ws_drive.read(cx);
+                                        let val = w.assistant.command.read(cx).value().to_string();
+                                        if val != "step1\n" {
+                                            return Err(format!(
+                                                "AI input Shift+Enter expected 'step1\\n', got {val:?}"
+                                            ));
+                                        }
+                                        if w.confirmation.is_some() {
+                                            return Err(
+                                                "AI input Shift+Enter must not open confirmation dialog".into()
+                                            );
+                                        }
+                                        if !captured.lock().unwrap().is_empty() {
+                                            return Err(
+                                                "AI input Shift+Enter must not write to terminal".into()
+                                            );
+                                        }
+
+                                        // 3. AI 审核框粘贴 \r\n / \r 混合多行文本：换行规范化为 \n
+                                        ws_drive.update(cx, |w, cx| {
+                                            w.assistant.command.update(cx, |state, cx| {
+                                                state.set_value("", window, cx);
+                                            });
+                                        });
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            "cmd1\r\ncmd2\rcmd3".into(),
+                                        ));
+                                        let _ = window.dispatch_keystroke(
+                                            Keystroke::parse("ctrl-v").unwrap(),
+                                            cx,
+                                        );
+                                        let pasted = ws_drive
+                                            .read(cx)
+                                            .assistant
+                                            .command
+                                            .read(cx)
+                                            .value()
+                                            .to_string();
+                                        if pasted != "cmd1\ncmd2\ncmd3" {
+                                            return Err(format!(
+                                                "AI input Ctrl+V expected normalized 'cmd1\\ncmd2\\ncmd3', got {pasted:?}"
+                                            ));
+                                        }
+
+                                        // 4. AI 审核框按 Enter：打开 Confirmation::SendCommand，确认前零写入
+                                        let _ = window.dispatch_keystroke(
+                                            Keystroke::parse("enter").unwrap(),
+                                            cx,
+                                        );
+                                        let w = ws_drive.read(cx);
+                                        match &w.confirmation {
+                                            Some(Confirmation::SendCommand {
+                                                targets,
+                                                is_broadcast,
+                                                command,
+                                                source,
+                                                ..
+                                            }) => {
+                                                if *is_broadcast
+                                                    || targets.len() != 1
+                                                    || targets[0].session_id != "capture-tab-1"
+                                                    || command != "cmd1\ncmd2\ncmd3"
+                                                    || *source != CommandRequestSource::AssistantReviewed
+                                                {
+                                                    return Err(format!(
+                                                        "Unexpected confirmation payload: broadcast={is_broadcast}, targets={targets:?}, command={command:?}, source={source:?}"
+                                                    ));
+                                                }
+                                            }
+                                            _ => {
+                                                return Err(
+                                                    "AI input Enter must open Confirmation::SendCommand".into()
+                                                );
+                                            }
+                                        }
+                                        if !captured.lock().unwrap().is_empty() {
+                                            return Err(
+                                                "AI input Enter must write 0 bytes before confirm".into()
+                                            );
+                                        }
+
+                                        // 5. 取消确认窗：保留草稿且零写入
+                                        ws_drive.update(cx, |w, cx| w.cancel_confirmation(cx));
+                                        let after_cancel = ws_drive
+                                            .read(cx)
+                                            .assistant
+                                            .command
+                                            .read(cx)
+                                            .value()
+                                            .to_string();
+                                        if after_cancel != "cmd1\ncmd2\ncmd3" {
+                                            return Err(format!(
+                                                "Cancel must preserve AI command draft, got {after_cancel:?}"
+                                            ));
+                                        }
+                                        if !captured.lock().unwrap().is_empty() {
+                                            return Err(
+                                                "Cancel must write 0 bytes to terminal".into()
+                                            );
+                                        }
+
+                                        // 6. 再次按 Enter 并确认发送：终端收到完整多行载荷且草稿按约定保留
+                                        let _ = window.dispatch_keystroke(
+                                            Keystroke::parse("enter").unwrap(),
+                                            cx,
+                                        );
+                                        ws_drive.update(cx, |w, cx| w.confirm_action(window, cx));
+                                        let bytes = captured.lock().unwrap().clone();
+                                        if bytes != b"cmd1\rcmd2\rcmd3\r" {
+                                            return Err(format!(
+                                                "Confirmed AI command wrote {bytes:?}, expected b\"cmd1\\rcmd2\\rcmd3\\r\""
+                                            ));
+                                        }
+                                        let after_confirm = ws_drive
+                                            .read(cx)
+                                            .assistant
+                                            .command
+                                            .read(cx)
+                                            .value()
+                                            .to_string();
+                                        if after_confirm != "cmd1\ncmd2\ncmd3" {
+                                            return Err(format!(
+                                                "Confirmed AI command should preserve draft like button, got {after_confirm:?}"
+                                            ));
+                                        }
+                                        Ok(())
+                                    })
+                                    .map_err(|e| format!("AI input step failed: {e}"))??;
+
+                                Ok(())
+                            })
+                            .await;
+
+                            if let Some(prev) = prev_clipboard {
+                                let _ = cx.update(|cx| cx.write_to_clipboard(prev));
+                            }
+                            if let Err(err) = run_err {
+                                *failure.lock().unwrap() = Some(err);
+                            }
+                            let _ = cx.update(|cx| cx.quit());
+                        })
+                        .detach();
+
+                        cx.new(|cx| gpui_component::Root::new(ws, window, cx))
+                    },
+                );
+            }
+        });
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        if let Some(err) = failure.lock().unwrap().take() {
+            panic!("{err}");
+        }
+    }
+
+    #[test]
+    fn t05_terminal_subview_transitions_and_focus_bounds_safety() {
+        // 1. 打开文件视图：触发绑定文件，终端与监控抽屉隐藏
+        let from_terminal = TerminalSubviewState {
+            files_visible: false,
+            monitor_visible: false,
+        };
+        let to_files =
+            plan_terminal_subview_transition(from_terminal, true, false, Some(0), 2, true);
+        assert!(to_files.next.files_visible);
+        assert!(to_files.bind_files);
+        assert_eq!(to_files.focus_terminal_index, None);
+        assert!(!is_terminal_visible(
+            Page::Terminal,
+            to_files.next.files_visible,
+            Some(0),
+            None,
+            0
+        ));
+        assert!(!is_monitor_visible(
+            false,
+            Page::Terminal,
+            to_files.next.files_visible,
+            to_files.next.monitor_visible
+        ));
+
+        // 2. 打开文件 → 打开监控抽屉：自动关闭文件、打开监控、恢复活跃终端焦点与可见性、SSH 会话切远程监控
+        let target_monitor = next_monitor_toggle_target(to_files.next);
+        assert!(!target_monitor.files_visible);
+        assert!(target_monitor.monitor_visible);
+        let to_monitor = plan_terminal_subview_transition(
+            to_files.next,
+            target_monitor.files_visible,
+            target_monitor.monitor_visible,
+            Some(1),
+            2,
+            true,
+        );
+        assert!(!to_monitor.next.files_visible);
+        assert!(to_monitor.next.monitor_visible);
+        assert!(!to_monitor.bind_files);
+        assert_eq!(to_monitor.focus_terminal_index, Some(1));
+        assert!(to_monitor.sync_monitor_target);
+        assert!(to_monitor.switch_monitor_to_remote);
+        assert!(is_terminal_visible(
+            Page::Terminal,
+            to_monitor.next.files_visible,
+            Some(1),
+            None,
+            1
+        ));
+        assert!(is_monitor_visible(
+            false,
+            Page::Terminal,
+            to_monitor.next.files_visible,
+            to_monitor.next.monitor_visible
+        ));
+
+        // 3. 打开文件 → 返回终端：关闭文件、恢复终端焦点、保留监控状态
+        let back_to_term =
+            plan_terminal_subview_transition(to_files.next, false, false, Some(0), 2, false);
+        assert!(!back_to_term.next.files_visible);
+        assert!(!back_to_term.next.monitor_visible);
+        assert_eq!(back_to_term.focus_terminal_index, Some(0));
+        assert!(!back_to_term.sync_monitor_target);
+
+        // 4. 无活跃会话或索引越界时不触发越界焦点访问
+        let no_session =
+            plan_terminal_subview_transition(to_files.next, false, false, None, 0, false);
+        assert_eq!(no_session.focus_terminal_index, None);
+        let out_of_bounds =
+            plan_terminal_subview_transition(to_files.next, false, true, Some(5), 2, false);
+        assert_eq!(out_of_bounds.focus_terminal_index, None);
+        assert!(out_of_bounds.sync_monitor_target);
+        assert!(!out_of_bounds.switch_monitor_to_remote);
     }
 }
 

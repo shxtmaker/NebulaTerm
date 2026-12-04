@@ -38,6 +38,8 @@ pub enum TerminalBackend {
     Pty(TerminalSession),
     Serial(SerialSession),
     Telnet(TelnetSession),
+    #[cfg(test)]
+    Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>),
 }
 
 #[allow(dead_code)]
@@ -47,6 +49,8 @@ impl TerminalBackend {
             Self::Pty(_) => "SSH / PTY",
             Self::Serial(_) => "Serial",
             Self::Telnet(_) => "Telnet",
+            #[cfg(test)]
+            Self::Capture(_) => "Test Capture",
         }
     }
 
@@ -55,6 +59,8 @@ impl TerminalBackend {
             Self::Pty(_) => tr(lang, "terminal.proto_ssh_pty"),
             Self::Serial(_) => tr(lang, "terminal.proto_serial"),
             Self::Telnet(_) => tr(lang, "terminal.proto_telnet"),
+            #[cfg(test)]
+            Self::Capture(_) => "Test Capture",
         }
     }
 
@@ -67,6 +73,11 @@ impl TerminalBackend {
             Self::Pty(s) => s.write(bytes),
             Self::Serial(s) => s.write(bytes),
             Self::Telnet(s) => s.write(bytes),
+            #[cfg(test)]
+            Self::Capture(sink) => {
+                sink.lock().unwrap().extend_from_slice(bytes);
+                Ok(())
+            }
         }
     }
 
@@ -75,6 +86,8 @@ impl TerminalBackend {
             Self::Pty(s) => s.resize(rows, cols),
             Self::Serial(s) => s.resize(rows, cols),
             Self::Telnet(s) => s.resize(rows, cols),
+            #[cfg(test)]
+            Self::Capture(_) => Ok(()),
         }
     }
 
@@ -83,6 +96,8 @@ impl TerminalBackend {
             Self::Pty(s) => s.generation(),
             Self::Serial(s) => s.generation(),
             Self::Telnet(s) => s.generation(),
+            #[cfg(test)]
+            Self::Capture(_) => 0,
         }
     }
 
@@ -91,6 +106,8 @@ impl TerminalBackend {
             Self::Pty(s) => s.viewport(),
             Self::Serial(s) => s.viewport(),
             Self::Telnet(s) => s.viewport(),
+            #[cfg(test)]
+            Self::Capture(_) => TerminalViewport::empty(24, 80),
         }
     }
 
@@ -99,6 +116,8 @@ impl TerminalBackend {
             Self::Pty(s) => s.viewport_if_changed(last_generation),
             Self::Serial(s) => s.viewport_if_changed(last_generation),
             Self::Telnet(s) => s.viewport_if_changed(last_generation),
+            #[cfg(test)]
+            Self::Capture(_) => None,
         }
     }
 
@@ -107,6 +126,8 @@ impl TerminalBackend {
             Self::Pty(s) => s.contents(),
             Self::Serial(s) => s.contents(),
             Self::Telnet(s) => s.contents(),
+            #[cfg(test)]
+            Self::Capture(sink) => String::from_utf8_lossy(&sink.lock().unwrap()).into_owned(),
         }
     }
 
@@ -115,6 +136,8 @@ impl TerminalBackend {
             Self::Pty(s) => s.selection_contents(start, end),
             Self::Serial(s) => s.selection_contents(start, end),
             Self::Telnet(s) => s.selection_contents(start, end),
+            #[cfg(test)]
+            Self::Capture(_) => String::new(),
         }
     }
 
@@ -123,6 +146,8 @@ impl TerminalBackend {
             Self::Pty(s) => s.scroll(delta),
             Self::Serial(s) => s.scroll(delta),
             Self::Telnet(s) => s.scroll(delta),
+            #[cfg(test)]
+            Self::Capture(_) => 0,
         }
     }
 
@@ -131,6 +156,8 @@ impl TerminalBackend {
             Self::Pty(s) => s.scroll_to_bottom(),
             Self::Serial(s) => s.scroll_to_bottom(),
             Self::Telnet(s) => s.scroll_to_bottom(),
+            #[cfg(test)]
+            Self::Capture(_) => {}
         }
     }
 
@@ -139,6 +166,8 @@ impl TerminalBackend {
             Self::Pty(s) => s.is_finished(),
             Self::Serial(s) => s.is_finished(),
             Self::Telnet(s) => s.is_finished(),
+            #[cfg(test)]
+            Self::Capture(_) => false,
         }
     }
 
@@ -147,6 +176,8 @@ impl TerminalBackend {
             Self::Pty(s) => s.close(),
             Self::Serial(s) => s.close(),
             Self::Telnet(s) => s.close(),
+            #[cfg(test)]
+            Self::Capture(_) => Ok(()),
         }
     }
 
@@ -155,6 +186,8 @@ impl TerminalBackend {
             Self::Pty(s) => s.take_raw_output(),
             Self::Serial(s) => s.take_raw_output(),
             Self::Telnet(s) => s.take_raw_output(),
+            #[cfg(test)]
+            Self::Capture(_) => Vec::new(),
         }
     }
 
@@ -168,6 +201,8 @@ impl TerminalBackend {
         match self {
             Self::Pty(s) => s.take_zmodem_events(),
             Self::Serial(_) | Self::Telnet(_) => Vec::new(),
+            #[cfg(test)]
+            Self::Capture(_) => Vec::new(),
         }
     }
 
@@ -177,6 +212,8 @@ impl TerminalBackend {
             Self::Serial(_) | Self::Telnet(_) => {
                 bail!("ZMODEM is only supported on SSH / PTY terminal sessions")
             }
+            #[cfg(test)]
+            Self::Capture(_) => bail!("ZMODEM is not supported on test capture backend"),
         }
     }
 
@@ -186,6 +223,8 @@ impl TerminalBackend {
             Self::Serial(_) | Self::Telnet(_) => {
                 bail!("ZMODEM is only supported on SSH / PTY terminal sessions")
             }
+            #[cfg(test)]
+            Self::Capture(_) => bail!("ZMODEM is not supported on test capture backend"),
         }
     }
 
@@ -193,6 +232,8 @@ impl TerminalBackend {
         match self {
             Self::Pty(s) => s.cancel_zmodem(),
             Self::Serial(_) | Self::Telnet(_) => Ok(()),
+            #[cfg(test)]
+            Self::Capture(_) => Ok(()),
         }
     }
 
@@ -200,6 +241,8 @@ impl TerminalBackend {
         match self {
             Self::Pty(s) => s.take_host_key_prompt(),
             Self::Serial(_) | Self::Telnet(_) => None,
+            #[cfg(test)]
+            Self::Capture(_) => None,
         }
     }
 }
@@ -583,6 +626,14 @@ impl TerminalView {
         Self::from_backend(TerminalBackend::Telnet(session), font_size, cx)
     }
 
+    #[cfg(test)]
+    pub fn new_test_capture(
+        sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::from_backend(TerminalBackend::Capture(sink), 14.0, cx)
+    }
+
     fn from_backend(mut backend: TerminalBackend, font_size: f32, cx: &mut Context<Self>) -> Self {
         // GPUI resolves actions before key events. Suppress Root's focus-traversal
         // bindings only in terminals so Tab reaches the PTY instead of the UI.
@@ -658,6 +709,8 @@ impl TerminalView {
             TerminalBackend::Pty(_) => AppIcon::Terminal,
             TerminalBackend::Serial(_) => AppIcon::Cpu,
             TerminalBackend::Telnet(_) => AppIcon::Plug,
+            #[cfg(test)]
+            TerminalBackend::Capture(_) => AppIcon::Terminal,
         }
     }
 
@@ -935,12 +988,21 @@ impl TerminalView {
         self.send(bytes)
     }
 
+    /// 发送已预先校验并格式化好的命令字节载荷，避免多目标广播时重复校验与构造。
+    pub fn send_prepared_command_payload(
+        &mut self,
+        payload: &[u8],
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.send(payload)?;
+        cx.notify();
+        Ok(())
+    }
+
     /// 校验并发送单行或多行命令（保留原分行并附带回车 `\r`），供快捷命令、审核命令与底部输入框调用。
     pub fn send_command_line(&mut self, command: &str, cx: &mut Context<Self>) -> Result<()> {
         let payload = format_command_payload(command, self.lang)?;
-        self.send(payload.as_bytes())?;
-        cx.notify();
-        Ok(())
+        self.send_prepared_command_payload(payload.as_bytes(), cx)
     }
 
     pub fn text_snapshot(&self) -> String {
@@ -2389,8 +2451,14 @@ mod tests {
         );
         assert_eq!(normalize_multiline_paste("a\r\n\r\nb"), "a\n\nb");
 
-        assert_eq!(format_command_payload("ls -la", Lang::Zh).unwrap(), "ls -la\r");
-        assert_eq!(format_command_payload("ls -la\r\n", Lang::Zh).unwrap(), "ls -la\r");
+        assert_eq!(
+            format_command_payload("ls -la", Lang::Zh).unwrap(),
+            "ls -la\r"
+        );
+        assert_eq!(
+            format_command_payload("ls -la\r\n", Lang::Zh).unwrap(),
+            "ls -la\r"
+        );
         assert_eq!(
             format_command_payload("cd /tmp\r\nls -la\r\npwd", Lang::En).unwrap(),
             "cd /tmp\rls -la\rpwd\r"
@@ -2404,7 +2472,13 @@ mod tests {
             "if true; then\r  \techo ok\rfi\r\r"
         );
 
-        for invalid in ["", "   \n\r\n  ", "echo hi\x1b[31m", "bad\0cmd", "a\u{2028}b"] {
+        for invalid in [
+            "",
+            "   \n\r\n  ",
+            "echo hi\x1b[31m",
+            "bad\0cmd",
+            "a\u{2028}b",
+        ] {
             assert!(format_command_payload(invalid, Lang::Zh).is_err());
         }
     }

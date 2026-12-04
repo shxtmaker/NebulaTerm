@@ -136,6 +136,21 @@ impl TerminalViewport {
         Self::from_screen(parser.screen(), generation)
     }
 
+    /// 构建空白终端视口快照（用于无真实进程测试后端）。
+    pub fn empty(rows: u16, cols: u16) -> Self {
+        Self {
+            generation: 0,
+            rows,
+            cols,
+            cursor: (0, 0),
+            hide_cursor: false,
+            scrollback: 0,
+            application_cursor: false,
+            bracketed_paste: false,
+            cells: vec![ViewportCell::default(); usize::from(rows) * usize::from(cols)],
+        }
+    }
+
     pub fn size(&self) -> (u16, u16) {
         (self.rows, self.cols)
     }
