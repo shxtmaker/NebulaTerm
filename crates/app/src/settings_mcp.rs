@@ -3372,10 +3372,35 @@ mod tests {
     use core_model::{BuiltinAssistantPolicy, ExternalMcpServerPolicy, WorkspaceData};
     use std::prelude::v1::test;
 
+    fn open_test_store(path: std::path::PathBuf) -> Store {
+        let store = Store::open(path).unwrap();
+        #[cfg(not(windows))]
+        let store = {
+            use std::sync::{Arc, Mutex};
+            use workspace_store::{KeyLookup, MasterKey, MasterKeyProvider};
+            #[derive(Default)]
+            struct TestKeyring(Mutex<Option<MasterKey>>);
+            impl MasterKeyProvider for TestKeyring {
+                fn load_key(&self) -> anyhow::Result<KeyLookup> {
+                    Ok(match self.0.lock().unwrap().as_ref() {
+                        Some(key) => KeyLookup::Found(key.clone()),
+                        None => KeyLookup::Missing,
+                    })
+                }
+                fn store_key(&self, key: &MasterKey) -> anyhow::Result<()> {
+                    *self.0.lock().unwrap() = Some(key.clone());
+                    Ok(())
+                }
+            }
+            store.with_key_provider(Arc::new(TestKeyring::default()))
+        };
+        store
+    }
+
     #[test]
     fn llm_settings_save_binds_scope_and_changing_base_url_unbinds_key_and_egress_scope() {
         let dir = tempfile::TempDir::new().unwrap();
-        let store = Store::open(dir.path().join("workspace.db")).unwrap();
+        let store = open_test_store(dir.path().join("workspace.db"));
 
         // 1. 首次保存 HTTPS Base URL + API Key：正确绑定 CredentialEndpointScope
         let first = apply_llm_settings_save(
@@ -3545,7 +3570,7 @@ mod tests {
     #[test]
     fn mcp_client_import_with_secrets_transfers_to_vault_and_forces_disabled() {
         let dir = tempfile::TempDir::new().unwrap();
-        let store = Store::open(dir.path().join("workspace.db")).unwrap();
+        let store = open_test_store(dir.path().join("workspace.db"));
 
         let raw_json = r#"{
             "servers": {

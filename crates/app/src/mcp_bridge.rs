@@ -5593,6 +5593,26 @@ mod tests {
         let rt_temp = tempfile::TempDir::new().unwrap();
         let runtime_dir = rt_temp.path().join("run");
         let store = Store::open(ws_temp.path().join("workspace.db")).unwrap();
+        #[cfg(not(windows))]
+        let store = {
+            use std::sync::Mutex;
+            use workspace_store::{KeyLookup, MasterKey, MasterKeyProvider};
+            #[derive(Default)]
+            struct TestKeyring(Mutex<Option<MasterKey>>);
+            impl MasterKeyProvider for TestKeyring {
+                fn load_key(&self) -> anyhow::Result<KeyLookup> {
+                    Ok(match self.0.lock().unwrap().as_ref() {
+                        Some(key) => KeyLookup::Found(key.clone()),
+                        None => KeyLookup::Missing,
+                    })
+                }
+                fn store_key(&self, key: &MasterKey) -> anyhow::Result<()> {
+                    *self.0.lock().unwrap() = Some(key.clone());
+                    Ok(())
+                }
+            }
+            store.with_key_provider(Arc::new(TestKeyring::default()))
+        };
 
         let mut settings = McpServerSettings::default();
         assert!(
