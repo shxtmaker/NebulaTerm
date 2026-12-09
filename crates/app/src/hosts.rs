@@ -29,6 +29,7 @@ pub struct HostEditor {
     tags: Entity<InputState>,
     identity: Entity<InputState>,
     jump: Entity<InputState>,
+    ai_sftp_allowed_roots: Entity<InputState>,
     rdp_domain: Entity<InputState>,
     serial_port: Entity<InputState>,
     available_serial_ports: Vec<String>,
@@ -249,6 +250,12 @@ impl HostEditor {
                 window,
                 cx,
             ),
+            ai_sftp_allowed_roots: input(
+                &host.ai_sftp_allowed_roots.join(", "),
+                tr(lang, "host.sftp_roots_placeholder"),
+                window,
+                cx,
+            ),
             rdp_domain: input(
                 host.rdp_domain.as_deref().unwrap_or(""),
                 tr(lang, "host.rdp_domain_placeholder"),
@@ -311,6 +318,11 @@ impl HostEditor {
                 host.identity_file = (!identity.is_empty()).then(|| identity.into());
                 let jump = value(&self.jump);
                 host.jump_host = (!jump.is_empty()).then_some(jump);
+                let sftp_roots_raw = self.ai_sftp_allowed_roots.read(cx).value();
+                host.ai_sftp_allowed_roots =
+                    parse_and_normalize_sftp_roots(sftp_roots_raw.as_ref()).map_err(|err| {
+                        anyhow::anyhow!("{}", localize_validation_error(lang, &err.to_string()))
+                    })?;
                 host.serial = None;
                 host.rdp_domain = None;
             }
@@ -324,6 +336,7 @@ impl HostEditor {
                 host.username.clear();
                 host.identity_file = None;
                 host.jump_host = None;
+                host.ai_sftp_allowed_roots.clear();
                 host.serial = None;
                 host.rdp_domain = None;
             }
@@ -333,6 +346,7 @@ impl HostEditor {
                 host.username.clear();
                 host.identity_file = None;
                 host.jump_host = None;
+                host.ai_sftp_allowed_roots.clear();
                 host.rdp_domain = None;
                 host.serial = Some(SerialConfig {
                     port: value(&self.serial_port),
@@ -355,6 +369,7 @@ impl HostEditor {
                 host.rdp_domain = (!domain.is_empty()).then_some(domain);
                 host.identity_file = None;
                 host.jump_host = None;
+                host.ai_sftp_allowed_roots.clear();
                 host.serial = None;
             }
         }
@@ -383,6 +398,52 @@ impl HostEditor {
         }
         Ok((host, password_action))
     }
+}
+
+/// 解析逗号或换行分隔的 AI/MCP SFTP 允许根目录输入，逐项经 `validate_sftp_allowed_root` 校验后规范化并去重。
+fn parse_and_normalize_sftp_roots(raw: &str) -> Result<Vec<String>, core_model::ValidationError> {
+    let mut normalized = Vec::new();
+    for part in raw.split([',', '\n', '\r']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        core_model::validate_sftp_allowed_root(trimmed)?;
+        let collapsed = normalize_posix_root_path(trimmed);
+        if !normalized.contains(&collapsed) {
+            normalized.push(collapsed);
+        }
+    }
+    Ok(normalized)
+}
+
+fn normalize_posix_root_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut prev_slash = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    if out.len() > 1 {
+        while out.ends_with('/') {
+            out.pop();
+        }
+    }
+    out
+}
+
+fn count_sftp_roots_preview(raw: &str) -> usize {
+    raw.split([',', '\n', '\r'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .count()
 }
 
 fn protocol_badge_meta(protocol: HostProtocol, lang: Lang) -> (&'static str, Hsla, AppIcon) {
@@ -1961,6 +2022,58 @@ impl Workspace {
                     )
                     .child(field(tr_code(lang, "host.jump_host"), &editor.jump))
                     .child(self.render_password_section(editor, cx))
+                    .child({
+                        let roots_count = count_sftp_roots_preview(
+                            &editor.ai_sftp_allowed_roots.read(cx).value(),
+                        );
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::muted())
+                                            .child(tr_code(lang, "host.sftp_roots_label")),
+                                    )
+                                    .child(if roots_count == 0 {
+                                        badge(
+                                            tr_code(lang, "host.sftp_roots_disabled_badge"),
+                                            theme::muted(),
+                                        )
+                                    } else {
+                                        badge(
+                                            format!(
+                                                "{} {roots_count}",
+                                                tr_code(lang, "host.sftp_roots_count_prefix")
+                                            ),
+                                            theme::accent(),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .child(Input::new(&editor.ai_sftp_allowed_roots).w_full()),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_xs()
+                                    .text_color(theme::muted())
+                                    .child(tr_code(lang, "host.sftp_roots_hint")),
+                            )
+                    })
                     .child(
                         div()
                             .w_full()
@@ -2656,6 +2769,48 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sftp_allowed_roots_parsing_validates_and_normalizes_paths() {
+        use super::parse_and_normalize_sftp_roots;
+
+        // 空输入默认返回空列表（AI/MCP SFTP 访问保持默认拒绝）
+        assert!(
+            parse_and_normalize_sftp_roots("  , \n ")
+                .unwrap()
+                .is_empty()
+        );
+
+        // 逗号与换行混合分隔、规范化多余斜杠并去重
+        let parsed =
+            parse_and_normalize_sftp_roots("/var/log/, /opt/app//sub/\n/var/log, /").unwrap();
+        assert_eq!(parsed, vec!["/var/log", "/opt/app/sub", "/"]);
+
+        // 写回 SSH 主机可通过模型校验
+        let host = Host {
+            label: "Prod".into(),
+            address: "10.0.0.10".into(),
+            port: 22,
+            protocol: HostProtocol::Ssh,
+            ai_sftp_allowed_roots: parsed,
+            ..Host::default()
+        };
+        assert!(host.validate().is_ok());
+
+        // 相对路径、`~`、`..` 与反斜杠均必须严格拒绝
+        for invalid in [
+            "var/log",
+            "~/app",
+            "/var/../etc",
+            "/opt/app\\sub",
+            "/var/log, relative/path",
+        ] {
+            assert!(
+                parse_and_normalize_sftp_roots(invalid).is_err(),
+                "expected invalid SFTP root to be rejected: {invalid:?}"
+            );
         }
     }
 }

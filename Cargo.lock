@@ -3813,7 +3813,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui-component-assets",
- "qoder-ai",
+ "nebulaterm-ai",
  "raw-window-handle",
  "rfd",
  "serde_json",
@@ -3823,6 +3823,35 @@ dependencies = [
  "tempfile",
  "vt100",
  "workspace-store",
+ "zeroize",
+]
+
+[[package]]
+name = "nebulaterm-ai"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "chrono",
+ "core-model",
+ "getrandom 0.2.17",
+ "http",
+ "http-body-util",
+ "httparse",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "libc",
+ "proc-tree",
+ "regex",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -4673,16 +4702,6 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
-
-[[package]]
-name = "qoder-ai"
-version = "0.5.0"
-dependencies = [
- "anyhow",
- "proc-tree",
- "regex",
- "serde_json",
-]
 
 [[package]]
 name = "qoi"
@@ -7885,6 +7904,7 @@ dependencies = [
  "core-model",
  "getrandom 0.2.17",
  "keyring",
+ "nebulaterm-ai",
  "rusqlite",
  "serde_json",
  "thiserror 2.0.21",

@@ -8,7 +8,9 @@ import os
 from pathlib import Path
 import posixpath
 import socket
+import stat
 import subprocess
+import time
 
 import asyncssh
 
@@ -55,6 +57,94 @@ class FixtureSFTP(asyncssh.SFTPServer):
         super().__init__(chan, chroot=chroot)
         self._file_modes = {}
         self._write_modes = {}
+
+    def _chroot_root(self):
+        if not self._chroot:
+            return None
+        text = os.fsdecode(self._chroot)
+        if os.name == "nt" and text.startswith("/") and len(text) > 2 and text[2] == ":":
+            text = text[1:]
+        return Path(text)
+
+    def _local_fs_path(self, sftp_path):
+        mapped = self.map_path(sftp_path)
+        if os.name == "nt":
+            text = os.fsdecode(mapped)
+            if text.startswith("/") and len(text) > 2 and text[2] == ":":
+                text = text[1:]
+            return text.replace("/", "\\")
+        return mapped
+
+    def _virtual_symlinks(self):
+        chroot_root = self._chroot_root()
+        if chroot_root is None:
+            return {}
+        manifest = chroot_root.parent / "fixture-symlinks.json"
+        if not manifest.is_file():
+            return {}
+        with manifest.open("r", encoding="utf-8") as stream:
+            data = json.load(stream)
+        return {
+            posixpath.normpath(posixpath.join("/", k.replace("\\", "/"))): str(v)
+            for k, v in data.items()
+        }
+
+    def _norm_sftp_path(self, path):
+        text = os.fsdecode(path).replace("\\", "/")
+        return posixpath.normpath(posixpath.join("/", text))
+
+    def _attrs_from_stat(self, st):
+        attrs = asyncssh.SFTPAttrs.from_local(st)
+        # Windows NTFS 符号链接/目录联接点（IO_REPARSE_TAG_MOUNT_POINT / IO_REPARSE_TAG_SYMLINK）
+        if getattr(st, "st_reparse_tag", 0) in (0xA0000003, 0xA000000C) and not stat.S_ISLNK(
+            st.st_mode
+        ):
+            attrs.type = asyncssh.FILEXFER_TYPE_SYMLINK
+            attrs.permissions = (st.st_mode & 0o777) | stat.S_IFLNK
+        return attrs
+
+    def _virtual_symlink_attrs(self, target):
+        now = int(time.time())
+        return asyncssh.SFTPAttrs(
+            type=asyncssh.FILEXFER_TYPE_SYMLINK,
+            size=len(target.encode("utf-8")),
+            uid=0,
+            gid=0,
+            permissions=stat.S_IFLNK | 0o777,
+            atime=now,
+            mtime=now,
+            nlink=1,
+        )
+
+    def _match_virtual_symlink(self, sftp_path):
+        norm = self._norm_sftp_path(sftp_path)
+        symlinks = self._virtual_symlinks()
+        if norm in symlinks:
+            return norm, symlinks[norm], ""
+        for link_path, target in symlinks.items():
+            prefix = link_path.rstrip("/") + "/"
+            if norm.startswith(prefix):
+                return link_path, target, norm[len(prefix):]
+        return None
+
+    def _resolve_virtual_target(self, link_path, target, remainder):
+        if target.startswith("/"):
+            resolved_virtual = posixpath.normpath(
+                posixpath.join(target, remainder) if remainder else target
+            )
+            return True, resolved_virtual.encode("utf-8"), None
+        chroot_root = self._chroot_root()
+        assert chroot_root is not None
+        link_parent = posixpath.dirname(link_path).lstrip("/")
+        base = chroot_root / link_parent if link_parent else chroot_root
+        resolved_fs = Path(os.path.realpath(base / target / remainder if remainder else base / target))
+        chroot_real = Path(os.path.realpath(chroot_root))
+        try:
+            rel = resolved_fs.relative_to(chroot_real)
+            virt = "/" + rel.as_posix() if str(rel) != "." else "/"
+            return True, virt.encode("utf-8"), None
+        except ValueError:
+            return False, None, resolved_fs
 
     def _register_file(self, path, file_obj):
         norm = path.replace(b"\\", b"/")
@@ -126,7 +216,12 @@ class FixtureSFTP(asyncssh.SFTPServer):
     def _should_fail_commit_rename(self, oldpath, newpath):
         old_parts = [p for p in oldpath.replace(b"\\", b"/").split(b"/") if p]
         new_parts = [p for p in newpath.replace(b"\\", b"/").split(b"/") if p]
-        if not old_parts or not old_parts[-1].endswith(b".part"):
+        if not old_parts:
+            return False
+        if b"fail-rollback" in old_parts:
+            if old_parts[-1].endswith(b".part") or b".nebulaterm-bak-" in old_parts[-1]:
+                return True
+        if not old_parts[-1].endswith(b".part"):
             return False
         if b"fail-commit" in old_parts:
             return True
@@ -135,8 +230,11 @@ class FixtureSFTP(asyncssh.SFTPServer):
         return False
 
     def rename(self, oldpath, newpath):
+        new_parts = [p for p in newpath.replace(b"\\", b"/").split(b"/") if p]
         if self._should_fail_commit_rename(oldpath, newpath):
             raise asyncssh.SFTPFailure("Fixture simulated commit rename failure")
+        if b"v3-only" in new_parts and os.path.lexists(self._local_fs_path(newpath)):
+            raise asyncssh.SFTPFailure("Fixture SFTP v3 rename refuses existing target")
         return super().rename(oldpath, newpath)
 
     def posix_rename(self, oldpath, newpath):
@@ -146,6 +244,46 @@ class FixtureSFTP(asyncssh.SFTPServer):
         if b"v3-only" in new_parts:
             return self.rename(oldpath, newpath)
         return super().posix_rename(oldpath, newpath)
+
+    def lstat(self, path):
+        matched = self._match_virtual_symlink(path)
+        if matched is not None:
+            link_path, target, remainder = matched
+            if not remainder:
+                return self._virtual_symlink_attrs(target)
+            in_chroot, virt, local_fs = self._resolve_virtual_target(link_path, target, remainder)
+            if in_chroot:
+                return super().lstat(virt)
+            return self._attrs_from_stat(os.lstat(local_fs))
+        return self._attrs_from_stat(os.lstat(self._local_fs_path(path)))
+
+    def stat(self, path):
+        matched = self._match_virtual_symlink(path)
+        if matched is not None:
+            link_path, target, remainder = matched
+            in_chroot, virt, _local_fs = self._resolve_virtual_target(link_path, target, remainder)
+            if not in_chroot:
+                raise asyncssh.SFTPNoSuchFile("File not found")
+            return super().stat(virt)
+        return super().stat(path)
+
+    def realpath(self, path):
+        matched = self._match_virtual_symlink(path)
+        if matched is not None:
+            link_path, target, remainder = matched
+            in_chroot, virt, _local_fs = self._resolve_virtual_target(link_path, target, remainder)
+            if not in_chroot:
+                raise asyncssh.SFTPNoSuchFile("File not found")
+            return super().realpath(virt)
+        return super().realpath(path)
+
+    def readlink(self, path):
+        matched = self._match_virtual_symlink(path)
+        if matched is not None:
+            _link_path, target, remainder = matched
+            if not remainder:
+                return target.encode("utf-8")
+        return super().readlink(path)
 
     async def read(self, file_obj, offset, size):
         mode = self._file_modes.get(id(file_obj))
@@ -173,8 +311,37 @@ class FixtureSFTP(asyncssh.SFTPServer):
         delay = float(os.environ.get("FIXTURE_SLOW_LIST_SECS", "0"))
         if delay and path.rstrip(b"/") in (b"", b".", b"/"):
             await asyncio.sleep(delay)
-        async for entry in super().scandir(path):
-            yield entry
+        matched = self._match_virtual_symlink(path)
+        if matched is not None:
+            link_path, target, remainder = matched
+            in_chroot, virt, _local_fs = self._resolve_virtual_target(link_path, target, remainder)
+            if not in_chroot:
+                raise asyncssh.SFTPNoSuchFile("File not found")
+            scan_virt = virt
+        else:
+            scan_virt = path
+        norm_dir = self._norm_sftp_path(scan_virt)
+        symlinks = self._virtual_symlinks()
+        virtual_children = {
+            posixpath.basename(k): v
+            for k, v in symlinks.items()
+            if posixpath.dirname(k) == norm_dir
+        }
+        for name in (b".", b".."):
+            yield await self._to_sftpname(scan_virt, name)
+        with os.scandir(self._local_fs_path(scan_virt)) as entries:
+            for entry in entries:
+                entry_name = os.fsdecode(entry.name)
+                if entry_name in virtual_children:
+                    continue
+                filename = os.fsencode(entry_name)
+                attrs = self._attrs_from_stat(entry.stat(follow_symlinks=False))
+                yield asyncssh.SFTPName(filename, attrs=attrs)
+        for name, target in virtual_children.items():
+            yield asyncssh.SFTPName(
+                name.encode("utf-8"),
+                attrs=self._virtual_symlink_attrs(target),
+            )
 
 
 class FixtureServer(asyncssh.SSHServer):

@@ -1181,7 +1181,6 @@ impl TerminalView {
     }
 
     /// 判断当前终端是否存在因认证命令暂停的后续待发命令队列。
-    #[allow(dead_code)]
     pub fn has_pending_command_queue(&self) -> bool {
         self.pending_command_queue.is_some()
     }
@@ -1311,7 +1310,7 @@ impl TerminalView {
         self.highlight_cache = None;
     }
 
-    fn sync_viewport(&mut self) {
+    pub(crate) fn sync_viewport(&mut self) {
         if let Some(viewport) = self.backend.viewport_if_changed(self.viewport.generation) {
             self.apply_viewport(viewport);
         }

@@ -350,6 +350,31 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
         "此操作将移除已保存的主机配置、关联的端口转发定义及已保存密码，并停止相关隧道进程。不会删除远程服务器上的任何数据。",
     ),
     ("host.serial_badge", "SERIAL", "串口"),
+    (
+        "host.sftp_roots_label",
+        "AI / MCP SFTP Allowed Roots",
+        "AI / MCP 允许的 SFTP 根目录",
+    ),
+    (
+        "host.sftp_roots_placeholder",
+        "/srv/app, /var/log (one per line or comma-separated)",
+        "/srv/app, /var/log（每行一个或用逗号分隔）",
+    ),
+    (
+        "host.sftp_roots_hint",
+        "POSIX absolute paths only (no ~, .., or symlinks). Leave empty to block all AI/MCP SFTP access for this host.",
+        "仅支持 POSIX 绝对路径（拒绝 ~、.. 与符号链接）。留空表示默认禁止 AI/MCP 访问该主机 SFTP。",
+    ),
+    (
+        "host.sftp_roots_disabled_badge",
+        "AI SFTP Blocked",
+        "已禁 AI SFTP",
+    ),
+    (
+        "host.sftp_roots_count_prefix",
+        "AI SFTP roots",
+        "允许根目录",
+    ),
     // Protocols
     ("protocol.label", "Protocol", "协议"),
     ("protocol.ssh", "SSH", "SSH"),
@@ -1358,8 +1383,24 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
         "This item was removed while being edited. Cancel and create a new item instead.",
         "该条目在编辑期间已被移除，请取消后重新创建。",
     ),
-    // AI CLI Selector & Assistant
+    // AI Assistant, LLM & MCP
     ("ai.title", "AI Assistant", "AI 助手"),
+    ("ai.mode_badge", "OpenAI API + MCP", "OpenAI API + MCP"),
+    (
+        "ai.not_configured",
+        "LLM API not configured",
+        "尚未配置 LLM API",
+    ),
+    (
+        "ai.not_configured_hint",
+        "Configure an OpenAI-compatible Base URL, model, and API key in Settings. External MCP tools and write operations remain disabled by default.",
+        "请在「设置」中配置 OpenAI 兼容接口地址、模型与 API Key。外部 MCP 工具与终端写操作默认处于受控或关闭状态。",
+    ),
+    (
+        "ai.open_settings",
+        "Open MCP & AI Settings",
+        "前往 MCP 与 AI 设置",
+    ),
     (
         "ai.ask_placeholder",
         "Ask AI about terminal output or commands...",
@@ -1368,25 +1409,6 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     ("ai.send", "Send", "发送"),
     ("ai.stop", "Stop", "停止"),
     ("ai.clear", "Clear Chat", "清空回复"),
-    ("ai.cli_selector", "AI CLI Provider", "AI CLI 工具"),
-    ("ai.cli_auto", "Auto Detect", "自动检测 CLI"),
-    ("ai.cli_custom", "Custom Executable", "自定义路径"),
-    (
-        "ai.cli_executable",
-        "CLI Executable Path",
-        "CLI 可执行文件路径",
-    ),
-    (
-        "ai.cli_executable_placeholder",
-        "Leave blank for auto-detection, or specify a custom executable path",
-        "默认留空（按所选工具自动检测），或填写自定义可执行文件路径",
-    ),
-    ("ai.detected_clis", "Detected CLIs", "已检测到的 CLI"),
-    (
-        "ai.no_cli_found",
-        "No supported AI CLI detected in PATH",
-        "未在 PATH 中检测到受支持的 AI CLI",
-    ),
     (
         "ai.attach_terminal",
         "Include Terminal Context",
@@ -1397,25 +1419,30 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
         "Secrets are automatically redacted before sending",
         "敏感凭据在发送前会自动脱敏",
     ),
-    ("ai.advisory_only", "Advisory Only", "仅提供建议"),
-    ("ai.isolation_verified", "Verified Read-Only", "受控只读"),
-    ("ai.isolation_unisolated", "Unisolated", "未隔离"),
+    ("ai.llm_base_url", "API Base URL", "接口 Base URL"),
+    ("ai.llm_model", "Model", "主模型名称"),
     (
-        "ai.allow_unisolated_label",
-        "Allow unisolated AI CLIs (High Risk)",
-        "允许运行未隔离的 AI CLI（高风险）",
+        "ai.llm_fast_model",
+        "Fast Model (Optional)",
+        "快速模型（可选）",
+    ),
+    ("ai.llm_api_key", "API Key", "API Key"),
+    (
+        "ai.mcp_server_enabled",
+        "Enable Local MCP Server",
+        "启用本地 MCP Server",
+    ),
+    ("ai.mcp_server_port", "Loopback Port", "本地环回端口"),
+    (
+        "ai.command_assist_local_predict",
+        "Local Command Prediction",
+        "启用本地命令预测",
     ),
     (
-        "ai.allow_unisolated_desc",
-        "Default blocks CLIs without verified read-only/tool-disabled flags (Gemini, Aider, OpenCode, Copilot, custom CLIs). Enabling this lets those CLIs access files or run tools with your user permissions.",
-        "默认禁止运行无法校验只读/禁工具边界的 CLI（如 Gemini、Aider、OpenCode、Copilot 或自定义 CLI）。开启后这些 CLI 可能以当前用户权限访问文件或调用工具，请谨慎启用。",
+        "ai.command_assist_nl_online",
+        "Online Description-to-Command",
+        "启用在线描述转命令",
     ),
-    (
-        "ai.unisolated_blocked_hint",
-        "Current CLI is unisolated and blocked by default. Switch to a verified read-only CLI (Qoder / Claude / Codex) or explicitly enable high-risk opt-in in Settings.",
-        "当前 CLI 处于未隔离等级，默认已阻断。请切换为受控只读 CLI（Qoder / Claude / Codex），或在「设置」中显式开启高风险放行。",
-    ),
-    ("ai.check_cli", "Check CLI", "检测 CLI"),
     ("ai.question_label", "What can we help with?", "提问内容"),
     (
         "ai.question_placeholder",
@@ -1478,8 +1505,6 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
         "Advisory mode · No tools · Approval required",
         "建议模式 · 无自动执行权限 · 需人工确认",
     ),
-    ("ai.active_cli_prefix", "Active", "当前生效"),
-    ("ai.selected_cli_prefix", "Selected AI CLI", "已选择 AI CLI"),
     (
         "ai.no_active_terminal",
         "No active terminal to read.",
@@ -1500,34 +1525,7 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
         "The request changed. Review the updated context again before sending.",
         "提问或上下文已修改，请重新审核后再发送。",
     ),
-    (
-        "ai.starting_session",
-        "Starting an isolated advisory session...",
-        "正在启动隔离的 AI 分析会话...",
-    ),
-    (
-        "ai.checking_cli",
-        "Checking configured AI CLI...",
-        "正在检测当前配置的 AI CLI...",
-    ),
-    ("ai.cli_available", "CLI available", "CLI 可用"),
-    ("ai.cli_unavailable", "CLI unavailable", "CLI 不可用"),
-    (
-        "ai.analyzing_suffix",
-        "is analyzing the approved context...",
-        "正在分析已批准的上下文...",
-    ),
-    (
-        "ai.cancelled_startup",
-        "Analysis cancelled during startup. No prompt was submitted.",
-        "已在启动阶段取消分析，未提交任何提示词。",
-    ),
     ("ai.cancel_failed", "Cancellation failed", "取消失败"),
-    (
-        "ai.start_failed",
-        "Could not start AI CLI",
-        "启动 AI CLI 失败",
-    ),
     ("ai.error_prefix", "AI error", "AI 错误"),
     (
         "ai.done_ok",
@@ -1544,15 +1542,112 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
         "Analysis cancelled. No terminal action was authorized.",
         "分析已取消，未授权任何终端操作。",
     ),
+    // Multi-turn AI Assistant Chat, Egress Grant & Collapsible Tool Cards
+    ("ai.chat_new_turn", "New Conversation", "新建对话"),
     (
-        "ai.cancelling_startup",
-        "Cancellation requested; stopping startup...",
-        "已请求取消，正在停止启动...",
+        "ai.chat_empty_title",
+        "Multi-turn Operations Assistant",
+        "多轮运维 AI 助手",
     ),
     (
-        "ai.choose_failed",
-        "Could not choose AI CLI executable",
-        "选择 AI CLI 可执行文件失败",
+        "ai.chat_empty_desc",
+        "Ask questions, inspect redacted terminal output, or invoke authorized built-in and MCP tools. Commands are never executed without explicit approval.",
+        "支持多轮问答、手动附带脱敏终端输出及调用已授权的内置或外部 MCP 工具。所有写操作均须人工确认。",
+    ),
+    ("ai.chat_role_user", "You", "我"),
+    ("ai.chat_role_assistant", "Assistant", "AI 助手"),
+    (
+        "ai.chat_role_tool",
+        "Tool Result (Untrusted Data)",
+        "工具返回（不可信数据）",
+    ),
+    (
+        "ai.chat_streaming",
+        "Generating response...",
+        "正在流式生成回复...",
+    ),
+    (
+        "ai.chat_fill_command",
+        "Insert into Command Bar",
+        "填入命令框",
+    ),
+    (
+        "ai.chat_filled_notice",
+        "Command inserted into the terminal input bar (not executed).",
+        "已回填至底部命令输入框（未自动执行）。",
+    ),
+    (
+        "ai.chat_quota_reached",
+        "Turn tool or budget limit reached; loop stopped safely.",
+        "已达到单轮工具调用次数、字节预算或耗时上限，已安全中止循环。",
+    ),
+    (
+        "ai.chat_untrusted_data_badge",
+        "UNTRUSTED_DATA",
+        "不可信外部数据",
+    ),
+    (
+        "ai.egress_confirm_title",
+        "Confirm Data Egress to LLM",
+        "确认向 LLM 端点外发数据",
+    ),
+    (
+        "ai.egress_destination",
+        "Destination Endpoint",
+        "接收端地址",
+    ),
+    ("ai.egress_model", "Target Model", "目标模型"),
+    (
+        "ai.egress_sources",
+        "Authorized Sources",
+        "允许外发数据来源",
+    ),
+    (
+        "ai.egress_bytes_budget",
+        "Payload / Session Budget",
+        "本次大小 / 会话预算",
+    ),
+    (
+        "ai.egress_preview_label",
+        "Redacted Payload Preview",
+        "脱敏后待外发内容预览",
+    ),
+    (
+        "ai.egress_heuristic_warning",
+        "Redaction is heuristic and not full DLP. Review the preview carefully before approving egress; tool outputs can never expand your grant.",
+        "自动脱敏属于启发式规则而非完整 DLP，批准外发前请仔细核对预览内容；工具返回绝不会扩大当前授权范围。",
+    ),
+    ("ai.egress_approve", "Approve Egress", "确认并允许外发"),
+    ("ai.egress_reject", "Cancel Egress", "拒绝外发"),
+    (
+        "ai.egress_budget_exceeded",
+        "Session egress byte budget exceeded; confirm preview again to continue.",
+        "已超出当前会话外发字节预算，请重新确认预览后再继续。",
+    ),
+    (
+        "ai.egress_scope_expanded",
+        "New host, file, or snippet content requires explicit egress confirmation.",
+        "检测到跨主机、文件正文或命令正文越界读取，须重新确认外发预览。",
+    ),
+    (
+        "ai.egress_active_badge",
+        "Egress Grant Active",
+        "外发授权生效中",
+    ),
+    ("ai.egress_revoke", "Revoke Grant", "撤销外发授权"),
+    ("ai.tool_card_expand", "Show Details", "展开详情"),
+    ("ai.tool_card_collapse", "Hide Details", "收起详情"),
+    ("ai.tool_card_pending", "Awaiting Approval", "等待人工审批"),
+    ("ai.tool_card_running", "Running Tool...", "正在执行工具..."),
+    ("ai.tool_card_done", "Completed", "已完成"),
+    ("ai.tool_card_rejected", "Rejected", "已拒绝"),
+    ("ai.tool_card_failed", "Failed", "执行失败"),
+    ("ai.tool_card_external_badge", "External MCP", "外部 MCP"),
+    ("ai.tool_card_builtin_badge", "Built-in", "内置工具"),
+    (
+        "ai.tool_card_grant_tool",
+        "Trust this tool (fingerprint-bound)",
+        "按当前指纹信任此工具",
     ),
     // Theme & Wallpaper
     ("theme.title", "Appearance & Theme", "外观与主题"),
@@ -1568,8 +1663,439 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     // Settings Sections & Shortcuts
     (
         "settings.subtitle",
-        "Customize appearance, terminal behavior, AI tools, and updates.",
-        "自定义外观主题、终端行为、AI CLI 工具与软件更新配置。",
+        "Customize appearance, terminal behavior, MCP & AI settings, and updates.",
+        "自定义外观主题、终端行为、MCP 与 AI 设置及软件更新配置。",
+    ),
+    (
+        "settings.section_mcp_ai",
+        "MCP & AI Settings",
+        "MCP 与 AI 设置",
+    ),
+    (
+        "settings.mcp_ai_migration_hint",
+        "External AI CLI integration has been replaced. Configure OpenAI-compatible LLM endpoints, local MCP Server, external MCP Servers, and command assistance here.",
+        "已移除旧版外部 AI CLI 集成。可在此配置 OpenAI 兼容 LLM 接口、本地 MCP Server、外部 MCP Server 及智能命令辅助。",
+    ),
+    (
+        "settings.section_llm",
+        "LLM API Configuration",
+        "LLM 模型接口配置",
+    ),
+    (
+        "settings.section_mcp_server",
+        "Local MCP Server",
+        "本地 MCP Server",
+    ),
+    (
+        "settings.section_mcp_clients",
+        "External MCP Servers",
+        "外部 MCP Server",
+    ),
+    (
+        "settings.section_command_assist",
+        "Command Assistance",
+        "命令预测与描述转换",
+    ),
+    // Settings: LLM API
+    (
+        "settings.llm_subtitle",
+        "Configure an OpenAI-compatible HTTP endpoint (OpenAI, DeepSeek, Ollama, vLLM). API keys are bound to the confirmed endpoint scope.",
+        "配置 OpenAI 兼容 HTTP 接口（OpenAI、DeepSeek、Ollama、vLLM 等）。API Key 严格绑定已确认的接收端范围。",
+    ),
+    ("settings.llm_base_url", "Base URL", "接口地址 (Base URL)"),
+    (
+        "settings.llm_base_url_placeholder",
+        "https://api.openai.com/v1 or http://127.0.0.1:11434/v1",
+        "例如：https://api.openai.com/v1 或 http://127.0.0.1:11434/v1",
+    ),
+    ("settings.llm_model", "Primary Model", "主模型名称"),
+    (
+        "settings.llm_model_placeholder",
+        "gpt-4o-mini / deepseek-chat / qwen2.5",
+        "例如：gpt-4o-mini / deepseek-chat / qwen2.5",
+    ),
+    (
+        "settings.llm_fast_model",
+        "Fast Model (Optional)",
+        "快速模型（可选，用于命令辅助）",
+    ),
+    (
+        "settings.llm_fast_model_placeholder",
+        "Leave blank to reuse primary model",
+        "留空则复用主模型",
+    ),
+    ("settings.llm_api_key", "API Key", "API Key"),
+    (
+        "settings.llm_api_key_saved_placeholder",
+        "Saved in local vault (leave blank to keep)",
+        "已加密保存在本地凭据库（留空保持不变）",
+    ),
+    (
+        "settings.llm_api_key_placeholder",
+        "Enter API key (stored encrypted in local vault)",
+        "输入 API Key（将加密保存至本地凭据库）",
+    ),
+    (
+        "settings.llm_clear_api_key",
+        "Clear Saved Key",
+        "清除已保存密钥",
+    ),
+    (
+        "settings.llm_test_connection",
+        "Test Connection",
+        "测试连接",
+    ),
+    (
+        "settings.llm_testing",
+        "Testing LLM connection...",
+        "正在测试 LLM 接口连接...",
+    ),
+    (
+        "settings.llm_test_ok",
+        "LLM endpoint reachable",
+        "LLM 接口连接成功",
+    ),
+    (
+        "settings.llm_test_failed",
+        "LLM connection failed",
+        "LLM 接口连接失败",
+    ),
+    (
+        "settings.llm_scope_mismatch",
+        "Base URL changed: the previously bound API Key is disabled until you re-save and confirm the new endpoint.",
+        "接口地址已变更：旧 API Key 已自动解绑拒用，请重新输入或确认新接收端后保存。",
+    ),
+    (
+        "settings.llm_plaintext_http_warning",
+        "Warning: sending an API key over non-loopback HTTP transmits credentials in plaintext. Use HTTPS whenever possible.",
+        "高危警告：向非本机环回的 HTTP 明文地址发送 API Key 会导致凭据明文传输，请优先使用 HTTPS。",
+    ),
+    (
+        "settings.llm_timeout_secs",
+        "Request Timeout (s)",
+        "请求超时（秒）",
+    ),
+    (
+        "settings.llm_max_tool_rounds",
+        "Max Tool Rounds",
+        "单轮最大工具轮次",
+    ),
+    (
+        "settings.llm_max_tools_per_round",
+        "Max Tools / Round",
+        "每轮最多调用工具",
+    ),
+    (
+        "settings.llm_max_total_tool_calls",
+        "Max Total Tool Calls",
+        "单次对话总调用上限",
+    ),
+    (
+        "settings.llm_max_tool_result_bytes",
+        "Tool Result Budget (Bytes)",
+        "工具结果字节预算",
+    ),
+    (
+        "settings.llm_max_turn_duration_secs",
+        "Max Turn Duration (s)",
+        "单轮总耗时上限（秒）",
+    ),
+    // Settings: Local MCP Server
+    (
+        "settings.mcp_server_subtitle",
+        "Expose controlled NebulaTerm tools via loopback-only MCP 2025-11-25 Streamable HTTP and --mcp-stdio bridge.",
+        "通过仅限本机环回的 MCP 2025-11-25 Streamable HTTP 与 --mcp-stdio 桥接向外部客户端提供受控工具。",
+    ),
+    (
+        "settings.mcp_server_enable",
+        "Enable Local MCP Server",
+        "启用本地 MCP Server",
+    ),
+    (
+        "settings.mcp_server_port",
+        "Loopback Port (127.0.0.1)",
+        "环回端口 (127.0.0.1)",
+    ),
+    (
+        "settings.mcp_server_status_running",
+        "Listening on 127.0.0.1",
+        "正在 127.0.0.1 监听",
+    ),
+    ("settings.mcp_server_status_stopped", "Stopped", "已停止"),
+    (
+        "settings.mcp_server_status_draining",
+        "Draining for migration...",
+        "迁移排空中...",
+    ),
+    (
+        "settings.mcp_server_endpoint",
+        "Endpoint URL",
+        "服务端点地址",
+    ),
+    (
+        "settings.mcp_server_bearer_token",
+        "Bearer Token",
+        "Bearer 鉴权令牌",
+    ),
+    ("settings.mcp_server_copy_token", "Copy Token", "复制令牌"),
+    (
+        "settings.mcp_server_rotate_token",
+        "Rotate Token",
+        "轮换令牌",
+    ),
+    (
+        "settings.mcp_server_token_rotated",
+        "Bearer token rotated; previous tokens and active Bearer sessions were revoked.",
+        "已轮换 Bearer 令牌，旧令牌及存量外部会话已立即吊销。",
+    ),
+    (
+        "settings.mcp_server_copy_claude_cfg",
+        "Copy Claude Config",
+        "复制 Claude 配置",
+    ),
+    (
+        "settings.mcp_server_copy_vscode_cfg",
+        "Copy VS Code Config",
+        "复制 VS Code 配置",
+    ),
+    (
+        "settings.mcp_server_config_copied",
+        "MCP client configuration snippet copied.",
+        "已复制 MCP 客户端配置片段。",
+    ),
+    (
+        "settings.mcp_server_max_terminal_lines",
+        "Max Terminal Read Lines",
+        "终端最大读取行数",
+    ),
+    (
+        "settings.mcp_server_max_sftp_bytes",
+        "Max SFTP Read Bytes",
+        "SFTP 最大读取字节",
+    ),
+    // Settings: External MCP Clients
+    (
+        "settings.mcp_client_subtitle",
+        "Connect external stdio or Streamable HTTP MCP servers for the built-in AI assistant. Newly imported servers are disabled by default.",
+        "为内置 AI 助手接入外部 stdio 或 Streamable HTTP MCP Server。新导入项默认处于停用状态。",
+    ),
+    ("settings.mcp_client_add", "Add MCP Server", "新增外部 MCP"),
+    (
+        "settings.mcp_client_import_json",
+        "Import JSON",
+        "导入配置 JSON",
+    ),
+    (
+        "settings.mcp_client_export_json",
+        "Export Redacted JSON",
+        "导出脱敏 JSON",
+    ),
+    (
+        "settings.mcp_client_empty",
+        "No external MCP servers configured.",
+        "暂未配置外部 MCP Server。",
+    ),
+    ("settings.mcp_client_name", "Server Name", "服务名称"),
+    ("settings.mcp_client_transport", "Transport", "传输方式"),
+    (
+        "settings.mcp_client_transport_stdio",
+        "stdio (Local Process)",
+        "stdio（本地托管进程）",
+    ),
+    (
+        "settings.mcp_client_transport_http",
+        "Streamable HTTP (MCP 2025-11-25)",
+        "Streamable HTTP（MCP 2025-11-25）",
+    ),
+    ("settings.mcp_client_command", "Executable", "可执行程序"),
+    ("settings.mcp_client_args", "Arguments", "命令行参数"),
+    ("settings.mcp_client_cwd", "Working Directory", "工作目录"),
+    (
+        "settings.mcp_client_env",
+        "Environment Variables",
+        "环境变量",
+    ),
+    ("settings.mcp_client_url", "Server URL", "服务端 URL"),
+    (
+        "settings.mcp_client_headers",
+        "Custom Headers",
+        "自定义请求头",
+    ),
+    ("settings.mcp_client_auth_token", "Auth Token", "鉴权令牌"),
+    ("settings.mcp_client_enabled", "Enabled", "已启用"),
+    ("settings.mcp_client_disabled", "Disabled", "已停用"),
+    ("settings.mcp_client_test", "Test Connection", "测试连接"),
+    (
+        "settings.mcp_client_revoke_grants",
+        "Revoke Tool Grants",
+        "撤销已授权工具",
+    ),
+    (
+        "settings.mcp_client_grants_count",
+        "Approved tools",
+        "已授权工具数",
+    ),
+    (
+        "settings.mcp_client_launch_confirm_title",
+        "Confirm External MCP Process Launch",
+        "确认启动外部 MCP 进程",
+    ),
+    (
+        "settings.mcp_client_launch_confirm_desc",
+        "Review the resolved executable, arguments, working directory, and environment variable names before launching this external process.",
+        "启动外部进程前请逐项核对解析后的可执行文件路径、完整参数、工作目录及传入的环境变量名称。",
+    ),
+    (
+        "settings.mcp_client_import_secret_title",
+        "Sensitive Fields Detected in MCP Import",
+        "导入配置中检测到敏感字段",
+    ),
+    (
+        "settings.mcp_client_import_secret_desc",
+        "Store detected secrets in the encrypted local vault (bound to the endpoint scope) or reject importing this server.",
+        "请选择将检测到的敏感字段转存至本地加密凭据库（并绑定接收端），或拒绝导入该服务。",
+    ),
+    (
+        "settings.mcp_client_import_store_vault",
+        "Store in Vault & Import",
+        "转存凭据库并导入",
+    ),
+    (
+        "settings.mcp_client_import_reject",
+        "Reject Server",
+        "拒绝导入该项",
+    ),
+    (
+        "settings.mcp_client_export_notice",
+        "Exported redacted MCP configuration; secret values were replaced with vault placeholders.",
+        "已导出脱敏后的 MCP 配置，所有敏感密钥均已替换为凭据库占位引用。",
+    ),
+    (
+        "settings.mcp_client_untrusted_hint",
+        "Server-declared readOnlyHint annotations are never trusted for auto-approval; tools require per-call confirmation or fingerprint-bound grants.",
+        "不信任外部服务端自报的 readOnlyHint 注解；工具默认逐次确认，或授予绑定指纹的可撤销授权。",
+    ),
+    // Settings: Isolated Execution & Read Scope Policies
+    (
+        "settings.policy_title",
+        "Tool Execution & Read Scope Policies",
+        "工具权限与读取范围策略",
+    ),
+    (
+        "settings.policy_isolation_notice",
+        "Built-in AI Assistant and External MCP Server policies are strictly isolated; relaxing one never relaxes the other.",
+        "内置 AI 助手与外部 MCP Server 策略完全隔离，放宽任一方绝不会连带放宽另一方。",
+    ),
+    (
+        "settings.policy_external_heading",
+        "External MCP Client Policy",
+        "外部 MCP 客户端策略",
+    ),
+    (
+        "settings.policy_builtin_heading",
+        "Built-in AI Assistant Policy",
+        "内置 AI 助手策略",
+    ),
+    (
+        "settings.policy_allow_builtin_tools",
+        "Allow built-in tools",
+        "允许使用内置工具",
+    ),
+    (
+        "settings.policy_allow_write_tools",
+        "Allow write tools (GUI confirmation required)",
+        "允许写工具（每次均需 GUI 人工确认）",
+    ),
+    (
+        "settings.policy_allow_cross_session_read",
+        "Allow cross-session terminal read",
+        "允许跨会话读取终端",
+    ),
+    (
+        "settings.policy_allow_cross_host_read",
+        "Allow cross-host read (requires explicit grant)",
+        "允许跨主机读取（仍需显式授权）",
+    ),
+    (
+        "settings.policy_allow_sftp_read",
+        "Allow SFTP read (host roots required)",
+        "允许 SFTP 读取（须配置主机根目录白名单）",
+    ),
+    (
+        "settings.policy_allow_sftp_write",
+        "Allow SFTP write/delete (host roots + GUI confirm)",
+        "允许 SFTP 写/删（须白名单且逐次确认）",
+    ),
+    (
+        "settings.policy_allow_snippet_content",
+        "Allow reading snippet command bodies",
+        "允许读取快捷命令正文",
+    ),
+    // Settings: Command Assistance
+    (
+        "settings.command_assist_subtitle",
+        "Local zero-latency prediction works completely offline. Any online LLM conversion or prefix egress stays disabled until explicitly authorized.",
+        "本地零延迟命令预测完全离线运行。所有联网描述转换或输入前缀外发默认关闭，须显式开启并确认外发范围。",
+    ),
+    (
+        "settings.command_assist_local_predict",
+        "Enable local command prediction",
+        "启用本地命令预测",
+    ),
+    (
+        "settings.command_assist_record_history",
+        "Record successful single-line command history",
+        "记录发送成功的单行命令历史",
+    ),
+    (
+        "settings.command_assist_cross_host_history",
+        "Include cross-host command history",
+        "允许预测包含跨主机历史",
+    ),
+    (
+        "settings.command_assist_nl_local_detect",
+        "Enable local natural-language detection & offline dictionary",
+        "启用本地自然语言识别与离线运维词典",
+    ),
+    (
+        "settings.command_assist_nl_online_convert",
+        "Enable online LLM description-to-command",
+        "启用在线 LLM 描述转命令",
+    ),
+    (
+        "settings.command_assist_prefix_egress",
+        "Allow sending single-line input prefixes to LLM for prediction",
+        "允许外发单行输入前缀以获取 LLM 补全",
+    ),
+    (
+        "settings.command_assist_debounce_ms",
+        "LLM Prediction Debounce (ms)",
+        "LLM 预测防抖延迟（毫秒）",
+    ),
+    (
+        "settings.command_assist_include_context",
+        "Attach redacted terminal context for online conversion",
+        "在线转换时附带脱敏终端上下文",
+    ),
+    (
+        "settings.command_assist_context_lines",
+        "Terminal Context Lines",
+        "附带终端上下文行数",
+    ),
+    (
+        "settings.command_assist_max_history",
+        "Max Saved History Entries",
+        "历史命令最大条数",
+    ),
+    (
+        "settings.command_assist_clear_history",
+        "Clear Command History",
+        "清空命令历史",
+    ),
+    (
+        "settings.command_assist_history_cleared",
+        "Local command history cleared.",
+        "已清空本地命令历史记录。",
     ),
     (
         "settings.section_terminal",
@@ -1795,6 +2321,208 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     ),
     ("conflict.reload", "Reload from Disk", "从磁盘重新加载"),
     ("conflict.merge", "Merge & Save", "合并并保存"),
+    // MCP & AI Tool Approval, Risk Levels & Gate Rejections
+    (
+        "mcp.approval_title",
+        "MCP / AI Action Confirmation",
+        "MCP/AI 操作确认",
+    ),
+    (
+        "mcp.approval_caller_external",
+        "External MCP Client",
+        "外部 MCP 客户端",
+    ),
+    (
+        "mcp.approval_caller_assistant",
+        "Built-in AI Assistant",
+        "内置 AI 助手",
+    ),
+    ("mcp.approval_target", "Target Session", "目标会话"),
+    ("mcp.approval_tool", "Tool", "调用工具"),
+    ("mcp.approval_args", "Arguments", "调用参数"),
+    ("mcp.approval_approve", "Approve & Execute", "批准并执行"),
+    ("mcp.approval_reject", "Reject", "拒绝"),
+    (
+        "mcp.risk_read_only_hint",
+        "Read-Only Hint · Confirmation Required",
+        "只读提示 · 仍需确认",
+    ),
+    (
+        "mcp.risk_standard_unknown",
+        "Standard / Unknown Command · Review Required",
+        "常规/未知命令 · 需审核",
+    ),
+    (
+        "mcp.risk_high",
+        "High-Risk Operation · Verify Carefully",
+        "高危操作 · 谨慎核对",
+    ),
+    (
+        "mcp.sftp_semantics_notice",
+        "Replacement uses direct atomic overwrite if supported by the server, or backup-swap with rollback (the target path may be briefly absent before the second rename).",
+        "原子覆盖或带备份回滚替换（若服务端不支持直连覆盖，将退回为备份后两步替换，第二步前目标路径可能短暂不存在）。",
+    ),
+    (
+        "mcp.reject_read_only_policy",
+        "Blocked by active ReadOnlyOnly policy: write tools are disabled.",
+        "当前策略为仅只读（ReadOnlyOnly），已拒绝执行写工具。",
+    ),
+    (
+        "mcp.reject_password_prompt",
+        "Blocked: terminal is currently at a password or passphrase prompt.",
+        "终端当前处于密码或口令提示状态，已拒绝读写操作。",
+    ),
+    (
+        "mcp.reject_pending_queue",
+        "Blocked: terminal has a pending command authentication queue.",
+        "终端存在待发送的认证命令队列，已拒绝执行写入。",
+    ),
+    (
+        "mcp.reject_ticket_expired",
+        "Approval ticket expired before execution; nothing was written.",
+        "审批票据在执行前已过期，未执行任何写入。",
+    ),
+    (
+        "mcp.reject_ticket_consumed",
+        "Approval ticket was already consumed or cancelled; duplicate execution blocked.",
+        "审批票据已被消费或取消，已阻止重复执行。",
+    ),
+    (
+        "mcp.reject_conn_changed",
+        "Target session closed, reconnected, or workspace changed; approval ticket invalidated.",
+        "目标会话已关闭、重连或工作区已切换，审批票据已作废。",
+    ),
+    (
+        "mcp.reject_scope_denied",
+        "Blocked: requested session, host, or snippet content is outside the authorized read scope.",
+        "所请求的会话、主机或命令正文不在当前授权读取范围内，已拒绝访问。",
+    ),
+    (
+        "mcp.reject_multiline_mcp",
+        "Blocked: MCP send_command rejects multiline or multi-statement inputs.",
+        "已拒绝执行：MCP send_command 禁止多行或多段交互输入。",
+    ),
+    (
+        "mcp.reject_sftp_root_denied",
+        "Blocked: target path is missing from or outside this host's ai_sftp_allowed_roots.",
+        "目标路径未命中该主机配置的允许 SFTP 根目录白名单（ai_sftp_allowed_roots），已拒绝操作。",
+    ),
+    (
+        "mcp.reject_sftp_symlink",
+        "Blocked: symlink escape detected or remote backend cannot verify canonical parent directories (fail-closed).",
+        "检测到符号链接越界或远端 SFTP 无法可靠核验父目录真实路径（fail-closed），已拒绝执行。",
+    ),
+    (
+        "mcp.reject_draining",
+        "MCP server is draining for workspace migration and cannot accept new requests.",
+        "本地 MCP Server 正在等待工作区迁移排空（Draining），暂停接收新请求。",
+    ),
+    (
+        "mcp.outcome_unknown_hint",
+        "Write outcome is unknown (timeout, disconnect, or cancellation after dispatch). Do not retry automatically; verify terminal state manually.",
+        "写入结果未知（指令下发后发生超时、断连或取消）。严禁自动重试，请人工核对终端实际状态。",
+    ),
+    // Command Prediction Popover & NL Description-to-Command
+    (
+        "cmd_assist.popover_title",
+        "Command Suggestions",
+        "命令建议",
+    ),
+    ("cmd_assist.source_history", "History", "历史"),
+    ("cmd_assist.source_cross_host", "Other Host", "跨主机"),
+    ("cmd_assist.source_snippet", "Snippet", "快捷命令"),
+    ("cmd_assist.source_builtin", "Built-in", "内置词典"),
+    ("cmd_assist.source_llm", "LLM", "LLM 补全"),
+    (
+        "cmd_assist.hint_keys",
+        "Tab / → Accept · ↑/↓ Select · Esc Dismiss · Enter Send",
+        "Tab / → 采纳 · ↑/↓ 切换 · Esc 关闭 · Enter 发送",
+    ),
+    ("cmd_assist.convert_btn", "Describe → Cmd", "描述转命令"),
+    (
+        "cmd_assist.convert_action_hint",
+        "Convert description to command (Ctrl+L)",
+        "将自然语言描述转换为命令 (Ctrl+L)",
+    ),
+    (
+        "cmd_assist.converting",
+        "Converting description to command...",
+        "正在将描述转换为命令...",
+    ),
+    ("cmd_assist.offline_badge", "Offline Dict", "离线词典"),
+    ("cmd_assist.online_badge", "Online LLM", "在线 LLM"),
+    ("cmd_assist.candidate_prefix", "Option", "候选"),
+    (
+        "cmd_assist.restore_original",
+        "Restore Description",
+        "还原原描述",
+    ),
+    ("cmd_assist.send_as_is", "Send As Is", "按原样发送"),
+    (
+        "cmd_assist.enable_online_btn",
+        "Enable Online Convert",
+        "启用在线转换",
+    ),
+    (
+        "cmd_assist.offline_no_match",
+        "Offline mode (0 network requests): no local dictionary match found. Send as is, edit, or enable online conversion in Settings.",
+        "当前为纯离线模式（零网络请求），本地词典未找到匹配命令。可选择按原样发送、手动编辑或前往设置启用在线转换。",
+    ),
+    (
+        "cmd_assist.blocked_sensitive",
+        "Online conversion blocked: input contains potential credentials or sensitive flags.",
+        "已拦截在线请求：输入包含疑似凭据或敏感参数。",
+    ),
+    (
+        "cmd_assist.blocked_broadcast",
+        "Command prediction and online conversion are disabled in broadcast mode.",
+        "广播模式下已禁用命令预测与在线描述转换。",
+    ),
+    (
+        "cmd_assist.blocked_password",
+        "Command assistance is disabled while a password prompt or auth queue is active.",
+        "密码输入态或认证队列等待期间已禁用命令辅助。",
+    ),
+    (
+        "cmd_assist.blocked_multiline",
+        "Multiline scripts and # comment blocks are kept untouched without online conversion.",
+        "多行脚本与 # 注释块不会触发在线描述转换。",
+    ),
+    (
+        "cmd_assist.high_risk_warning",
+        "High-risk command detected — review carefully before pressing Enter.",
+        "检测到高危命令 — 按 Enter 执行前请务必仔细核对。",
+    ),
+    (
+        "cmd_assist.egress_confirm_title",
+        "Authorize Online Command Assistance",
+        "确认开启在线命令辅助外发",
+    ),
+    (
+        "cmd_assist.egress_confirm_desc",
+        "Confirm sending your single-line description (or prefix when enabled) to the configured LLM endpoint. Password prompts, broadcast mode, multiline scripts, and sensitive flags are always blocked locally.",
+        "确认将单行命令描述（及可选输入前缀）发送至已配置的 LLM 端点。密码态、广播模式、多行脚本与敏感参数始终在本地前置拦截。",
+    ),
+    (
+        "cmd_assist.egress_confirm_context_on",
+        "Redacted terminal context: Enabled",
+        "附带脱敏终端上下文：已开启",
+    ),
+    (
+        "cmd_assist.egress_confirm_context_off",
+        "Redacted terminal context: Disabled",
+        "附带脱敏终端上下文：未开启",
+    ),
+    (
+        "cmd_assist.egress_confirm_approve",
+        "Confirm & Enable",
+        "确认并启用",
+    ),
+    (
+        "cmd_assist.stale_discarded",
+        "Discarded outdated suggestion after input or session changed.",
+        "输入或会话已变化，已丢弃过时建议结果。",
+    ),
 ];
 
 pub fn try_tr(lang: Lang, key: &str) -> Option<&'static str> {
@@ -1860,10 +2588,24 @@ pub fn audit_action_label<'a>(lang: Lang, action: &'a str) -> Cow<'a, str> {
         "workspace.merge" => "合并工作区",
         "workspace.migrate_dir" => "迁移数据目录",
         "settings.save" => "保存设置",
-        "ai.cli_select" => "切换 AI CLI",
         "ai.request" => "发起 AI 请求",
         "ai.start" => "启动 AI 分析",
         "ai.finish" => "完成 AI 分析",
+        "ai.egress_grant" => "AI 外发授权",
+        "mcp.tool_call" => "MCP 工具调用",
+        "mcp.resource_read" => "MCP 资源读取",
+        "mcp.approval" => "MCP 操作审批",
+        "mcp.server_start" => "启动本地 MCP Server",
+        "mcp.server_stop" => "停止本地 MCP Server",
+        "mcp.rotate_token" => "轮换 MCP Token",
+        "mcp.draining" => "MCP 迁移排空",
+        "mcp.client_import" => "导入外部 MCP 配置",
+        "mcp.client_launch" => "启动外部 MCP 进程",
+        "mcp.client_tool_grant" => "授权外部 MCP 工具",
+        "mcp.client_tool_revoke" => "撤销外部 MCP 授权",
+        "cmd_assist.nl_convert" => "命令描述转换",
+        "cmd_assist.egress_confirm" => "确认命令辅助外发",
+        "cmd_assist.history_clear" => "清空命令历史",
         _ => return Cow::Borrowed(action),
     };
     Cow::Borrowed(label)
@@ -1892,6 +2634,14 @@ pub fn audit_outcome_label<'a>(lang: Lang, outcome: &'a str) -> Cow<'a, str> {
         "switched" => "已切换",
         "trusted" => "已信任",
         "rejected" => "已拒绝",
+        "approved" => "已批准",
+        "granted" => "已授权",
+        "revoked" => "已撤销",
+        "blocked" => "已拦截",
+        "dispatched" => "已下发",
+        "outcome_unknown" => "结果未知",
+        "expired" => "已过期",
+        "consumed" => "已消费",
         "failed or cancelled" => "失败或已取消",
         "process started; authentication pending" => "进程已启动；等待认证",
         "process started; readiness unverified" => "进程已启动；监听状态未验证",
@@ -1945,6 +2695,56 @@ pub fn localize_validation_error<'a>(lang: Lang, msg: &'a str) -> Cow<'a, str> {
         "Name and SSH host are required" => "请输入隧道名称并选择关联的 SSH 主机",
         "Bind port must be between 1 and 65535" => "本地绑定端口必须为 1 到 65535 之间的数字",
         "Target port must be between 1 and 65535" => "目标端口必须为 1 到 65535 之间的数字",
+        "Allowed SFTP root must be a POSIX absolute path without '..', '\\', or control characters." => {
+            "允许的 SFTP 根目录必须是 POSIX 绝对路径，且不能包含 '..'、'\\' 或控制字符。"
+        }
+        "Endpoint URL cannot contain control characters" => "端点 URL 不能包含控制字符",
+        "Enter a valid http:// or https:// endpoint URL" => {
+            "请输入有效的 http:// 或 https:// 端点 URL"
+        }
+        "Endpoint URL must start with http:// or https://" => {
+            "端点 URL 必须以 http:// 或 https:// 开头"
+        }
+        "Endpoint URL scheme must be http or https" => "端点 URL 协议仅支持 http 或 https",
+        "Endpoint URL must include a host" => "端点 URL 必须包含主机地址",
+        "Endpoint URL must not contain userinfo (@)" => "端点 URL 不得包含用户信息 (@)",
+        "Endpoint URL path cannot contain '.' or '..' segments" => {
+            "端点 URL 路径不能包含 '.' 或 '..' 路径段"
+        }
+        "Invalid IPv6 host in endpoint URL" => "端点 URL 中的 IPv6 主机格式无效",
+        "Invalid authority suffix after IPv6 host" => "端点 URL 中 IPv6 主机后的端口格式无效",
+        "Invalid host brackets in endpoint URL" => "端点 URL 中的主机括号格式无效",
+        "Invalid hostname or IP address in endpoint URL" => "端点 URL 中的主机名或 IP 地址无效",
+        "Endpoint port must be between 1 and 65535" => "端点端口必须为 1 到 65535 之间的数字",
+        "LLM model name cannot contain control characters" => "LLM 模型名称不能包含控制字符",
+        "LLM timeout must be between 5 and 300 seconds" => "LLM 请求超时时间必须在 5 到 300 秒之间",
+        "Max tool rounds must be between 1 and 20" => "单轮最大工具调用轮次必须在 1 到 20 之间",
+        "Max tools per round must be between 1 and 10" => "单轮最多调用工具数必须在 1 到 10 之间",
+        "Max total tool calls must be between 1 and 50" => {
+            "单轮对话最大累计工具调用次数必须在 1 到 50 之间"
+        }
+        "Max tool result bytes must be between 1 and 8388608" => {
+            "工具返回累计字节上限必须在 1 到 8388608 之间"
+        }
+        "Max turn duration must be between 1 and 3600 seconds" => {
+            "单轮对话总耗时上限必须在 1 到 3600 秒之间"
+        }
+        "MCP server port must be between 1 and 65535" => {
+            "MCP Server 端口必须为 1 到 65535 之间的数字"
+        }
+        "Max terminal lines must be between 1 and 1000" => "最大终端读取行数必须在 1 到 1000 之间",
+        "Max SFTP bytes must be between 1 and 4194304" => {
+            "最大 SFTP 读取字节数必须在 1 到 4194304 之间"
+        }
+        "LLM prediction debounce must be between 250 and 2000 ms" => {
+            "LLM 预测防抖延迟必须在 250 到 2000 毫秒之间"
+        }
+        "NL terminal context lines must be between 5 and 60" => {
+            "自然语言转换附带终端上下文行数必须在 5 到 60 之间"
+        }
+        "Max history entries must be between 1 and 50000" => {
+            "最大历史记录条数必须在 1 到 50000 之间"
+        }
         _ => return Cow::Borrowed(msg),
     };
     Cow::Borrowed(localized)
@@ -2005,6 +2805,8 @@ mod tests {
             "updater.",
             "confirm.",
             "conflict.",
+            "mcp.",
+            "cmd_assist.",
         ] {
             assert!(
                 seen.iter().any(|k| k.starts_with(prefix)),
@@ -2020,10 +2822,145 @@ mod tests {
         assert_eq!(display_group_name(Lang::Zh, "Personal"), "默认分组");
         assert_eq!(display_group_name(Lang::Zh, "Ops"), "Ops");
         assert_eq!(audit_action_label(Lang::Zh, "session.open"), "会话打开");
+        assert_eq!(
+            audit_action_label(Lang::Zh, "mcp.tool_call"),
+            "MCP 工具调用"
+        );
+        assert_eq!(
+            audit_action_label(Lang::Zh, "mcp.rotate_token"),
+            "轮换 MCP Token"
+        );
+        assert_eq!(
+            audit_action_label(Lang::Zh, "ai.egress_grant"),
+            "AI 外发授权"
+        );
+        assert_eq!(
+            audit_action_label(Lang::Zh, "mcp.client_import"),
+            "导入外部 MCP 配置"
+        );
+        assert_eq!(
+            audit_action_label(Lang::Zh, "mcp.client_launch"),
+            "启动外部 MCP 进程"
+        );
+        assert_eq!(
+            audit_action_label(Lang::Zh, "cmd_assist.nl_convert"),
+            "命令描述转换"
+        );
         assert_eq!(audit_outcome_label(Lang::Zh, "completed"), "已完成");
+        assert_eq!(audit_outcome_label(Lang::Zh, "granted"), "已授权");
+        assert_eq!(audit_outcome_label(Lang::Zh, "revoked"), "已撤销");
+        assert_eq!(audit_outcome_label(Lang::Zh, "dispatched"), "已下发");
+        assert_eq!(audit_outcome_label(Lang::Zh, "outcome_unknown"), "结果未知");
+        assert_eq!(audit_outcome_label(Lang::Zh, "expired"), "已过期");
+        assert_eq!(audit_outcome_label(Lang::Zh, "consumed"), "已消费");
         assert_eq!(
             localize_validation_error(Lang::Zh, "Host name is required"),
             "请输入主机名称"
         );
+        assert_eq!(
+            localize_validation_error(Lang::Zh, "Endpoint port must be between 1 and 65535"),
+            "端点端口必须为 1 到 65535 之间的数字"
+        );
+    }
+
+    #[test]
+    fn legacy_ai_cli_keys_are_removed_and_m1_keys_are_present() {
+        for removed in [
+            "ai.cli_selector",
+            "ai.cli_auto",
+            "ai.cli_custom",
+            "ai.cli_executable",
+            "ai.cli_executable_placeholder",
+            "ai.detected_clis",
+            "ai.no_cli_found",
+            "ai.check_cli",
+            "ai.checking_cli",
+            "ai.active_cli_prefix",
+            "ai.selected_cli_prefix",
+            "ai.cli_available",
+            "ai.cli_unavailable",
+            "ai.isolation_verified",
+            "ai.isolation_unisolated",
+            "ai.allow_unisolated_label",
+            "ai.allow_unisolated_desc",
+            "ai.unisolated_blocked_hint",
+        ] {
+            assert_eq!(
+                try_tr(Lang::En, removed),
+                None,
+                "legacy key should be removed: {removed}"
+            );
+            assert_eq!(
+                try_tr(Lang::Zh, removed),
+                None,
+                "legacy key should be removed: {removed}"
+            );
+        }
+
+        for required in [
+            "nav.assistant",
+            "ai.title",
+            "ai.send",
+            "ai.stop",
+            "ai.clear",
+            "ai.attach_terminal",
+            "ai.redact_notice",
+            "ai.reviewed_cmd_label",
+            "ai.reviewed_cmd_placeholder",
+            "ai.reviewed_cmd_hint",
+            "ai.mode_badge",
+            "ai.not_configured",
+            "settings.section_mcp_ai",
+            "mcp.approval_title",
+            "mcp.approval_caller_external",
+            "mcp.approval_caller_assistant",
+            "mcp.risk_read_only_hint",
+            "mcp.risk_standard_unknown",
+            "mcp.risk_high",
+            "mcp.sftp_semantics_notice",
+            "mcp.reject_read_only_policy",
+            "mcp.reject_password_prompt",
+            "mcp.reject_pending_queue",
+            "mcp.reject_ticket_expired",
+            "mcp.reject_ticket_consumed",
+            "mcp.reject_conn_changed",
+            "mcp.reject_scope_denied",
+            "mcp.reject_multiline_mcp",
+            "mcp.reject_sftp_root_denied",
+            "mcp.reject_sftp_symlink",
+            "mcp.reject_draining",
+            "mcp.outcome_unknown_hint",
+            "host.sftp_roots_label",
+            "host.sftp_roots_hint",
+            "settings.llm_base_url",
+            "settings.llm_scope_mismatch",
+            "settings.llm_plaintext_http_warning",
+            "settings.mcp_server_enable",
+            "settings.mcp_server_rotate_token",
+            "settings.mcp_client_import_json",
+            "settings.mcp_client_launch_confirm_title",
+            "settings.policy_isolation_notice",
+            "settings.command_assist_nl_online_convert",
+            "ai.chat_fill_command",
+            "ai.egress_confirm_title",
+            "ai.egress_heuristic_warning",
+            "ai.tool_card_grant_tool",
+            "cmd_assist.popover_title",
+            "cmd_assist.convert_btn",
+            "cmd_assist.restore_original",
+            "cmd_assist.send_as_is",
+            "cmd_assist.egress_confirm_title",
+            "cmd_assist.blocked_sensitive",
+            "cmd_assist.blocked_broadcast",
+        ] {
+            assert!(
+                try_tr(Lang::En, required).is_some(),
+                "missing EN key: {required}"
+            );
+            assert!(
+                try_tr(Lang::Zh, required).is_some(),
+                "missing ZH key: {required}"
+            );
+        }
     }
 }

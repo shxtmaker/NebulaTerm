@@ -17,7 +17,7 @@ thiserror = "2"
 core-model = { path = "crates/core" }
 workspace-store = { path = "crates/store" }
 ssh-transport = { path = "crates/transport" }
-qoder-ai = { path = "crates/ai" }
+nebulaterm-ai = { path = "crates/ai" }
 proc-tree = { path = "crates/proc-tree" }
 
 [profile.dev]

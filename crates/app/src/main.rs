@@ -1,12 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assistant;
+mod command_assist;
 mod exit_guard;
 mod files;
 mod hosts;
 mod icons;
 mod library;
+mod mcp_bridge;
 mod migration;
+mod settings_mcp;
 mod shell;
 mod terminal;
 mod theme;
@@ -20,6 +23,7 @@ use gpui_component::Root;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use tray::{TrayCommand, TrayController};
 use workspace_store::Store;
 
@@ -40,6 +44,7 @@ struct AppShellState {
     exit_guard: exit_guard::ExitCoordinator,
     pending_update_installer: Option<updater::VerifiedDownload>,
     migration: migration::MigrationCoordinator,
+    mcp_host: mcp_bridge::McpRuntimeHost,
 }
 
 /// 可参与跨窗口数据目录迁移协调的窗口实体接口（用于生产 `Workspace` 与无头 GPUI 测试共用同一套无重入调度）。
@@ -182,6 +187,57 @@ impl AppShellController {
         self.inner.borrow().migration.is_locked()
     }
 
+    pub fn mcp_in_flight_requests(&self) -> usize {
+        self.inner.borrow().mcp_host.in_flight_requests()
+    }
+
+    pub fn mcp_is_draining(&self) -> bool {
+        self.inner.borrow().mcp_host.is_draining()
+    }
+
+    pub fn mcp_server_status(&self) -> (bool, Option<String>, Option<String>) {
+        let state = self.inner.borrow();
+        (
+            state.mcp_host.is_running(),
+            state.mcp_host.bound_url().map(str::to_string),
+            state.mcp_host.last_error().map(str::to_string),
+        )
+    }
+
+    pub fn mcp_ensure_bearer_token(
+        &self,
+        store: &Store,
+    ) -> anyhow::Result<zeroize::Zeroizing<String>> {
+        self.inner.borrow().mcp_host.ensure_bearer_token(store)
+    }
+
+    pub fn reconcile_mcp_settings(
+        &self,
+        store: &Store,
+        settings: &core_model::McpServerSettings,
+        builtin: core_model::BuiltinAssistantPolicy,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .borrow_mut()
+            .mcp_host
+            .reconcile_settings(store, settings, builtin)
+    }
+
+    pub fn rotate_mcp_bearer_token(
+        &self,
+        store: &Store,
+    ) -> anyhow::Result<zeroize::Zeroizing<String>> {
+        self.inner.borrow_mut().mcp_host.rotate_bearer_token(store)
+    }
+
+    pub fn sync_mcp_workspace_data(&self, data: &core_model::WorkspaceData) {
+        self.inner
+            .borrow()
+            .mcp_host
+            .backend()
+            .sync_workspace_data(data);
+    }
+
     /// 在顶层 `App` 上下文（无任何 `Workspace` 活跃借用）检查跨窗口活跃状态并向发起窗口弹出迁移确认。
     pub fn request_data_dir_migration_from(
         &self,
@@ -189,7 +245,7 @@ impl AppShellController {
         target_dir: PathBuf,
         cx: &mut App,
     ) {
-        let (coordinator, workspaces) = {
+        let (coordinator, workspaces, mcp_in_flight) = {
             let state = self.inner.borrow();
             (
                 state.migration.clone(),
@@ -198,8 +254,23 @@ impl AppShellController {
                     .iter()
                     .map(|w| w.workspace.clone())
                     .collect::<Vec<_>>(),
+                state.mcp_host.in_flight_requests(),
             )
         };
+        if mcp_in_flight > 0 {
+            if let Some(target_ws) = workspaces
+                .iter()
+                .find(|ws| ws.entity_id() == source_ws)
+                .cloned()
+            {
+                let mut activity = collect_migration_activity_for(&workspaces, cx);
+                activity.total_mcp_requests = activity.total_mcp_requests.max(mcp_in_flight);
+                let _ = target_ws.update(cx, |ws, cx| {
+                    ws.apply_migration_request(target_dir, activity, cx);
+                });
+            }
+            return;
+        }
         request_migration_for(&coordinator, &workspaces, source_ws, target_dir, cx);
     }
 
@@ -211,8 +282,10 @@ impl AppShellController {
         target_dir: PathBuf,
         cx: &mut App,
     ) {
-        let (coordinator, workspaces) = {
+        // 先令本地 MCP Server 进入 Draining 阻断新请求，再核验在途 MCP 请求是否已归零。
+        let (coordinator, workspaces, mcp_in_flight) = {
             let state = self.inner.borrow();
+            state.mcp_host.set_draining(true);
             (
                 state.migration.clone(),
                 state
@@ -220,8 +293,27 @@ impl AppShellController {
                     .iter()
                     .map(|w| w.workspace.clone())
                     .collect::<Vec<_>>(),
+                state.mcp_host.in_flight_requests(),
             )
         };
+        if mcp_in_flight > 0 {
+            self.inner.borrow().mcp_host.set_draining(false);
+            if let Some(target_ws) = workspaces
+                .iter()
+                .find(|ws| ws.entity_id() == source_ws)
+                .cloned()
+            {
+                let _ = target_ws.update(cx, |ws, cx| {
+                    let lang = ws.migration_lang();
+                    let report = migration::MigrationActivityReport {
+                        total_mcp_requests: mcp_in_flight,
+                        ..Default::default()
+                    };
+                    ws.notify_migration_begin_error(report.format_blocker_message(lang), cx);
+                });
+            }
+            return;
+        }
         if let Some((target_ws, guard)) =
             try_begin_migration_for(&coordinator, &workspaces, source_ws, cx)
         {
@@ -235,10 +327,12 @@ impl AppShellController {
                     cx,
                 );
             });
+        } else {
+            self.inner.borrow().mcp_host.set_draining(false);
         }
     }
 
-    /// 结束跨窗口迁移：若切换目录则通知其余窗口热切换，并释放写锁与恢复可写状态。
+    /// 结束跨窗口迁移：若切换目录则通知其余窗口热切换，并释放写锁、恢复可写与 MCP 接单状态。
     pub fn finish_migration(
         &self,
         guard: migration::MigrationWriteGuard,
@@ -248,6 +342,7 @@ impl AppShellController {
         if let Some((new_dir, source_handle)) = switched_dir {
             self.update_data_dir(new_dir, source_handle, cx);
         }
+        self.inner.borrow().mcp_host.set_draining(false);
         let workspaces: Vec<_> = self
             .inner
             .borrow()
@@ -258,7 +353,7 @@ impl AppShellController {
         finish_migration_unlock_for(&workspaces, guard, cx);
     }
 
-    /// 切换数据存储目录后，同步更新壳层状态与其他已打开窗口的数据目录与存储句柄。
+    /// 切换数据存储目录后，同步更新壳层状态、MCP 宿主工作区目录与其他已打开窗口的数据目录与存储句柄。
     pub fn update_data_dir(&self, new_dir: PathBuf, source_handle: AnyWindowHandle, cx: &mut App) {
         let other_windows: Vec<(AnyWindowHandle, WeakEntity<shell::Workspace>)> = {
             let mut state = self.inner.borrow_mut();
@@ -270,6 +365,24 @@ impl AppShellController {
                 .map(|w| (w.handle, w.workspace.clone()))
                 .collect()
         };
+        if let Ok(store) = Store::open(new_dir.join("workspace.db"))
+            && let Ok(loaded) = store.load()
+        {
+            let mut state = self.inner.borrow_mut();
+            state.mcp_host.backend().sync_workspace_data(&loaded);
+            if let Err(err) = state.mcp_host.update_workspace_dir(
+                new_dir.clone(),
+                &store,
+                &loaded.preferences.mcp_server,
+                loaded.preferences.builtin_assistant_policy.clone(),
+            ) {
+                eprintln!("Warning: failed updating local MCP server after migration: {err:#}");
+            }
+        } else {
+            let state = self.inner.borrow();
+            state.mcp_host.backend().set_workspace_dir(new_dir.clone());
+            state.mcp_host.gateway().on_workspace_dir_changed();
+        }
         for (handle, ws) in other_windows {
             let dir_for_win = new_dir.clone();
             let ws_for_win = ws.clone();
@@ -788,6 +901,7 @@ impl AppShellController {
                 ws.shutdown_cleanup(cx);
             });
         }
+        self.inner.borrow_mut().mcp_host.shutdown();
         if let Some(tray) = tray {
             tray.shutdown();
         }
@@ -813,12 +927,21 @@ pub fn window_hwnd(window: &Window) -> Option<isize> {
 }
 
 fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> anyhow::Result<()> {
-    let (data_dir, window_index) = {
-        let state = shared.borrow();
-        (state.data_dir.clone(), state.windows.len())
+    let (data_dir, window_index, window_id, mcp_backend, mcp_gateway) = {
+        let mut state = shared.borrow_mut();
+        let id = state.next_window_id;
+        state.next_window_id = state.next_window_id.saturating_add(1);
+        (
+            state.data_dir.clone(),
+            state.windows.len(),
+            id,
+            Arc::clone(state.mcp_host.backend()),
+            Arc::clone(state.mcp_host.gateway()),
+        )
     };
     let store = Store::open(data_dir.join("workspace.db"))?;
     let data = store.load()?;
+    mcp_backend.sync_workspace_data(&data);
 
     theme::apply_theme(data.preferences.theme_mode, None, cx);
     let has_wallpaper = data
@@ -845,7 +968,9 @@ fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> a
     let shared_for_close = Rc::clone(shared);
 
     let window_lang = Lang::from_code(&data.preferences.language);
-    let window_handle = cx.open_window(
+    let mcp_backend_for_win = Arc::clone(&mcp_backend);
+    let mcp_gateway_for_win = Arc::clone(&mcp_gateway);
+    let window_handle = match cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(960.), px(640.))),
@@ -861,7 +986,11 @@ fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> a
                 hwnd_for_close.set(Some(hwnd));
             }
             theme::apply_theme(data.preferences.theme_mode, Some(window), cx);
-            let view = cx.new(|cx| shell::Workspace::new(store, data, data_dir, window, cx));
+            let view = cx.new(|cx| {
+                let mut ws = shell::Workspace::new(store, data, data_dir, window, cx);
+                ws.attach_mcp_runtime(window_id, mcp_backend_for_win, mcp_gateway_for_win);
+                ws
+            });
             let weak_ws = view.downgrade();
             *workspace_for_init.borrow_mut() = Some(weak_ws.clone());
 
@@ -878,7 +1007,13 @@ fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> a
 
             cx.new(|cx| Root::new(view, window, cx))
         },
-    )?;
+    ) {
+        Ok(handle) => handle,
+        Err(err) => {
+            mcp_backend.unregister_window(window_id);
+            return Err(err);
+        }
+    };
 
     let after_hwnds = tray::snapshot_visible_thread_windows();
     let captured_hwnd = hwnd_cell
@@ -892,15 +1027,15 @@ fn open_workspace_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) -> a
 
     if let Some(workspace) = workspace_cell.borrow_mut().take() {
         let mut state = shared.borrow_mut();
-        let id = state.next_window_id;
-        state.next_window_id = state.next_window_id.saturating_add(1);
         state.windows.push(ManagedWindow {
-            id,
+            id: window_id,
             handle: window_handle.into(),
             hwnd: captured_hwnd,
             workspace,
             hidden: false,
         });
+    } else {
+        mcp_backend.unregister_window(window_id);
     }
 
     Ok(())
@@ -945,6 +1080,9 @@ fn restore_or_open_window(shared: &Rc<RefCell<AppShellState>>, cx: &mut App) {
 }
 
 fn main() {
+    if let Some(code) = nebulaterm_ai::mcp::stdio_bridge::maybe_run_from_env() {
+        std::process::exit(code);
+    }
     if let Some(code) = ssh_transport::jump_proxy::maybe_run_from_env() {
         std::process::exit(code);
     }
@@ -1202,6 +1340,19 @@ fn run() -> anyhow::Result<()> {
     let data_dir = resolve_and_migrate_data_dir()?;
     let store = Store::open(data_dir.join("workspace.db"))?;
     let initial_data = store.load()?;
+    let mut mcp_host = mcp_bridge::McpRuntimeHost::new(
+        data_dir.clone(),
+        &initial_data.preferences.mcp_server,
+        initial_data.preferences.builtin_assistant_policy.clone(),
+    );
+    mcp_host.backend().sync_workspace_data(&initial_data);
+    if let Err(err) = mcp_host.reconcile_settings(
+        &store,
+        &initial_data.preferences.mcp_server,
+        initial_data.preferences.builtin_assistant_policy.clone(),
+    ) {
+        eprintln!("Warning: failed starting local MCP server on startup: {err:#}");
+    }
     drop(store);
 
     let initial_lang = Lang::from_code(&initial_data.preferences.language);
@@ -1216,6 +1367,7 @@ fn run() -> anyhow::Result<()> {
         exit_guard: exit_guard::ExitCoordinator::default(),
         pending_update_installer: None,
         migration: migration::MigrationCoordinator::default(),
+        mcp_host,
     }));
 
     Application::new()
@@ -1253,6 +1405,7 @@ fn run() -> anyhow::Result<()> {
                     .clear_exit_prompts(cx);
                 }
                 if should_quit {
+                    shared_closed.borrow_mut().mcp_host.shutdown();
                     if let Some(tray) = &shared_closed.borrow().tray {
                         tray.shutdown();
                     }
@@ -1325,7 +1478,7 @@ mod tests {
         let target = base.join("NebulaTerm");
 
         std::fs::create_dir_all(legacy.join("ai")).unwrap();
-        std::fs::create_dir_all(legacy.join("tools").join("qoder")).unwrap();
+        std::fs::create_dir_all(legacy.join("tools").join("legacy")).unwrap();
         std::fs::write(legacy.join("workspace.db"), b"legacy-sqlite-data").unwrap();
         std::fs::write(
             legacy.join("known_hosts"),
@@ -1333,7 +1486,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(legacy.join("ai").join("history.json"), b"{\"ok\":true}").unwrap();
-        std::fs::write(legacy.join("tools").join("qoder").join("flag.txt"), b"v1").unwrap();
+        std::fs::write(legacy.join("tools").join("legacy").join("flag.txt"), b"v1").unwrap();
 
         // 首次启动：目标目录尚无 workspace.db，应自动无损迁移并保留旧目录。
         let migrated = migrate_legacy_data_dir_if_needed(&legacy, &target).unwrap();
@@ -1351,7 +1504,7 @@ mod tests {
             b"{\"ok\":true}"
         );
         assert_eq!(
-            std::fs::read(target.join("tools").join("qoder").join("flag.txt")).unwrap(),
+            std::fs::read(target.join("tools").join("legacy").join("flag.txt")).unwrap(),
             b"v1"
         );
         assert!(
@@ -1799,12 +1952,12 @@ mod tests {
 
         std::fs::create_dir_all(legacy.join("ai")).unwrap();
         std::fs::create_dir_all(legacy.join("logs")).unwrap();
-        std::fs::create_dir_all(legacy.join("tools").join("qoder")).unwrap();
+        std::fs::create_dir_all(legacy.join("tools").join("legacy")).unwrap();
         std::fs::write(legacy.join("workspace.db"), b"legacy-db-bytes").unwrap();
         std::fs::write(legacy.join("known_hosts"), b"host ssh-ed25519 AAAA\n").unwrap();
         std::fs::write(legacy.join("ai").join("history.json"), b"[1,2,3]").unwrap();
         std::fs::write(legacy.join("logs").join("s1.log"), b"log-1").unwrap();
-        std::fs::write(legacy.join("tools").join("qoder").join("bin.txt"), b"ok").unwrap();
+        std::fs::write(legacy.join("tools").join("legacy").join("bin.txt"), b"ok").unwrap();
 
         // 模拟上次旧版启动迁移中途中断：目标已有未完成标记与半残 workspace.db/logs，漏掉了 ai 与 tools
         std::fs::create_dir_all(target.join("logs")).unwrap();
@@ -1846,7 +1999,7 @@ mod tests {
             b"log-1"
         );
         assert_eq!(
-            std::fs::read(target.join("tools").join("qoder").join("bin.txt")).unwrap(),
+            std::fs::read(target.join("tools").join("legacy").join("bin.txt")).unwrap(),
             b"ok"
         );
         assert!(

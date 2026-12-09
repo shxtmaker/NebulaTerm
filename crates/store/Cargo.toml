@@ -12,6 +12,7 @@ rusqlite = { version = "0.38", features = ["bundled"] }
 serde_json.workspace = true
 thiserror.workspace = true
 core-model.workspace = true
+nebulaterm-ai.workspace = true
 zeroize = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

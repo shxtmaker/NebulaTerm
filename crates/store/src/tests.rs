@@ -1,5 +1,9 @@
 use super::*;
-use core_model::{ForwardKind, Host, KeyReference, PortForward, Preferences, Snippet, new_id};
+use core_model::{
+    CommandAssistSettings, CredentialEndpointScope, ExternalMcpServerPolicy, ForwardKind, Host,
+    KeyReference, LlmConfig, McpClientServerConfig, McpClientTransport, McpServerSettings,
+    PortForward, Preferences, Snippet, new_id,
+};
 use std::{fs, path::PathBuf};
 
 struct TestDatabase(PathBuf);
@@ -13,6 +17,38 @@ impl TestDatabase {
 impl Drop for TestDatabase {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+        if let (Some(parent), Some(file_name)) = (
+            self.0.parent(),
+            self.0.file_name().and_then(|name| name.to_str()),
+        ) {
+            let prefix = format!("{file_name}.v");
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str()
+                        && name.starts_with(&prefix)
+                        && name.contains(".pre-v6.bak")
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self> {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_id()));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -56,8 +92,12 @@ fn workspace() -> WorkspaceData {
         preferences: Preferences {
             terminal_font_size: 16.5,
             terminal_scrollback: 25_000,
-            qoder_executable: "tools/qoder cli.exe".into(),
             language: "zh-CN".into(),
+            llm: LlmConfig {
+                base_url: "https://api.openai.com/v1".into(),
+                model: "gpt-4o-mini".into(),
+                ..LlmConfig::default()
+            },
             ..Preferences::default()
         },
     }
@@ -83,6 +123,26 @@ fn fresh_store_has_defaults_and_versioned_schema() -> Result<()> {
         .connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))?;
     assert_eq!(version, SCHEMA_VERSION);
+    for table in [
+        "workspace",
+        "audit_events",
+        "host_credentials",
+        "secret_entries",
+        "command_history",
+    ] {
+        let exists: i64 = store.connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )?;
+        assert_eq!(exists, 1, "missing table {table}");
+    }
+    let idx_exists: i64 = store.connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = 'idx_command_history_scope_recent'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(idx_exists, 1);
     Ok(())
 }
 
@@ -259,7 +319,13 @@ fn missing_workspace_row_is_not_recreated() -> Result<()> {
 
 #[test]
 fn missing_versioned_tables_are_not_repaired_silently() -> Result<()> {
-    for table in ["workspace", "audit_events", "host_credentials"] {
+    for table in [
+        "workspace",
+        "audit_events",
+        "host_credentials",
+        "secret_entries",
+        "command_history",
+    ] {
         let file = TestDatabase::new();
         {
             let store = Store::open(&file.0)?;
@@ -1266,14 +1332,50 @@ fn non_finite_wallpaper_opacity_and_new_preferences_merge_are_handled() -> Resul
     invalid.preferences.wallpaper.opacity = f32::NAN;
     assert!(store.save(&invalid).is_err());
 
-    let base = WorkspaceData::default();
+    let mcp_a = McpClientServerConfig {
+        id: "mcp-a".into(),
+        name: "Alpha MCP".into(),
+        command: "npx".into(),
+        args: vec!["-y".into(), "server-a".into()],
+        ..McpClientServerConfig::default()
+    };
+    let mcp_b = McpClientServerConfig {
+        id: "mcp-b".into(),
+        name: "Beta MCP".into(),
+        transport: McpClientTransport::StreamableHttp,
+        url: "https://mcp.example.com/mcp".into(),
+        ..McpClientServerConfig::default()
+    };
+
+    let mut base = WorkspaceData::default();
+    base.preferences.mcp_clients.push(mcp_a.clone());
+
     let mut local = base.clone();
     local.preferences.theme_mode = core_model::ThemePreference::Light;
     local.preferences.auto_record_logs = true;
+    local.preferences.llm.model = "gpt-4o-mini".into();
+    local
+        .preferences
+        .builtin_assistant_policy
+        .allow_cross_host_read = true;
+    local.preferences.mcp_clients[0].name = "Alpha Edited Locally".into();
 
     let mut remote = base.clone();
-    remote.preferences.ai_cli_id = "claude".into();
     remote.preferences.tray_keep_alive = false;
+    remote.preferences.mcp_server = McpServerSettings {
+        enabled: true,
+        port: 39000,
+        external_policy: ExternalMcpServerPolicy {
+            allow_cross_session_read: true,
+            ..ExternalMcpServerPolicy::default()
+        },
+        ..McpServerSettings::default()
+    };
+    remote.preferences.command_assist = CommandAssistSettings {
+        max_history_entries: 3500,
+        ..CommandAssistSettings::default()
+    };
+    remote.preferences.mcp_clients.push(mcp_b.clone());
 
     let merged = merge_workspace(&base, &local, &remote)?;
     assert_eq!(
@@ -1281,12 +1383,35 @@ fn non_finite_wallpaper_opacity_and_new_preferences_merge_are_handled() -> Resul
         core_model::ThemePreference::Light
     );
     assert!(merged.preferences.auto_record_logs);
-    assert_eq!(merged.preferences.ai_cli_id, "claude");
+    assert_eq!(merged.preferences.llm.model, "gpt-4o-mini");
+    assert!(
+        merged
+            .preferences
+            .builtin_assistant_policy
+            .allow_cross_host_read
+    );
     assert!(!merged.preferences.tray_keep_alive);
+    assert!(merged.preferences.mcp_server.enabled);
+    assert_eq!(merged.preferences.mcp_server.port, 39000);
+    assert_eq!(merged.preferences.command_assist.max_history_entries, 3500);
+    assert_eq!(merged.preferences.mcp_clients.len(), 2);
+    assert_eq!(
+        merged.preferences.mcp_clients[0].name,
+        "Alpha Edited Locally"
+    );
+    assert_eq!(merged.preferences.mcp_clients[1].id, "mcp-b");
 
     let mut conflict_remote = base.clone();
     conflict_remote.preferences.theme_mode = core_model::ThemePreference::System;
     assert!(merge_workspace(&base, &local, &conflict_remote).is_err());
+
+    let mut conflict_llm = base.clone();
+    conflict_llm.preferences.llm.model = "deepseek-chat".into();
+    assert!(merge_workspace(&base, &local, &conflict_llm).is_err());
+
+    let mut conflict_mcp = base.clone();
+    conflict_mcp.preferences.mcp_clients[0].name = "Alpha Edited Remotely".into();
+    assert!(merge_workspace(&base, &local, &conflict_mcp).is_err());
     Ok(())
 }
 
@@ -1376,98 +1501,696 @@ fn v3_migration_updates_legacy_update_repo_url_to_github_and_preserves_custom_ur
     Ok(())
 }
 
-#[test]
-fn v4_migration_clears_legacy_default_qoder_cli_and_preserves_custom_cli() -> Result<()> {
-    // 1. 旧版自动检测模式下默认的 `qodercli` 路径应清空为空。
-    let legacy_file = TestDatabase::new();
-    {
-        let conn = Connection::open(&legacy_file.0)?;
-        let mut legacy_ws = WorkspaceData::default();
-        legacy_ws.preferences.ai_cli_id = "auto".into();
-        legacy_ws.preferences.ai_cli_executable = "qodercli".into();
-        legacy_ws.preferences.qoder_executable = "qodercli".into();
-        conn.execute_batch(
-            "CREATE TABLE workspace (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                revision INTEGER NOT NULL DEFAULT 1,
-                data TEXT NOT NULL
-            );
-            CREATE TABLE audit_events (
-                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-                id TEXT NOT NULL UNIQUE,
-                timestamp TEXT NOT NULL,
-                host_id TEXT,
-                action TEXT NOT NULL,
-                detail TEXT NOT NULL,
-                outcome TEXT NOT NULL
-            );
-            CREATE TABLE host_credentials (
-                host_id TEXT PRIMARY KEY,
-                secret BLOB NOT NULL,
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            );
-            PRAGMA user_version = 4;",
-        )?;
+fn write_legacy_db_fixture(
+    db_path: &Path,
+    version: i64,
+    revision: i64,
+    workspace_json: &str,
+    event: Option<&AuditEvent>,
+    host_credential: Option<(&str, &[u8])>,
+) -> Result<()> {
+    let conn = Connection::open(db_path)?;
+    match version {
+        1 => {
+            conn.execute_batch(
+                "CREATE TABLE workspace (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    data TEXT NOT NULL
+                );
+                CREATE TABLE audit_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT NOT NULL UNIQUE,
+                    timestamp TEXT NOT NULL,
+                    host_id TEXT,
+                    action TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    outcome TEXT NOT NULL
+                );",
+            )?;
+            conn.execute(
+                "INSERT INTO workspace (id, data) VALUES (1, ?1)",
+                [workspace_json],
+            )?;
+        }
+        2 => {
+            conn.execute_batch(
+                "CREATE TABLE workspace (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    data TEXT NOT NULL
+                );
+                CREATE TABLE audit_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT NOT NULL UNIQUE,
+                    timestamp TEXT NOT NULL,
+                    host_id TEXT,
+                    action TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    outcome TEXT NOT NULL
+                );",
+            )?;
+            conn.execute(
+                "INSERT INTO workspace (id, revision, data) VALUES (1, ?1, ?2)",
+                params![revision, workspace_json],
+            )?;
+        }
+        3..=5 => {
+            conn.execute_batch(
+                "CREATE TABLE workspace (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    data TEXT NOT NULL
+                );
+                CREATE TABLE audit_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT NOT NULL UNIQUE,
+                    timestamp TEXT NOT NULL,
+                    host_id TEXT,
+                    action TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    outcome TEXT NOT NULL
+                );
+                CREATE TABLE host_credentials (
+                    host_id TEXT PRIMARY KEY,
+                    secret BLOB NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );",
+            )?;
+            conn.execute(
+                "INSERT INTO workspace (id, revision, data) VALUES (1, ?1, ?2)",
+                params![revision, workspace_json],
+            )?;
+            if let Some((host_id, blob)) = host_credential {
+                conn.execute(
+                    "INSERT INTO host_credentials (host_id, secret) VALUES (?1, ?2)",
+                    params![host_id, blob],
+                )?;
+            }
+        }
+        _ => anyhow::bail!("Unsupported test fixture schema version {version}"),
+    }
+    if let Some(event) = event {
         conn.execute(
-            "INSERT INTO workspace (id, revision, data) VALUES (1, 3, ?1)",
-            [serde_json::to_string(&legacy_ws)?],
+            "INSERT INTO audit_events (id, timestamp, host_id, action, detail, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                event.id,
+                event.timestamp,
+                event.host_id,
+                event.action,
+                event.detail,
+                event.outcome
+            ],
         )?;
     }
-    let store = Store::open(&legacy_file.0)?;
-    let loaded = store.load()?;
-    assert!(loaded.preferences.ai_cli_executable.as_os_str().is_empty());
-    assert!(loaded.preferences.qoder_executable.as_os_str().is_empty());
-    assert!(
-        loaded
-            .preferences
-            .effective_ai_cli_executable()
-            .as_os_str()
-            .is_empty()
+    conn.pragma_update(None, "user_version", version)?;
+    Ok(())
+}
+
+#[test]
+fn m1_v1_through_v5_upgrade_to_v6_with_pre_upgrade_backups_and_v5_restore() -> Result<()> {
+    let provider = MockKeyringProvider::new();
+    let expected = workspace();
+    let mut legacy_ws_value = serde_json::to_value(&expected)?;
+    legacy_ws_value["preferences"]["legacy_cli_mode"] = serde_json::json!("auto");
+    legacy_ws_value["preferences"]["legacy_cli_path"] = serde_json::json!("tools/legacy.exe");
+    let legacy_ws_json = serde_json::to_string(&legacy_ws_value)?;
+
+    // 1. 验证 v1..=v5 副本均可无损升级至 v6 并自动生成 .v{n}.pre-v6.bak 备份。
+    for version in 1i64..=5 {
+        let dir = TempDirGuard::new(&format!("nebulaterm-upgrade-v{version}"))?;
+        let db_path = dir.0.join("workspace.db");
+        let event = audit(&format!("event-v{version}"));
+        let encrypted_pw = if version >= 3 {
+            #[cfg(windows)]
+            let blob = crate::vault::encrypt_host_password_with(None, "host-1", "v5-secret")?;
+            #[cfg(not(windows))]
+            let blob = crate::vault::encrypt_host_password_with(
+                Some(provider.as_ref()),
+                "host-1",
+                "v5-secret",
+            )?;
+            Some(blob)
+        } else {
+            None
+        };
+
+        write_legacy_db_fixture(
+            &db_path,
+            version,
+            5,
+            &legacy_ws_json,
+            Some(&event),
+            encrypted_pw.as_deref().map(|blob| ("host-1", blob)),
+        )?;
+
+        let store = open_test_store(&db_path, &provider)?;
+        let db_ver: i64 = store
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(db_ver, SCHEMA_VERSION);
+        assert_eq!(store.load()?, expected);
+        assert_eq!(store.audit_events(10)?, vec![event.clone()]);
+        if version >= 3 {
+            assert_eq!(
+                store.load_host_password("host-1")?,
+                Some("v5-secret".into())
+            );
+        }
+        for table in [
+            "workspace",
+            "audit_events",
+            "host_credentials",
+            "secret_entries",
+            "command_history",
+        ] {
+            let exists: i64 = store.connection.query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get(0),
+            )?;
+            assert_eq!(exists, 1, "version {version} missing {table} after upgrade");
+        }
+        drop(store);
+
+        let bak_path = dir.0.join(format!("workspace.db.v{version}.pre-v6.bak"));
+        assert!(bak_path.is_file(), "missing backup {}", bak_path.display());
+        assert!(fs::metadata(&bak_path)?.len() > 0);
+        let bak_conn =
+            Connection::open_with_flags(&bak_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let quick: String = bak_conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        assert_eq!(quick, "ok");
+        let bak_ver: i64 = bak_conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(bak_ver, version);
+        let v6_tables_in_bak: i64 = bak_conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('secret_entries', 'command_history')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(v6_tables_in_bak, 0);
+        drop(bak_conn);
+
+        // 2. 验证 v5 可通过 workspace.db.v5.pre-v6.bak 完整恢复并继续被识别为有效 v5 数据。
+        if version == 5 {
+            let restored_v5 = dir.0.join("restored-v5.db");
+            fs::copy(&bak_path, &restored_v5)?;
+            let restored_conn = Connection::open(&restored_v5)?;
+            let restored_ver: i64 =
+                restored_conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            assert_eq!(restored_ver, 5);
+            let (restored_rev, restored_ws) = read_workspace(&restored_conn)?;
+            assert_eq!(restored_rev, 5);
+            assert_eq!(restored_ws, expected);
+            let restored_pw_count: i64 = restored_conn.query_row(
+                "SELECT COUNT(*) FROM host_credentials WHERE host_id = 'host-1'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(restored_pw_count, 1);
+            drop(restored_conn);
+
+            let reupgraded = open_test_store(&restored_v5, &provider)?;
+            assert_eq!(reupgraded.load()?, expected);
+            assert_eq!(
+                reupgraded.load_host_password("host-1")?,
+                Some("v5-secret".into())
+            );
+        }
+    }
+
+    // 3. 验证已存在同名备份文件时绝不覆盖，而是追加 `-{unix_secs}-{counter}` 后缀，且已是 v6 时不再生成备份。
+    let non_overwrite_dir = TempDirGuard::new("nebulaterm-bak-no-overwrite")?;
+    let db_path = non_overwrite_dir.0.join("workspace.db");
+    let primary_bak = non_overwrite_dir.0.join("workspace.db.v5.pre-v6.bak");
+    let sentinel = b"existing-v5-backup-do-not-overwrite";
+    fs::write(&primary_bak, sentinel)?;
+    write_legacy_db_fixture(&db_path, 5, 9, &legacy_ws_json, None, None)?;
+
+    let store = open_test_store(&db_path, &provider)?;
+    assert_eq!(store.revision.get(), 9);
+    assert_eq!(fs::read(&primary_bak)?, sentinel);
+
+    let suffixed_backups: Vec<PathBuf> = fs::read_dir(&non_overwrite_dir.0)?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("workspace.db.v5.pre-v6.bak-"))
+        })
+        .collect();
+    assert_eq!(suffixed_backups.len(), 1);
+    let suffix = suffixed_backups[0]
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap()
+        .strip_prefix("workspace.db.v5.pre-v6.bak-")
+        .unwrap();
+    let (ts_part, counter_part) = suffix
+        .split_once('-')
+        .expect("expected -{unix_secs}-{counter}");
+    assert!(!ts_part.is_empty() && ts_part.bytes().all(|b| b.is_ascii_digit()));
+    assert_eq!(counter_part, "1");
+    verify_pre_upgrade_backup(&suffixed_backups[0], 5)?;
+    drop(store);
+
+    // 再次打开已是 v6 的数据库不应创建新的备份文件。
+    let _reopened = open_test_store(&db_path, &provider)?;
+    let total_backups: usize = fs::read_dir(&non_overwrite_dir.0)?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.contains(".pre-v6.bak"))
+        })
+        .count();
+    assert_eq!(total_backups, 2);
+
+    Ok(())
+}
+
+#[test]
+fn m1_v5_upgrade_aborts_on_backup_failure_and_rolls_back_on_mid_migration_error() -> Result<()> {
+    let expected = workspace();
+    let ws_json = serde_json::to_string(&expected)?;
+    let event = audit("rollback-event");
+
+    // 1. 备份失败时必须直接中止打开，严禁修改原 v5 数据库。
+    let backup_fail_dir = TempDirGuard::new("nebulaterm-backup-fail")?;
+    let db_path = backup_fail_dir.0.join("workspace.db");
+    write_legacy_db_fixture(&db_path, 5, 4, &ws_json, Some(&event), None)?;
+
+    let conn = Connection::open(&db_path)?;
+    let err = Store::initialize_with_backup(conn, Some(&db_path), |_, _, _| {
+        anyhow::bail!("simulated backup failure")
+    })
+    .err()
+    .expect("backup failure must abort Store initialization");
+    assert!(format!("{err:#}").contains("simulated backup failure"));
+
+    let check_conn = Connection::open(&db_path)?;
+    let ver: i64 = check_conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    assert_eq!(ver, 5);
+    let new_tables: i64 = check_conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('secret_entries', 'command_history')",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(new_tables, 0);
+    assert_eq!(read_workspace(&check_conn)?, (4, expected.clone()));
+    drop(check_conn);
+
+    // 校验备份检查逻辑会拒绝空文件、非 SQLite 文件及版本不符文件。
+    let empty_bak = backup_fail_dir.0.join("empty.bak");
+    fs::write(&empty_bak, [])?;
+    assert!(verify_pre_upgrade_backup(&empty_bak, 5).is_err());
+
+    let garbage_bak = backup_fail_dir.0.join("garbage.bak");
+    fs::write(&garbage_bak, b"not-a-sqlite-file")?;
+    assert!(verify_pre_upgrade_backup(&garbage_bak, 5).is_err());
+
+    let wrong_ver_bak = backup_fail_dir.0.join("wrong-ver.bak");
+    write_legacy_db_fixture(&wrong_ver_bak, 4, 1, &ws_json, None, None)?;
+    assert!(verify_pre_upgrade_backup(&wrong_ver_bak, 5).is_err());
+
+    // 2. 迁移中途报错（如在 secret_entries 创建后创建 command_history 失败）：事务完整回滚，原 v5 库完好。
+    let mid_fail_dir = TempDirGuard::new("nebulaterm-mid-fail-v5")?;
+    let mid_db_path = mid_fail_dir.0.join("workspace.db");
+    write_legacy_db_fixture(&mid_db_path, 5, 6, &ws_json, Some(&event), None)?;
+    {
+        let conn = Connection::open(&mid_db_path)?;
+        conn.execute_batch("CREATE TABLE command_history (broken TEXT);")?;
+    }
+    assert!(Store::open(&mid_db_path).is_err());
+
+    let mid_bak = mid_fail_dir.0.join("workspace.db.v5.pre-v6.bak");
+    assert!(mid_bak.is_file());
+    verify_pre_upgrade_backup(&mid_bak, 5)?;
+
+    let after_conn = Connection::open(&mid_db_path)?;
+    let after_ver: i64 = after_conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    assert_eq!(after_ver, 5);
+    let secret_entries_count: i64 = after_conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'secret_entries'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        secret_entries_count, 0,
+        "secret_entries creation must be rolled back on mid-migration failure"
+    );
+    assert_eq!(read_workspace(&after_conn)?, (6, expected));
+    drop(after_conn);
+
+    // 3. v3 迁移中途在更新 workspace 表时触发报错：事务完整回滚，所有 v6 新表与 update_repo_url 均未改动。
+    let v3_fail_dir = TempDirGuard::new("nebulaterm-mid-fail-v3")?;
+    let v3_db_path = v3_fail_dir.0.join("workspace.db");
+    let mut legacy_url_ws = WorkspaceData::default();
+    legacy_url_ws.preferences.update_repo_url = core_model::LEGACY_UPDATE_REPO_URL.into();
+    write_legacy_db_fixture(
+        &v3_db_path,
+        3,
+        2,
+        &serde_json::to_string(&legacy_url_ws)?,
+        None,
+        None,
+    )?;
+    {
+        let conn = Connection::open(&v3_db_path)?;
+        conn.execute_batch(
+            "CREATE TRIGGER abort_v3_upgrade AFTER UPDATE ON workspace BEGIN
+                SELECT RAISE(FAIL, 'simulated v3 mid-migration error');
+            END;",
+        )?;
+    }
+    assert!(Store::open(&v3_db_path).is_err());
+
+    let v3_after = Connection::open(&v3_db_path)?;
+    let v3_ver: i64 = v3_after.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    assert_eq!(v3_ver, 3);
+    let v6_tables: i64 = v3_after.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('secret_entries', 'command_history')",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(v6_tables, 0);
+    assert_eq!(read_workspace(&v3_after)?.1, legacy_url_ws);
+    Ok(())
+}
+
+#[test]
+fn m1_command_history_upsert_isolation_filtering_eviction_and_cleanup() -> Result<()> {
+    assert_eq!(command_history_scope_key(None), "local");
+    assert_eq!(command_history_scope_key(Some("")), "local");
+    assert_eq!(command_history_scope_key(Some("   ")), "local");
+    assert_eq!(command_history_scope_key(Some("host-a")), "host:host-a");
+    assert_eq!(Store::command_history_scope_key(None), "local");
+    assert_eq!(
+        Store::command_history_scope_key(Some("host-a")),
+        "host:host-a"
     );
 
-    // 2. 用户明确自定义的 CLI 路径在 v4 -> v5 迁移时必须完整保留。
-    let custom_file = TestDatabase::new();
-    {
-        let conn = Connection::open(&custom_file.0)?;
-        let mut custom_ws = WorkspaceData::default();
-        custom_ws.preferences.ai_cli_id = "custom".into();
-        custom_ws.preferences.ai_cli_executable = "C:/tools/my-cli.exe".into();
-        custom_ws.preferences.qoder_executable = "C:/tools/my-cli.exe".into();
-        conn.execute_batch(
-            "CREATE TABLE workspace (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                revision INTEGER NOT NULL DEFAULT 1,
-                data TEXT NOT NULL
-            );
-            CREATE TABLE audit_events (
-                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-                id TEXT NOT NULL UNIQUE,
-                timestamp TEXT NOT NULL,
-                host_id TEXT,
-                action TEXT NOT NULL,
-                detail TEXT NOT NULL,
-                outcome TEXT NOT NULL
-            );
-            CREATE TABLE host_credentials (
-                host_id TEXT PRIMARY KEY,
-                secret BLOB NOT NULL,
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            );
-            PRAGMA user_version = 4;",
-        )?;
-        conn.execute(
-            "INSERT INTO workspace (id, revision, data) VALUES (1, 2, ?1)",
-            [serde_json::to_string(&custom_ws)?],
-        )?;
-    }
-    let custom_store = Store::open(&custom_file.0)?;
+    let store = Store::memory()?;
+
+    // 1. 本地 `local` 与远程 `host:host-a` 重复 `pwd` UPSERT 均为 1 行 / use_count == 2。
+    assert!(store.record_command_history(None, "pwd", 100, 100)?);
+    assert!(store.record_command_history(None, "pwd", 200, 100)?);
+    let local_rows = store.query_command_history(Some("local"), 10)?;
+    assert_eq!(local_rows.len(), 1);
+    assert_eq!(local_rows[0].scope_key, "local");
+    assert_eq!(local_rows[0].host_id, None);
+    assert_eq!(local_rows[0].command, "pwd");
+    assert_eq!(local_rows[0].use_count, 2);
+    assert_eq!(local_rows[0].last_used_at, 200);
+    let raw_local_count: i64 = store.connection.query_row(
+        "SELECT COUNT(*) FROM command_history WHERE scope_key = 'local'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(raw_local_count, 1);
+
+    assert!(store.record_command_history(Some("host-a"), "pwd", 150, 100)?);
+    assert!(store.record_command_history(Some("host-a"), "pwd", 250, 100)?);
+    let host_a_rows = store.query_command_history(Some("host:host-a"), 10)?;
+    assert_eq!(host_a_rows.len(), 1);
+    assert_eq!(host_a_rows[0].scope_key, "host:host-a");
+    assert_eq!(host_a_rows[0].host_id.as_deref(), Some("host-a"));
+    assert_eq!(host_a_rows[0].command, "pwd");
+    assert_eq!(host_a_rows[0].use_count, 2);
+    assert_eq!(host_a_rows[0].last_used_at, 250);
+
+    // 2. 跨主机默认隔离，且全局查询按 last_used_at DESC, use_count DESC, id DESC 排序。
+    assert!(store.record_command_history(Some("host-b"), "uptime", 300, 100)?);
     assert_eq!(
-        custom_store
-            .load()?
-            .preferences
-            .effective_ai_cli_executable(),
-        Path::new("C:/tools/my-cli.exe")
+        store
+            .query_command_history(Some("host:host-a"), 10)?
+            .iter()
+            .map(|e| e.command.as_str())
+            .collect::<Vec<_>>(),
+        vec!["pwd"]
     );
+    assert_eq!(
+        store
+            .query_command_history(Some("host:host-b"), 10)?
+            .iter()
+            .map(|e| e.command.as_str())
+            .collect::<Vec<_>>(),
+        vec!["uptime"]
+    );
+    let all_rows = store.query_command_history(None, 10)?;
+    assert_eq!(all_rows.len(), 3);
+    assert_eq!(all_rows[0].scope_key, "host:host-b");
+    assert_eq!(all_rows[1].scope_key, "host:host-a");
+    assert_eq!(all_rows[2].scope_key, "local");
+
+    // 3. 拒绝空白、多行草稿、控制字符、含空格密码参数、带认证 URL 及敏感令牌，且不误拦 `mkdir -p`。
+    for rejected in [
+        "",
+        "   ",
+        "echo hi\nls",
+        "pwd\n",
+        "pwd\r",
+        "pwd\0",
+        "ls\t-la",
+        "ls \x1b[31m",
+        "sshpass -p mypass ssh host",
+        "mysql -u root -p Secret",
+        "app --password mysecret",
+        "app --passphrase 'my pass phrase'",
+        "curl -u alice:secret https://example.com",
+        "https://alice:s3cr3t@example.com/repo",
+        "export API_KEY=sk-1234567890abcdef",
+        "curl -H 'Authorization: Bearer tok_123' https://api.example.com",
+    ] {
+        assert!(
+            !store.record_command_history(Some("host-a"), rejected, 400, 100)?,
+            "sensitive/invalid input must be rejected: {rejected:?}"
+        );
+    }
+    assert_eq!(
+        store.query_command_history(Some("host:host-a"), 10)?.len(),
+        1
+    );
+
+    for safe in [
+        "mkdir -p /var/log/app",
+        "mkdir -p /tmp/foo",
+        "ssh -p 2222 alice@example.com",
+        "git clone git@github.com:org/repo.git",
+    ] {
+        assert!(
+            store.record_command_history(Some("host-a"), safe, 410, 100)?,
+            "safe command must not be falsely blocked: {safe}"
+        );
+    }
+    assert_eq!(
+        store.query_command_history(Some("host:host-a"), 10)?.len(),
+        5
+    );
+
+    // 4. 删除主机清理该主机历史，清空指定作用域或全库历史互不干扰。
+    let deleted_host_a = store.delete_command_history_for_host("host-a")?;
+    assert_eq!(deleted_host_a, 5);
+    assert!(
+        store
+            .query_command_history(Some("host:host-a"), 10)?
+            .is_empty()
+    );
+    assert_eq!(store.query_command_history(Some("local"), 10)?.len(), 1);
+    assert_eq!(
+        store.query_command_history(Some("host:host-b"), 10)?.len(),
+        1
+    );
+
+    assert_eq!(store.clear_command_history(Some("local"))?, 1);
+    assert!(store.query_command_history(Some("local"), 10)?.is_empty());
+    assert_eq!(
+        store.query_command_history(Some("host:host-b"), 10)?.len(),
+        1
+    );
+    assert_eq!(store.clear_command_history(None)?, 1);
+    assert!(store.query_command_history(None, 10)?.is_empty());
+
+    // 5. `max_entries` 淘汰最旧低频记录（保留按 last_used_at DESC, use_count DESC, id DESC 前 max_entries 条）。
+    assert!(store.record_command_history(None, "old-cmd", 10, 10)?);
+    assert!(store.record_command_history(None, "tie-low", 20, 10)?);
+    assert!(store.record_command_history(None, "tie-high", 20, 10)?);
+    assert!(store.record_command_history(None, "tie-high", 20, 10)?);
+    assert!(store.record_command_history(None, "new-cmd", 30, 3)?);
+
+    let after_evict_3 = store.query_command_history(None, 10)?;
+    assert_eq!(
+        after_evict_3
+            .iter()
+            .map(|e| e.command.as_str())
+            .collect::<Vec<_>>(),
+        vec!["new-cmd", "tie-high", "tie-low"]
+    );
+
+    assert!(store.record_command_history(None, "newest", 40, 2)?);
+    let after_evict_2 = store.query_command_history(None, 10)?;
+    assert_eq!(
+        after_evict_2
+            .iter()
+            .map(|e| e.command.as_str())
+            .collect::<Vec<_>>(),
+        vec!["newest", "new-cmd"]
+    );
+    assert!(store.query_command_history(None, 0)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn m1_scoped_secret_entries_bind_endpoint_and_reject_mismatches() -> Result<()> {
+    let provider = MockKeyringProvider::new();
+    let db_file = TestDatabase::new();
+
+    let scope_openai = CredentialEndpointScope::from_url("https://api.openai.com/v1")?;
+    let scope_equivalent = CredentialEndpointScope::from_url("HTTPS://API.OPENAI.COM:443/v1/")?;
+    let scope_other_host = CredentialEndpointScope::from_url("https://evil.example.com/v1")?;
+    let scope_other_port = CredentialEndpointScope::from_url("https://api.openai.com:8443/v1")?;
+    let scope_other_path = CredentialEndpointScope::from_url("https://api.openai.com/v2")?;
+    let scope_other_scheme = CredentialEndpointScope::from_url("http://api.openai.com:443/v1")?;
+
+    // 同时验证默认后端（Windows DPAPI / 非 Windows Keyring）与显式 AEAD key_provider 路径。
+    let default_store = Store::memory()?;
+    #[cfg(not(windows))]
+    let default_store =
+        default_store.with_key_provider(Arc::clone(&provider) as Arc<dyn MasterKeyProvider>);
+
+    assert!(!default_store.has_scoped_secret("llm:api_key")?);
+    assert_eq!(
+        default_store.scoped_secret_bound_scope("llm:api_key")?,
+        None
+    );
+    assert!(
+        default_store
+            .load_scoped_secret("llm:api_key", Some(&scope_openai))?
+            .is_none()
+    );
+
+    default_store.save_scoped_secret("llm:api_key", Some(&scope_openai), "sk-top-secret-值")?;
+    assert!(default_store.has_scoped_secret("llm:api_key")?);
+    assert_eq!(
+        default_store.scoped_secret_bound_scope("llm:api_key")?,
+        Some(scope_openai.clone())
+    );
+    let raw_secret: Vec<u8> = default_store.connection.query_row(
+        "SELECT secret FROM secret_entries WHERE secret_key = 'llm:api_key'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(
+        !raw_secret
+            .windows("sk-top-secret".len())
+            .any(|w| w == b"sk-top-secret"),
+        "stored secret_entries blob must not contain plaintext"
+    );
+
+    let loaded = default_store
+        .load_scoped_secret("llm:api_key", Some(&scope_equivalent))?
+        .expect("matching normalized scope must decrypt");
+    assert_eq!(loaded.as_str(), "sk-top-secret-值");
+
+    // host / port / path / scheme / None 任一失配均必须返回 ScopeMismatch 并拒绝解密。
+    for expected in [
+        Some(&scope_other_host),
+        Some(&scope_other_port),
+        Some(&scope_other_path),
+        Some(&scope_other_scheme),
+        None,
+    ] {
+        let err = default_store
+            .load_scoped_secret("llm:api_key", expected)
+            .expect_err("mismatched endpoint scope must fail");
+        assert!(is_scope_mismatch_error(&err), "{err:#}");
+    }
+
+    // `bound_scope = None` 的本地凭据只能以 `expected_scope = None` 读取，传入具体端点必须失配拒用。
+    default_store.save_scoped_secret("mcp_server:bearer_token", None, "local-bearer-tok")?;
+    assert_eq!(
+        default_store.scoped_secret_bound_scope("mcp_server:bearer_token")?,
+        None
+    );
+    assert_eq!(
+        default_store
+            .load_scoped_secret("mcp_server:bearer_token", None)?
+            .as_deref()
+            .map(String::as_str),
+        Some("local-bearer-tok")
+    );
+    let none_mismatch = default_store
+        .load_scoped_secret("mcp_server:bearer_token", Some(&scope_openai))
+        .expect_err("None-scoped secret must reject non-None expected scope");
+    assert!(is_scope_mismatch_error(&none_mismatch), "{none_mismatch:#}");
+
+    // 验证 AEAD 路径下：1) 失配时在解密前直接拒用（即使无主密钥也报 ScopeMismatch 而非 MasterKeyMissing）；
+    // 2) 篡改 SQLite bound_scope JSON 或跨表重放 host_credentials 密文均无法解密。
+    let aead_store = Store::open(&db_file.0)?
+        .with_key_provider(Arc::clone(&provider) as Arc<dyn MasterKeyProvider>);
+    aead_store.save_scoped_secret("llm:api_key", Some(&scope_openai), "sk-aead-secret")?;
+    aead_store.save_host_password("llm:api_key", "host-pw-same-key")?;
+
+    let empty_keyring = MockKeyringProvider::new();
+    let no_key_store = Store::open(&db_file.0)?
+        .with_key_provider(Arc::clone(&empty_keyring) as Arc<dyn MasterKeyProvider>);
+    let mismatch_without_key = no_key_store
+        .load_scoped_secret("llm:api_key", Some(&scope_other_host))
+        .expect_err("scope mismatch must reject before attempting decryption");
+    assert!(
+        is_scope_mismatch_error(&mismatch_without_key),
+        "{mismatch_without_key:#}"
+    );
+    assert!(!is_master_key_missing_error(&mismatch_without_key));
+
+    // 篡改 bound_scope 为另一端点 JSON：即便传入被篡改端点，AEAD AAD 绑定原始端点仍拒解。
+    let evil_json = serde_json::to_string(&scope_other_host)?;
+    aead_store.connection.execute(
+        "UPDATE secret_entries SET bound_scope = ?1 WHERE secret_key = 'llm:api_key'",
+        [&evil_json],
+    )?;
+    assert!(
+        aead_store
+            .load_scoped_secret("llm:api_key", Some(&scope_other_host))
+            .is_err()
+    );
+
+    // 损坏 bound_scope JSON：直接报错拒解。
+    aead_store.connection.execute(
+        "UPDATE secret_entries SET bound_scope = '{corrupt' WHERE secret_key = 'llm:api_key'",
+        [],
+    )?;
+    assert!(
+        aead_store
+            .load_scoped_secret("llm:api_key", Some(&scope_openai))
+            .is_err()
+    );
+    assert!(aead_store.scoped_secret_bound_scope("llm:api_key").is_err());
+
+    // 将 host_credentials 密文跨表复制到 secret_entries：因独立域标签 `nebulaterm-secret-v1:` 隔离而拒解。
+    let host_blob: Vec<u8> = aead_store.connection.query_row(
+        "SELECT secret FROM host_credentials WHERE host_id = 'llm:api_key'",
+        [],
+        |row| row.get(0),
+    )?;
+    aead_store.connection.execute(
+        "INSERT OR REPLACE INTO secret_entries (secret_key, bound_scope, secret) VALUES ('replay', NULL, ?1)",
+        [&host_blob],
+    )?;
+    assert!(aead_store.load_scoped_secret("replay", None).is_err());
+
+    // 删除幂等与无效 key 拦截
+    default_store.delete_scoped_secret("llm:api_key")?;
+    assert!(!default_store.has_scoped_secret("llm:api_key")?);
+    assert!(
+        default_store
+            .load_scoped_secret("llm:api_key", Some(&scope_openai))?
+            .is_none()
+    );
+    default_store.delete_scoped_secret("llm:api_key")?;
+    assert!(default_store.save_scoped_secret("", None, "x").is_err());
+    assert!(default_store.load_scoped_secret("bad\nkey", None).is_err());
     Ok(())
 }
 
@@ -1870,59 +2593,5 @@ fn m10_audit_cursor_pagination_pages_accurately_under_new_inserts() -> Result<()
     assert_eq!(exact.items.len(), 27);
     assert_eq!(exact.next_before_sequence, None);
 
-    Ok(())
-}
-
-#[test]
-fn m14_custom_cli_mixed_legacy_path_migrates_for_v4_and_v5_dbs() -> Result<()> {
-    for start_version in [4i64, SCHEMA_VERSION] {
-        let file = TestDatabase::new();
-        {
-            let conn = Connection::open(&file.0)?;
-            let mut ws = WorkspaceData::default();
-            ws.preferences.ai_cli_id = "custom".into();
-            ws.preferences.ai_cli_executable = "qodercli".into();
-            ws.preferences.qoder_executable = "/opt/custom/my-cli".into();
-            conn.execute_batch(
-                "CREATE TABLE workspace (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    revision INTEGER NOT NULL DEFAULT 1,
-                    data TEXT NOT NULL
-                );
-                CREATE TABLE audit_events (
-                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-                    id TEXT NOT NULL UNIQUE,
-                    timestamp TEXT NOT NULL,
-                    host_id TEXT,
-                    action TEXT NOT NULL,
-                    detail TEXT NOT NULL,
-                    outcome TEXT NOT NULL
-                );
-                CREATE TABLE host_credentials (
-                    host_id TEXT PRIMARY KEY,
-                    secret BLOB NOT NULL,
-                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-                );",
-            )?;
-            conn.pragma_update(None, "user_version", start_version)?;
-            conn.execute(
-                "INSERT INTO workspace (id, revision, data) VALUES (1, 1, ?1)",
-                [serde_json::to_string(&ws)?],
-            )?;
-        }
-
-        let store = Store::open(&file.0)?;
-        let loaded = store.load()?;
-        assert_eq!(loaded.preferences.ai_cli_id, "custom");
-        assert_eq!(
-            loaded.preferences.effective_ai_cli_executable(),
-            Path::new("/opt/custom/my-cli"),
-            "start_version={start_version}: custom legacy qoder_executable must win over default qodercli"
-        );
-        assert!(
-            loaded.preferences.qoder_executable.as_os_str().is_empty(),
-            "start_version={start_version}: migrated legacy qoder_executable should be cleared"
-        );
-    }
     Ok(())
 }

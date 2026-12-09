@@ -9,7 +9,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use workspace_store::Store;
 
 pub const STAGING_DIR_NAME: &str = ".nebulaterm-migration-staging";
@@ -26,6 +26,7 @@ pub struct WindowActivitySnapshot {
     pub active_recordings: usize,
     pub active_sftp_transfers: usize,
     pub active_ai_tasks: usize,
+    pub active_mcp_requests: usize,
     pub dirty_remote_editors: usize,
     pub open_config_editors: usize,
     pub pending_conflicts: usize,
@@ -37,6 +38,7 @@ pub struct MigrationActivityReport {
     pub total_recordings: usize,
     pub total_sftp_transfers: usize,
     pub total_ai_tasks: usize,
+    pub total_mcp_requests: usize,
     pub total_dirty_editors: usize,
     pub total_open_config_editors: usize,
     pub total_pending_conflicts: usize,
@@ -66,6 +68,9 @@ impl MigrationActivityReport {
             .total_sftp_transfers
             .saturating_add(snapshot.active_sftp_transfers);
         self.total_ai_tasks = self.total_ai_tasks.saturating_add(snapshot.active_ai_tasks);
+        self.total_mcp_requests = self
+            .total_mcp_requests
+            .saturating_add(snapshot.active_mcp_requests);
         self.total_dirty_editors = self
             .total_dirty_editors
             .saturating_add(snapshot.dirty_remote_editors);
@@ -81,6 +86,7 @@ impl MigrationActivityReport {
         self.total_recordings > 0
             || self.total_sftp_transfers > 0
             || self.total_ai_tasks > 0
+            || self.total_mcp_requests > 0
             || self.total_dirty_editors > 0
             || self.total_open_config_editors > 0
             || self.total_pending_conflicts > 0
@@ -107,6 +113,12 @@ impl MigrationActivityReport {
             items.push(match lang {
                 Lang::Zh => format!("AI 助手任务（{}）", self.total_ai_tasks),
                 Lang::En => format!("AI assistant tasks ({})", self.total_ai_tasks),
+            });
+        }
+        if self.total_mcp_requests > 0 {
+            items.push(match lang {
+                Lang::Zh => format!("MCP / AI 工具请求（{}）", self.total_mcp_requests),
+                Lang::En => format!("MCP / AI tool requests ({})", self.total_mcp_requests),
             });
         }
         if self.total_dirty_editors > 0 {
@@ -157,6 +169,147 @@ pub struct MigrationCoordinator {
 /// 持有跨窗口迁移写锁的 RAII 守卫，Drop 时自动释放锁。
 pub struct MigrationWriteGuard {
     in_progress: Arc<AtomicBool>,
+}
+
+/// MCP Server 迁移排空阶段状态机。
+#[allow(dead_code)] // M4a 排空状态机，将于 M4b 接入 AppShellController 迁移钩子
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpDrainPhase {
+    /// 正常服务中（接受新 MCP 请求）。
+    Serving,
+    /// 正在排空（拒绝新请求，等待在途请求与未决审批退出）。
+    Draining,
+    /// 在途请求已清零，允许进入目录迁移。
+    Drained,
+}
+
+/// 纯状态 MCP 迁移排空协调器（与具体服务句柄解耦，便于单元测试与迁移流程状态跟踪）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpDrainStateMachine {
+    phase: McpDrainPhase,
+    observed_in_flight: usize,
+}
+
+#[allow(dead_code)]
+impl McpDrainStateMachine {
+    pub fn new() -> Self {
+        Self {
+            phase: McpDrainPhase::Serving,
+            observed_in_flight: 0,
+        }
+    }
+
+    pub fn phase(&self) -> McpDrainPhase {
+        self.phase
+    }
+
+    pub fn observed_in_flight(&self) -> usize {
+        self.observed_in_flight
+    }
+
+    /// 进入排空态：立即拒收新请求，并根据当前在途数决定是否已排空。
+    pub fn begin_drain(&mut self, current_in_flight: usize) -> McpDrainPhase {
+        self.observed_in_flight = current_in_flight;
+        self.phase = if current_in_flight == 0 {
+            McpDrainPhase::Drained
+        } else {
+            McpDrainPhase::Draining
+        };
+        self.phase
+    }
+
+    /// 轮询刷新在途请求计数：仅当处于 `Draining` 且计数归零时推进至 `Drained`。
+    pub fn poll_in_flight(&mut self, current_in_flight: usize) -> McpDrainPhase {
+        self.observed_in_flight = current_in_flight;
+        if self.phase == McpDrainPhase::Draining && current_in_flight == 0 {
+            self.phase = McpDrainPhase::Drained;
+        }
+        self.phase
+    }
+
+    /// 迁移完成或中止后恢复服务态。
+    pub fn resume_serving(&mut self) {
+        self.phase = McpDrainPhase::Serving;
+        self.observed_in_flight = 0;
+    }
+}
+
+impl Default for McpDrainStateMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 绑定 [`nebulaterm_ai::mcp::server::McpServerHandle`] 的迁移排空 RAII 守卫。
+///
+/// 进入时调用 `set_draining(true)` 拒新请求；退出时若未显式 `resume()`，在 `Drop` 时自动恢复 `set_draining(false)`。
+#[allow(dead_code)]
+pub struct McpServerDrainGuard<'a> {
+    server: &'a nebulaterm_ai::mcp::server::McpServerHandle,
+    machine: McpDrainStateMachine,
+    resumed: bool,
+}
+
+#[allow(dead_code)]
+impl<'a> McpServerDrainGuard<'a> {
+    pub fn begin(server: &'a nebulaterm_ai::mcp::server::McpServerHandle) -> Self {
+        server.set_draining(true);
+        let mut machine = McpDrainStateMachine::new();
+        machine.begin_drain(server.in_flight_requests());
+        Self {
+            server,
+            machine,
+            resumed: false,
+        }
+    }
+
+    pub fn phase(&mut self, extra_in_flight: usize) -> McpDrainPhase {
+        let total = self
+            .server
+            .in_flight_requests()
+            .saturating_add(extra_in_flight);
+        self.machine.poll_in_flight(total)
+    }
+
+    /// 在指定超时内等待全部在途 MCP 与网关请求归零；超时返回剩余在途数。
+    pub fn wait_until_drained(
+        &mut self,
+        extra_in_flight: impl Fn() -> usize,
+        timeout: Duration,
+    ) -> std::result::Result<(), usize> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let total = self
+                .server
+                .in_flight_requests()
+                .saturating_add(extra_in_flight());
+            if self.machine.poll_in_flight(total) == McpDrainPhase::Drained {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(total);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 显式恢复 MCP Server 正常接收请求。
+    pub fn resume(mut self) {
+        self.server.set_draining(false);
+        self.machine.resume_serving();
+        self.resumed = true;
+    }
+}
+
+impl Drop for McpServerDrainGuard<'_> {
+    fn drop(&mut self) {
+        if !self.resumed {
+            self.server.set_draining(false);
+            self.machine.resume_serving();
+            self.resumed = true;
+        }
+    }
 }
 
 impl Drop for MigrationWriteGuard {
@@ -1247,5 +1400,38 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mcp_requests_block_migration_and_drain_state_machine_transitions_cleanly() {
+        let coordinator = MigrationCoordinator::default();
+        let mut mcp_report = MigrationActivityReport::default();
+        mcp_report.record_window(WindowActivitySnapshot {
+            active_mcp_requests: 2,
+            ..Default::default()
+        });
+        assert!(mcp_report.has_blockers());
+        let zh_err = coordinator
+            .try_begin(&mcp_report, Lang::Zh)
+            .err()
+            .expect("Active MCP requests must block migration");
+        assert!(zh_err.contains("MCP / AI 工具请求（2）"), "{zh_err}");
+        let en_err = coordinator
+            .try_begin(&mcp_report, Lang::En)
+            .err()
+            .expect("Active MCP requests must block migration");
+        assert!(en_err.contains("MCP / AI tool requests (2)"), "{en_err}");
+
+        let mut machine = McpDrainStateMachine::new();
+        assert_eq!(machine.phase(), McpDrainPhase::Serving);
+        assert_eq!(machine.begin_drain(2), McpDrainPhase::Draining);
+        assert_eq!(machine.observed_in_flight(), 2);
+        assert_eq!(machine.poll_in_flight(1), McpDrainPhase::Draining);
+        assert_eq!(machine.poll_in_flight(0), McpDrainPhase::Drained);
+        machine.resume_serving();
+        assert_eq!(machine.phase(), McpDrainPhase::Serving);
+
+        let mut immediate = McpDrainStateMachine::new();
+        assert_eq!(immediate.begin_drain(0), McpDrainPhase::Drained);
     }
 }

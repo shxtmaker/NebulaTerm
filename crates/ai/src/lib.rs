@@ -1,46 +1,27 @@
-//! Diagnosis-only multi-CLI AI integration. Nothing returned by the model is executed.
+//! NebulaTerm AI 与安全辅助核心库（`nebulaterm-ai`）。
 //!
-//! Supports auto-discovery and selection across installed AI CLIs (`qodercli`, `claude`,
-//! `codex`, `gemini`, `opencode`, `aider`, `copilot`, `gh`) as well as user-specified
-//! custom CLI executables via [`discover_installed_clis`], [`validate_cli_executable`],
-//! and [`resolve_cli_selection`].
-//!
-//! Uses a dedicated, application-owned isolation root (`config` and `work` directories);
-//! this is NOT an OS sandbox. Never passes prompt contents through shell interpolation.
-//!
-//! `probe` and `start` perform bounded blocking setup; call them off the UI thread.
-//! Then poll [`AiJob::try_recv`] without blocking. Drain events even after
-//! [`AiJob::is_finished`] becomes true. [`AiEvent::Finished`] is emitted exactly once,
-//! after process cleanup, and cancellation is never reported as success.
-//!
-//! Context redaction is heuristic: the user MUST review what will be sent, including
-//! the question, before starting a job.
+//! - [`redact`]：启发式敏感上下文脱敏（[`redact_context`]）与命令行敏感凭据检测
+//!   （[`contains_sensitive_cli_input`]），明确非完整 DLP，不能替代外发授权与人工确认；
+//! - [`danger`]：命令行与 SFTP 删除高危风险分级器（[`assess_command`]、
+//!   [`assess_sftp_delete`]），仅用于 UI 风险标注与理由提示，绝不作为命令自动放行依据；
+//! - [`http_client`]：共享受控 HTTP/HTTPS 传输（接收端 Scope 强校验、禁止 `3xx` 重定向带凭据、取消与字节上限）；
+//! - [`llm`]：OpenAI 兼容流式对话与 Tool Calling 引擎、连接探测与结构化 JSON 提取；
+//! - [`mcp`]：MCP `2025-11-25` 协议、双向 Client/Server 与 `--mcp-stdio` 桥接；
+//! - [`predict`]：纯本地命令融合预测、60+ 中英文运维意图离线词典与自然语言触发检测。
 
-mod client;
-mod discovery;
-mod process;
-mod prompt;
-mod protocol;
+pub mod danger;
+pub mod http_client;
+pub mod llm;
+pub mod mcp;
+pub mod predict;
+pub mod redact;
 
-pub use client::{AiClient, AiJob, PromptDeliveryMode, QoderClient};
-pub use discovery::{
-    CliAdapterKind, CliIsolationLevel, DetectedCli, discover_installed_clis,
-    discover_installed_clis_with_data_dir, discover_installed_clis_with_data_dir_cancellable,
-    resolve_cli_selection, resolve_cli_selection_cancellable, resolve_controlled_qoder_cli,
-    sha256_file, validate_cli_executable, validate_cli_executable_cancellable,
+pub use danger::{RiskAssessment, RiskLevel, RiskReason, assess_command, assess_sftp_delete};
+pub use http_client::{is_insecure_non_loopback_http, verify_endpoint_scope};
+pub use llm::{
+    ChatMessage, ChatRole, LlmChatRequest, LlmProbeResult, LlmResponse, LlmStreamEvent, LlmUsage,
+    ToolCall, ToolDefinition, build_chat_completions_url, build_models_url,
+    extract_structured_json, probe_connection, stream_chat_completion,
+    validate_request_credentials,
 };
-pub use prompt::{assemble_prompt, redact_context};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AiRequest {
-    pub question: String,
-    pub context: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AiEvent {
-    Text(String),
-    Status(String),
-    Error(String),
-    Finished { success: bool },
-}
+pub use redact::{contains_sensitive_cli_input, redact_context};

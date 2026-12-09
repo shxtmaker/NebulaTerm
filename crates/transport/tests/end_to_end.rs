@@ -3,7 +3,10 @@
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use core_model::{ForwardKind, Host, PortForward};
-use ssh_transport::{AskpassSecret, SftpClient, SshOptions, TerminalSession, Tunnel};
+use ssh_transport::{
+    AskpassSecret, SftpClient, SftpConfinementError, SftpReplaceSemantics, SshOptions,
+    TerminalSession, Tunnel,
+};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -940,6 +943,392 @@ fn real_sftp_write_text_file_updates_existing_remote_target() -> Result<()> {
             .write_text_file("/editor-save.txt", "saved=ok\n")?;
         ensure!(fs::read_to_string(&normal_cfg)? == "saved=ok\n");
         ensure!(temp_transfer_files(&context.root.join("sftp"))?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_sftp_confined_enforces_roots_and_blocks_symlink_escapes() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+        let client = context.client();
+
+        let outside_dir = context.root.join("outside-secret-dir");
+        fs::create_dir_all(&outside_dir)?;
+        let outside_dir_file = outside_dir.join("secret.txt");
+        fs::write(&outside_dir_file, "OUTSIDE-DIR-SECRET")?;
+        let outside_sentinel = context.root.join("outside-sentinel.txt");
+        ensure!(fs::read(&outside_sentinel)? == b"OUTSIDE-SFTP-ROOT");
+
+        let sftp_root = context.root.join("sftp");
+        let allowed_dir = sftp_root.join("allowed");
+        fs::create_dir_all(allowed_dir.join("sub"))?;
+        fs::create_dir_all(allowed_dir.join("denied-directory"))?;
+        fs::write(allowed_dir.join("normal.txt"), "allowed=true\n")?;
+
+        let allowed2_dir = sftp_root.join("allowed2");
+        fs::create_dir_all(&allowed2_dir)?;
+        fs::write(allowed2_dir.join("other.txt"), "OUTSIDE-PREFIX-BOUNDARY")?;
+
+        let inside_secret_dir = sftp_root.join("inside-secret-dir");
+        fs::create_dir_all(&inside_secret_dir)?;
+        let inside_secret_file = inside_secret_dir.join("secret.txt");
+        fs::write(&inside_secret_file, "INSIDE-OUTSIDE-ROOT-SECRET")?;
+
+        // 真实操作系统符号链接（Unix 符号链接 / Windows 无需提权的 NTFS 目录联接点）
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, allowed_dir.join("real-escape-dir"))?;
+            std::os::unix::fs::symlink(
+                &outside_sentinel,
+                allowed_dir.join("real-escape-file.txt"),
+            )?;
+            std::os::unix::fs::symlink(
+                &inside_secret_dir,
+                allowed_dir.join("real-internal-alias"),
+            )?;
+        }
+        #[cfg(windows)]
+        {
+            for (link_name, target) in [
+                ("real-escape-dir", &outside_dir),
+                ("real-internal-alias", &inside_secret_dir),
+            ] {
+                let status = Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(allowed_dir.join(link_name))
+                    .arg(target)
+                    .status()
+                    .with_context(|| format!("Create Windows junction {link_name}"))?;
+                ensure!(
+                    status.success(),
+                    "mklink /J failed for {link_name} -> {}",
+                    target.display()
+                );
+            }
+        }
+
+        // 同时配置 fixture 跨平台虚拟符号链接（覆盖非提权 Windows 的文件符号链接场景）
+        fs::write(
+            context.root.join("fixture-symlinks.json"),
+            concat!(
+                "{\n",
+                "  \"/allowed/virt-escape-dir\": \"../../outside-secret-dir\",\n",
+                "  \"/allowed/virt-escape-file.txt\": \"../../outside-sentinel.txt\",\n",
+                "  \"/allowed/virt-internal-alias\": \"/inside-secret-dir\"\n",
+                "}\n"
+            ),
+        )?;
+
+        let allowed_roots = vec!["/allowed".to_owned()];
+
+        context.phase("valid confined SFTP operations succeed inside allowed root");
+        let entries = client.list_confined("/allowed", &allowed_roots)?;
+        ensure!(entries.iter().any(|e| e.name == "normal.txt" && !e.is_dir));
+        ensure!(entries.iter().any(|e| e.name == "sub" && e.is_dir));
+        let text = client.read_text_file_confined("/allowed/normal.txt", 4096, &allowed_roots)?;
+        ensure!(text == "allowed=true\n", "unexpected text: {text:?}");
+
+        client.mkdir_confined("/allowed/created-dir", &allowed_roots)?;
+        let created_outcome = client.write_text_file_confined(
+            "/allowed/created-dir/note.txt",
+            "ok=1\n",
+            &allowed_roots,
+        )?;
+        ensure!(created_outcome.semantics == SftpReplaceSemantics::DirectAtomicOverwrite);
+        ensure!(fs::read_to_string(allowed_dir.join("created-dir/note.txt"))? == "ok=1\n");
+        client.remove_confined("/allowed/created-dir/note.txt", false, &allowed_roots)?;
+        client.remove_confined("/allowed/created-dir", true, &allowed_roots)?;
+        ensure!(!allowed_dir.join("created-dir").exists());
+
+        context.phase(
+            "escaping and aliased directory symlinks are blocked across all 5 confined APIs",
+        );
+        for dir_link in [
+            "/allowed/real-escape-dir",
+            "/allowed/virt-escape-dir",
+            "/allowed/real-internal-alias",
+            "/allowed/virt-internal-alias",
+        ] {
+            let list_err = client
+                .list_confined(dir_link, &allowed_roots)
+                .expect_err("list_confined must reject symlink dir");
+            ensure!(
+                matches!(list_err, SftpConfinementError::SymlinkEscapeRejected { .. }),
+                "list_confined({dir_link}) expected SymlinkEscapeRejected, got {list_err:?}"
+            );
+
+            let read_err = client
+                .read_text_file_confined(&format!("{dir_link}/secret.txt"), 4096, &allowed_roots)
+                .expect_err("read_text_file_confined must reject symlink parent");
+            ensure!(
+                matches!(read_err, SftpConfinementError::SymlinkEscapeRejected { .. }),
+                "read_text_file_confined({dir_link}/secret.txt) expected SymlinkEscapeRejected, got {read_err:?}"
+            );
+
+            let write_err = client
+                .write_text_file_confined(&format!("{dir_link}/pwned.txt"), "PWNED", &allowed_roots)
+                .expect_err("write_text_file_confined must reject symlink parent");
+            ensure!(
+                matches!(
+                    write_err,
+                    SftpConfinementError::SymlinkEscapeRejected { .. }
+                ),
+                "write_text_file_confined({dir_link}/pwned.txt) expected SymlinkEscapeRejected, got {write_err:?}"
+            );
+
+            let mkdir_err = client
+                .mkdir_confined(&format!("{dir_link}/pwned-dir"), &allowed_roots)
+                .expect_err("mkdir_confined must reject symlink parent");
+            ensure!(
+                matches!(
+                    mkdir_err,
+                    SftpConfinementError::SymlinkEscapeRejected { .. }
+                ),
+                "mkdir_confined({dir_link}/pwned-dir) expected SymlinkEscapeRejected, got {mkdir_err:?}"
+            );
+
+            let rm_file_err = client
+                .remove_confined(&format!("{dir_link}/secret.txt"), false, &allowed_roots)
+                .expect_err("remove_confined(file) must reject symlink parent");
+            ensure!(
+                matches!(
+                    rm_file_err,
+                    SftpConfinementError::SymlinkEscapeRejected { .. }
+                ),
+                "remove_confined({dir_link}/secret.txt) expected SymlinkEscapeRejected, got {rm_file_err:?}"
+            );
+
+            let rm_dir_err = client
+                .remove_confined(dir_link, true, &allowed_roots)
+                .expect_err("remove_confined(dir) must reject symlink dir");
+            ensure!(
+                matches!(
+                    rm_dir_err,
+                    SftpConfinementError::SymlinkEscapeRejected { .. }
+                ),
+                "remove_confined({dir_link}, true) expected SymlinkEscapeRejected, got {rm_dir_err:?}"
+            );
+        }
+
+        context.phase("escaping file symlinks are blocked with zero mutation or leak");
+        #[cfg(unix)]
+        let file_links = [
+            "/allowed/virt-escape-file.txt",
+            "/allowed/real-escape-file.txt",
+        ];
+        #[cfg(not(unix))]
+        let file_links = ["/allowed/virt-escape-file.txt"];
+        for file_link in file_links {
+            let read_err = client
+                .read_text_file_confined(file_link, 4096, &allowed_roots)
+                .expect_err("read_text_file_confined must reject symlink file");
+            ensure!(
+                matches!(read_err, SftpConfinementError::SymlinkEscapeRejected { .. }),
+                "read_text_file_confined({file_link}) expected SymlinkEscapeRejected, got {read_err:?}"
+            );
+
+            let write_err = client
+                .write_text_file_confined(file_link, "PWNED", &allowed_roots)
+                .expect_err("write_text_file_confined must reject symlink file");
+            ensure!(
+                matches!(
+                    write_err,
+                    SftpConfinementError::SymlinkEscapeRejected { .. }
+                ),
+                "write_text_file_confined({file_link}) expected SymlinkEscapeRejected, got {write_err:?}"
+            );
+
+            let rm_err = client
+                .remove_confined(file_link, false, &allowed_roots)
+                .expect_err("remove_confined must reject symlink file");
+            ensure!(
+                matches!(rm_err, SftpConfinementError::SymlinkEscapeRejected { .. }),
+                "remove_confined({file_link}) expected SymlinkEscapeRejected, got {rm_err:?}"
+            );
+        }
+
+        // 确认外部与白名单外秘密文件零读取、零写入、零删除
+        ensure!(fs::read_to_string(&outside_dir_file)? == "OUTSIDE-DIR-SECRET");
+        ensure!(!outside_dir.join("pwned.txt").exists());
+        ensure!(!outside_dir.join("pwned-dir").exists());
+        ensure!(fs::read(&outside_sentinel)? == b"OUTSIDE-SFTP-ROOT");
+        ensure!(fs::read_to_string(&inside_secret_file)? == "INSIDE-OUTSIDE-ROOT-SECRET");
+        ensure!(!inside_secret_dir.join("pwned.txt").exists());
+        ensure!(!inside_secret_dir.join("pwned-dir").exists());
+
+        context.phase("relative, tilde, ~/.ssh, out-of-root absolute and /etc paths are rejected");
+        ensure!(matches!(
+            client.list_confined("/allowed", &[]),
+            Err(SftpConfinementError::EmptyAllowedRoots)
+        ));
+        for bad_syntax in ["allowed/normal.txt", "~", "~/.ssh", "~/.ssh/id_ed25519"] {
+            let err = client
+                .read_text_file_confined(bad_syntax, 4096, &allowed_roots)
+                .expect_err("invalid path syntax must be rejected");
+            ensure!(
+                matches!(err, SftpConfinementError::InvalidPath { .. }),
+                "expected InvalidPath for {bad_syntax:?}, got {err:?}"
+            );
+        }
+        for out_of_root in [
+            "/home/alice/secret.txt",
+            "/allowed2/other.txt",
+            "/inside-secret-dir/secret.txt",
+        ] {
+            let err = client
+                .read_text_file_confined(out_of_root, 4096, &allowed_roots)
+                .expect_err("out-of-root absolute path must be rejected");
+            ensure!(
+                matches!(err, SftpConfinementError::OutsideAllowedRoots { .. }),
+                "expected OutsideAllowedRoots for {out_of_root:?}, got {err:?}"
+            );
+        }
+        let broad_roots = vec!["/".to_owned()];
+        for sensitive in [
+            "/etc",
+            "/etc/passwd",
+            "/boot/vmlinuz",
+            "/home/alice/.ssh/authorized_keys",
+        ] {
+            let err = client
+                .list_confined(sensitive, &broad_roots)
+                .expect_err("sensitive system/ssh path must be rejected");
+            ensure!(
+                matches!(err, SftpConfinementError::SensitivePathRejected { .. }),
+                "expected SensitivePathRejected for {sensitive:?}, got {err:?}"
+            );
+        }
+
+        context.phase("unreadable directory fails closed with BackendVerificationUnsupported");
+        let denied_err = client
+            .list_confined("/allowed/denied-directory", &allowed_roots)
+            .expect_err("unreadable directory must fail closed");
+        ensure!(
+            matches!(
+                denied_err,
+                SftpConfinementError::BackendVerificationUnsupported { .. }
+            ),
+            "expected BackendVerificationUnsupported for denied-directory, got {denied_err:?}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires native ssh/sftp and fixture venv; loopback-only, run with --ignored"]
+fn real_sftp_write_semantics_and_rollback_diagnostics() -> Result<()> {
+    run_case(|context| {
+        context.trust("server_key.pub")?;
+        let client = context.client();
+
+        context.phase("normal create and overwrite report DirectAtomicOverwrite");
+        let write_dir = context.root.join("sftp/allowed-write");
+        fs::create_dir_all(&write_dir)?;
+        let write_roots = vec!["/allowed-write".to_owned()];
+        let create_outcome =
+            client.write_text_file_confined("/allowed-write/new.txt", "v1\n", &write_roots)?;
+        ensure!(create_outcome.semantics == SftpReplaceSemantics::DirectAtomicOverwrite);
+        ensure!(fs::read_to_string(write_dir.join("new.txt"))? == "v1\n");
+
+        let overwrite_outcome =
+            client.write_text_file_confined("/allowed-write/new.txt", "v2\n", &write_roots)?;
+        ensure!(overwrite_outcome.semantics == SftpReplaceSemantics::DirectAtomicOverwrite);
+        ensure!(fs::read_to_string(write_dir.join("new.txt"))? == "v2\n");
+
+        let local_bin = context.root.join("upload-outcome.bin");
+        fs::write(&local_bin, b"binary-v1")?;
+        let up_new = client.upload_with_outcome(&local_bin, "/allowed-write/blob.bin")?;
+        ensure!(up_new.semantics == SftpReplaceSemantics::DirectAtomicOverwrite);
+        fs::write(&local_bin, b"binary-v2")?;
+        let up_over = client.upload_with_outcome(&local_bin, "/allowed-write/blob.bin")?;
+        ensure!(up_over.semantics == SftpReplaceSemantics::DirectAtomicOverwrite);
+        ensure!(fs::read(write_dir.join("blob.bin"))? == b"binary-v2");
+        ensure!(temp_transfer_files(&write_dir)?.is_empty());
+
+        context.phase("SFTP v3-only overwrite falls back and reports BackupSwapWithRollback");
+        let v3_dir = context.root.join("sftp/v3-only");
+        fs::create_dir_all(&v3_dir)?;
+        let v3_cfg = v3_dir.join("app.conf");
+        fs::write(&v3_cfg, "old=v3\n")?;
+        let v3_roots = vec!["/v3-only".to_owned()];
+        let v3_outcome =
+            client.write_text_file_confined("/v3-only/app.conf", "new=v3\n", &v3_roots)?;
+        ensure!(
+            v3_outcome.semantics == SftpReplaceSemantics::BackupSwapWithRollback,
+            "expected BackupSwapWithRollback, got {v3_outcome:?}"
+        );
+        ensure!(
+            v3_outcome.note.contains("briefly not exist") || v3_outcome.note.contains("step 2"),
+            "BackupSwapWithRollback note must disclose non-atomic window: {}",
+            v3_outcome.note
+        );
+        ensure!(fs::read_to_string(&v3_cfg)? == "new=v3\n");
+        ensure!(temp_transfer_files(&v3_dir)?.is_empty());
+
+        context.phase("step-2 rename failure automatically rolls back original file");
+        let fail_dir = context.root.join("sftp/fail-commit");
+        fs::create_dir_all(&fail_dir)?;
+        let fail_cfg = fail_dir.join("config.toml");
+        fs::write(&fail_cfg, "original=1\n")?;
+        let fail_err = client
+            .write_text_file_with_outcome("/fail-commit/config.toml", "broken=2\n")
+            .expect_err("step-2 rename failure must fail");
+        let fail_msg = format!("{fail_err:#}");
+        ensure!(
+            fail_msg.contains("restored"),
+            "expected restored notice: {fail_msg}"
+        );
+        ensure!(fs::read_to_string(&fail_cfg)? == "original=1\n");
+        ensure!(temp_transfer_files(&fail_dir)?.is_empty());
+
+        context.phase("rollback rename failure preserves backup file and cites .nebulaterm-bak-*");
+        let rb_dir = context.root.join("sftp/fail-rollback");
+        fs::create_dir_all(&rb_dir)?;
+        let rb_cfg = rb_dir.join("config.toml");
+        fs::write(&rb_cfg, "precious=1\n")?;
+        let rb_err = client
+            .write_text_file_with_outcome("/fail-rollback/config.toml", "broken=3\n")
+            .expect_err("double commit+rollback failure must fail");
+        let rb_msg = format!("{rb_err:#}");
+        ensure!(
+            rb_msg.contains(".nebulaterm-bak-"),
+            "rollback failure error must cite .nebulaterm-bak-* path: {rb_msg}"
+        );
+        ensure!(
+            rb_msg.contains("rollback rename from backup failed"),
+            "rollback failure error must not swallow rollback failure: {rb_msg}"
+        );
+
+        let mut bak_files = Vec::new();
+        let mut part_files = Vec::new();
+        for entry in fs::read_dir(&rb_dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains(".nebulaterm-bak-") {
+                bak_files.push((name, entry.path()));
+            } else if name.ends_with(".part") {
+                part_files.push(entry.path());
+            }
+        }
+        ensure!(
+            part_files.is_empty(),
+            "temp .part file should be cleaned up on rollback failure: {part_files:?}"
+        );
+        ensure!(
+            bak_files.len() == 1,
+            "expected exactly 1 preserved backup file in fail-rollback, found {bak_files:?}"
+        );
+        let (bak_name, bak_path) = &bak_files[0];
+        ensure!(
+            rb_msg.contains(bak_name),
+            "error message must contain exact preserved backup filename {bak_name:?}: {rb_msg}"
+        );
+        ensure!(
+            fs::read_to_string(bak_path)? == "precious=1\n",
+            "preserved backup file must retain original bytes"
+        );
         Ok(())
     })
 }

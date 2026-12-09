@@ -25,7 +25,10 @@ pub use protocols::{
     SerialParity, SerialSession, SerialStopBits, TelnetCodec, TelnetSession, launch_rdp_session,
     list_serial_ports,
 };
-pub use sftp::{RemoteEntry, SftpClient};
+pub use sftp::{
+    RemoteEntry, SftpClient, SftpConfinementError, SftpReplaceSemantics, SftpWriteOutcome,
+    validate_confined_file_path, validate_confined_remote_path,
+};
 pub use terminal::{TerminalSession, TerminalViewport, ViewportCell};
 pub use tunnel::{Tunnel, TunnelBinding, TunnelManager, TunnelStatus};
 pub use zmodem::{

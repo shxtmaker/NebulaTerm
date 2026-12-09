@@ -350,7 +350,7 @@ mod tests {
         let mut store = Store::memory()?;
         let mut existing = source();
         existing.hosts[0].label = "Existing host with colliding ID".into();
-        existing.preferences.qoder_executable = "trusted-local-cli.exe".into();
+        existing.preferences.llm.model = "gpt-4o-mini".into();
         existing.preferences.terminal_font_size = 19.;
         store.save(&existing)?;
         let imported = source();

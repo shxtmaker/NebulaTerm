@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
@@ -136,6 +137,9 @@ pub struct Host {
     pub has_saved_password: bool,
     #[serde(default)]
     pub rdp_domain: Option<String>,
+    /// 允许 MCP / 内置 AI 助手访问该主机的远端绝对根目录白名单（默认为空 = 拒绝 MCP/AI SFTP 访问）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ai_sftp_allowed_roots: Vec<String>,
 }
 
 impl Default for Host {
@@ -155,6 +159,7 @@ impl Default for Host {
             serial: None,
             has_saved_password: false,
             rdp_domain: None,
+            ai_sftp_allowed_roots: Vec::new(),
         }
     }
 }
@@ -215,6 +220,9 @@ impl Host {
         {
             return Err(ValidationError("Invalid identity file path".into()));
         }
+        for root in &self.ai_sftp_allowed_roots {
+            validate_sftp_allowed_root(root)?;
+        }
         Ok(())
     }
 
@@ -258,6 +266,21 @@ impl Host {
             format!("{}@{address}", self.username)
         }
     }
+}
+
+pub fn validate_sftp_allowed_root(root: &str) -> Result<(), ValidationError> {
+    if root.is_empty()
+        || !root.starts_with('/')
+        || root.contains('\\')
+        || root.chars().any(|c| c.is_control() || c == '\0')
+        || root.split('/').any(|seg| seg == "..")
+    {
+        return Err(ValidationError(
+            "Allowed SFTP root must be a POSIX absolute path without '..', '\\', or control characters."
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn validate_endpoint(value: &str) -> Result<(), ValidationError> {
@@ -419,72 +442,451 @@ impl Default for WallpaperConfig {
     }
 }
 
+/// 凭据绑定的接收端范围（用于防改 URL / 覆盖导入偷渡旧凭据）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AiCliPreset {
-    pub id: String,
-    pub display_name: String,
-    pub default_executable: String,
+pub struct CredentialEndpointScope {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path_prefix: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+impl CredentialEndpointScope {
+    /// 从原始 HTTP/HTTPS URL 解析并规范化接收端范围；拒绝 userinfo `@`、非 http/https 协议及 `:0` 端口。
+    pub fn from_url(raw: &str) -> Result<Self, ValidationError> {
+        if raw.chars().any(char::is_control) {
+            return Err(ValidationError(
+                "Endpoint URL cannot contain control characters".into(),
+            ));
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.contains('\\')
+        {
+            return Err(ValidationError(
+                "Enter a valid http:// or https:// endpoint URL".into(),
+            ));
+        }
+        let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
+            return Err(ValidationError(
+                "Endpoint URL must start with http:// or https://".into(),
+            ));
+        };
+        let scheme = scheme_raw.to_ascii_lowercase();
+        let default_port = match scheme.as_str() {
+            "http" => 80,
+            "https" => 443,
+            _ => {
+                return Err(ValidationError(
+                    "Endpoint URL scheme must be http or https".into(),
+                ));
+            }
+        };
+
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        let path_and_more = &rest[auth_end..];
+        if authority.is_empty() {
+            return Err(ValidationError("Endpoint URL must include a host".into()));
+        }
+        if authority.contains('@') {
+            return Err(ValidationError(
+                "Endpoint URL must not contain userinfo (@)".into(),
+            ));
+        }
+
+        let (host, port) = parse_authority(authority, default_port)?;
+
+        let path_end = path_and_more
+            .find(['?', '#'])
+            .unwrap_or(path_and_more.len());
+        let raw_path = &path_and_more[..path_end];
+        let segments: Vec<&str> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.iter().any(|seg| *seg == "." || *seg == "..") {
+            return Err(ValidationError(
+                "Endpoint URL path cannot contain '.' or '..' segments".into(),
+            ));
+        }
+        let path_prefix = if segments.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", segments.join("/"))
+        };
+
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            path_prefix,
+        })
+    }
+
+    /// 判断接收端主机是否为本机环回地址（支持 `127.0.0.1`、`localhost`、`::1`、`[::1]`）。
+    pub fn is_loopback(&self) -> bool {
+        let host = self.host.as_str();
+        if host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return inner
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        }
+        host.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    }
+
+    /// 严格比对两个接收端范围是否完全一致。
+    pub fn matches(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16), ValidationError> {
+    if authority.starts_with('[') {
+        let Some(close_idx) = authority.find(']') else {
+            return Err(ValidationError("Invalid IPv6 host in endpoint URL".into()));
+        };
+        let ipv6_raw = &authority[1..close_idx];
+        let ipv6: std::net::Ipv6Addr = ipv6_raw
+            .parse()
+            .map_err(|_| ValidationError("Invalid IPv6 host in endpoint URL".into()))?;
+        let after_bracket = &authority[close_idx + 1..];
+        let port = if after_bracket.is_empty() {
+            default_port
+        } else if let Some(port_str) = after_bracket.strip_prefix(':') {
+            parse_nonzero_port(port_str)?
+        } else {
+            return Err(ValidationError(
+                "Invalid authority suffix after IPv6 host".into(),
+            ));
+        };
+        return Ok((format!("[{ipv6}]"), port));
+    }
+
+    if authority.contains('[') || authority.contains(']') {
+        return Err(ValidationError(
+            "Invalid host brackets in endpoint URL".into(),
+        ));
+    }
+
+    let (host_raw, port) = if let Some((h, port_str)) = authority.split_once(':') {
+        (h, parse_nonzero_port(port_str)?)
+    } else {
+        (authority, default_port)
+    };
+
+    let host = host_raw.to_ascii_lowercase();
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(ValidationError(
+            "Invalid hostname or IP address in endpoint URL".into(),
+        ));
+    }
+
+    Ok((host, port))
+}
+
+fn parse_nonzero_port(port_str: &str) -> Result<u16, ValidationError> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ValidationError(
+            "Endpoint port must be between 1 and 65535".into(),
+        ));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| ValidationError("Endpoint port must be between 1 and 65535".into()))?;
+    if port == 0 {
+        return Err(ValidationError(
+            "Endpoint port must be between 1 and 65535".into(),
+        ));
+    }
+    Ok(port)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
-pub struct AiCliSelection {
-    pub selected_id: String,
-    pub custom_executable: Option<PathBuf>,
+pub struct LlmConfig {
+    pub base_url: String,
+    pub model: String,
+    pub fast_model: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_saved_api_key: bool,
+    /// API Key 绑定确认时的接收端；与当前 `base_url` 不匹配时强制拒绝复用旧 Key。
+    pub api_key_bound_scope: Option<CredentialEndpointScope>,
+    pub timeout_secs: u64,
+    pub max_tool_rounds: u8,
+    pub max_tools_per_round: u8,
+    pub max_total_tool_calls: u8,
+    pub max_tool_result_bytes: usize,
+    pub max_turn_duration_secs: u64,
 }
 
-impl Default for AiCliSelection {
+impl Default for LlmConfig {
     fn default() -> Self {
         Self {
-            selected_id: "auto".into(),
-            custom_executable: None,
+            base_url: String::new(),
+            model: String::new(),
+            fast_model: String::new(),
+            has_saved_api_key: false,
+            api_key_bound_scope: None,
+            timeout_secs: 60,
+            max_tool_rounds: 8,
+            max_tools_per_round: 4,
+            max_total_tool_calls: 16,
+            max_tool_result_bytes: 65_536,
+            max_turn_duration_secs: 180,
         }
     }
 }
 
-pub fn default_ai_cli_presets() -> Vec<AiCliPreset> {
-    vec![
-        AiCliPreset {
-            id: "auto".into(),
-            display_name: "Auto Detect".into(),
-            default_executable: String::new(),
-        },
-        AiCliPreset {
-            id: "qodercli".into(),
-            display_name: "Qoder CLI".into(),
-            default_executable: "qodercli".into(),
-        },
-        AiCliPreset {
-            id: "claude".into(),
-            display_name: "Claude Code".into(),
-            default_executable: "claude".into(),
-        },
-        AiCliPreset {
-            id: "codex".into(),
-            display_name: "OpenAI Codex CLI".into(),
-            default_executable: "codex".into(),
-        },
-        AiCliPreset {
-            id: "gemini".into(),
-            display_name: "Gemini CLI".into(),
-            default_executable: "gemini".into(),
-        },
-        AiCliPreset {
-            id: "opencode".into(),
-            display_name: "OpenCode".into(),
-            default_executable: "opencode".into(),
-        },
-        AiCliPreset {
-            id: "aider".into(),
-            display_name: "Aider".into(),
-            default_executable: "aider".into(),
-        },
-        AiCliPreset {
-            id: "custom".into(),
-            display_name: "Custom Executable".into(),
-            default_executable: String::new(),
-        },
-    ]
+impl LlmConfig {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !self.base_url.trim().is_empty() {
+            CredentialEndpointScope::from_url(&self.base_url)?;
+        }
+        if self.model.chars().any(char::is_control) || self.fast_model.chars().any(char::is_control)
+        {
+            return Err(ValidationError(
+                "LLM model name cannot contain control characters".into(),
+            ));
+        }
+        if !(5..=300).contains(&self.timeout_secs) {
+            return Err(ValidationError(
+                "LLM timeout must be between 5 and 300 seconds".into(),
+            ));
+        }
+        if !(1..=20).contains(&self.max_tool_rounds) {
+            return Err(ValidationError(
+                "Max tool rounds must be between 1 and 20".into(),
+            ));
+        }
+        if !(1..=10).contains(&self.max_tools_per_round) {
+            return Err(ValidationError(
+                "Max tools per round must be between 1 and 10".into(),
+            ));
+        }
+        if !(1..=50).contains(&self.max_total_tool_calls) {
+            return Err(ValidationError(
+                "Max total tool calls must be between 1 and 50".into(),
+            ));
+        }
+        if self.max_tool_result_bytes == 0 || self.max_tool_result_bytes > 8 * 1024 * 1024 {
+            return Err(ValidationError(
+                "Max tool result bytes must be between 1 and 8388608".into(),
+            ));
+        }
+        if self.max_turn_duration_secs == 0 || self.max_turn_duration_secs > 3600 {
+            return Err(ValidationError(
+                "Max turn duration must be between 1 and 3600 seconds".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn is_configured(&self) -> bool {
+        !self.base_url.trim().is_empty() && !self.model.trim().is_empty()
+    }
+
+    pub fn endpoint_scope(&self) -> Result<Option<CredentialEndpointScope>, ValidationError> {
+        if self.base_url.trim().is_empty() {
+            Ok(None)
+        } else {
+            CredentialEndpointScope::from_url(&self.base_url).map(Some)
+        }
+    }
+
+    pub fn api_key_scope_matches(&self) -> bool {
+        let Ok(Some(current)) = self.endpoint_scope() else {
+            return false;
+        };
+        self.api_key_bound_scope
+            .as_ref()
+            .is_some_and(|bound| bound.matches(&current))
+    }
+}
+
+/// 外部 MCP 客户端访问 NebulaTerm 本地 MCP Server 的独立策略（默认全禁用写与越界读）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct ExternalMcpServerPolicy {
+    pub allow_write_tools: bool,
+    pub allow_cross_session_read: bool,
+    pub allow_sftp_read: bool,
+    pub allow_sftp_write: bool,
+    pub allow_snippet_content_read: bool,
+}
+
+/// 内置 AI 助手访问 NebulaTerm 内置工具的独立策略（与外部 MCP 策略完全隔离）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BuiltinAssistantPolicy {
+    pub allow_builtin_tools: bool,
+    pub allow_write_tools: bool,
+    pub allow_cross_host_read: bool,
+    pub allow_sftp_read: bool,
+    pub allow_sftp_write: bool,
+    pub allow_snippet_content_read: bool,
+}
+
+impl Default for BuiltinAssistantPolicy {
+    fn default() -> Self {
+        Self {
+            allow_builtin_tools: true,
+            allow_write_tools: true,
+            allow_cross_host_read: false,
+            allow_sftp_read: false,
+            allow_sftp_write: false,
+            allow_snippet_content_read: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct McpServerSettings {
+    pub enabled: bool,
+    pub port: u16,
+    pub external_policy: ExternalMcpServerPolicy,
+    pub max_terminal_lines: usize,
+    pub max_sftp_bytes: usize,
+}
+
+impl Default for McpServerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 38420,
+            external_policy: ExternalMcpServerPolicy::default(),
+            max_terminal_lines: 200,
+            max_sftp_bytes: 524_288,
+        }
+    }
+}
+
+impl McpServerSettings {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.port == 0 {
+            return Err(ValidationError(
+                "MCP server port must be between 1 and 65535".into(),
+            ));
+        }
+        if self.max_terminal_lines == 0 || self.max_terminal_lines > 1000 {
+            return Err(ValidationError(
+                "Max terminal lines must be between 1 and 1000".into(),
+            ));
+        }
+        if self.max_sftp_bytes == 0 || self.max_sftp_bytes > 4_194_304 {
+            return Err(ValidationError(
+                "Max SFTP bytes must be between 1 and 4194304".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum McpClientTransport {
+    #[default]
+    Stdio,
+    StreamableHttp,
+}
+
+/// 外部 MCP Server 已显式授权的工具指纹记录（任一字段变更自动撤销）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct ApprovedExternalToolGrant {
+    pub tool_name: String,
+    pub input_schema_sha256: String,
+    pub target_fingerprint: String,
+    pub granted_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct McpClientServerConfig {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub transport: McpClientTransport,
+    /// Stdio 字段（首次启动/变更后须独立启动确认，记录已确认指纹）。
+    pub command: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: BTreeMap<String, String>,
+    pub env_secret_keys: Vec<String>,
+    pub launch_confirmed_fingerprint: Option<String>,
+    /// Streamable HTTP 字段。
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub header_secret_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_saved_auth_token: bool,
+    pub auth_bound_scope: Option<CredentialEndpointScope>,
+    /// 显式逐工具授权清单（默认为空 = 所有工具每次均人工确认）。
+    pub approved_tools: Vec<ApprovedExternalToolGrant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CommandAssistSettings {
+    pub local_prediction_enabled: bool,
+    pub record_command_history: bool,
+    pub cross_host_history_enabled: bool,
+    pub nl_local_detect_enabled: bool,
+    pub nl_online_convert_enabled: bool,
+    pub llm_prediction_prefix_egress_enabled: bool,
+    pub llm_prediction_debounce_ms: u64,
+    pub nl_include_terminal_context: bool,
+    pub nl_terminal_context_lines: usize,
+    pub max_history_entries: usize,
+    /// 已确认的命令辅助在线外发端点快照（变更 LLM Base URL/Model 后自动失效需重新确认）。
+    pub online_egress_confirmed_scope: Option<CredentialEndpointScope>,
+}
+
+impl Default for CommandAssistSettings {
+    fn default() -> Self {
+        Self {
+            local_prediction_enabled: true,
+            record_command_history: true,
+            cross_host_history_enabled: false,
+            nl_local_detect_enabled: true,
+            nl_online_convert_enabled: false,
+            llm_prediction_prefix_egress_enabled: false,
+            llm_prediction_debounce_ms: 600,
+            nl_include_terminal_context: false,
+            nl_terminal_context_lines: 20,
+            max_history_entries: 2000,
+            online_egress_confirmed_scope: None,
+        }
+    }
+}
+
+impl CommandAssistSettings {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !(250..=2000).contains(&self.llm_prediction_debounce_ms) {
+            return Err(ValidationError(
+                "LLM prediction debounce must be between 250 and 2000 ms".into(),
+            ));
+        }
+        if !(5..=60).contains(&self.nl_terminal_context_lines) {
+            return Err(ValidationError(
+                "NL terminal context lines must be between 5 and 60".into(),
+            ));
+        }
+        if self.max_history_entries == 0 || self.max_history_entries > 50_000 {
+            return Err(ValidationError(
+                "Max history entries must be between 1 and 50000".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// 旧版默认更新仓库地址（用于历史本地工作区数据的一次性无损迁移）。
@@ -509,19 +911,21 @@ pub fn is_legacy_default_update_repo_url(url: &str) -> bool {
 pub struct Preferences {
     pub terminal_font_size: f32,
     pub terminal_scrollback: usize,
-    pub qoder_executable: PathBuf,
     pub language: String,
     pub theme_mode: ThemePreference,
     pub wallpaper: WallpaperConfig,
-    pub ai_cli_id: String,
-    pub ai_cli_executable: PathBuf,
-    pub allow_unisolated_ai_cli: bool,
     pub tray_keep_alive: bool,
     pub terminal_twemoji: bool,
     pub terminal_syntax_highlight: bool,
     pub auto_record_logs: bool,
     pub session_log_dir: Option<PathBuf>,
     pub update_repo_url: String,
+    pub llm: LlmConfig,
+    pub builtin_assistant_policy: BuiltinAssistantPolicy,
+    pub mcp_server: McpServerSettings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_clients: Vec<McpClientServerConfig>,
+    pub command_assist: CommandAssistSettings,
 }
 
 impl Default for Preferences {
@@ -529,45 +933,20 @@ impl Default for Preferences {
         Self {
             terminal_font_size: 14.0,
             terminal_scrollback: 10_000,
-            qoder_executable: PathBuf::new(),
             language: "zh-CN".into(),
             theme_mode: ThemePreference::Dark,
             wallpaper: WallpaperConfig::default(),
-            ai_cli_id: "auto".into(),
-            ai_cli_executable: PathBuf::new(),
-            allow_unisolated_ai_cli: false,
             tray_keep_alive: true,
             terminal_twemoji: true,
             terminal_syntax_highlight: true,
             auto_record_logs: false,
             session_log_dir: None,
             update_repo_url: DEFAULT_UPDATE_REPO_URL.into(),
-        }
-    }
-}
-
-impl Preferences {
-    /// 返回当前生效的 AI CLI 可执行路径，兼容旧版 `qoder_executable` 字段。
-    pub fn effective_ai_cli_executable(&self) -> &Path {
-        if !self.ai_cli_executable.as_os_str().is_empty() {
-            &self.ai_cli_executable
-        } else if !self.qoder_executable.as_os_str().is_empty() {
-            &self.qoder_executable
-        } else {
-            &self.ai_cli_executable
-        }
-    }
-
-    pub fn ai_cli_selection(&self) -> AiCliSelection {
-        let custom_executable = if self.ai_cli_id == "custom" {
-            let effective = self.effective_ai_cli_executable();
-            (!effective.as_os_str().is_empty()).then(|| effective.to_path_buf())
-        } else {
-            None
-        };
-        AiCliSelection {
-            selected_id: self.ai_cli_id.clone(),
-            custom_executable,
+            llm: LlmConfig::default(),
+            builtin_assistant_policy: BuiltinAssistantPolicy::default(),
+            mcp_server: McpServerSettings::default(),
+            mcp_clients: Vec::new(),
+            command_assist: CommandAssistSettings::default(),
         }
     }
 }
@@ -779,6 +1158,9 @@ mod tests {
                 "terminal_font_size": 15.0,
                 "terminal_scrollback": 5000,
                 "qoder_executable": "C:/tools/qodercli.exe",
+                "ai_cli_id": "claude",
+                "ai_cli_executable": "/usr/local/bin/claude",
+                "allow_unisolated_ai_cli": true,
                 "language": "zh-CN"
             }
         }"#;
@@ -787,27 +1169,34 @@ mod tests {
         assert_eq!(data.hosts[0].serial, None);
         assert!(!data.hosts[0].has_saved_password);
         assert_eq!(data.hosts[0].rdp_domain, None);
+        assert!(data.hosts[0].ai_sftp_allowed_roots.is_empty());
         assert!(!data.forwards[0].auto_start);
 
         let prefs = &data.preferences;
         assert_eq!(prefs.terminal_font_size, 15.0);
+        assert_eq!(prefs.terminal_scrollback, 5000);
         assert_eq!(prefs.theme_mode, ThemePreference::Dark);
         assert_eq!(prefs.wallpaper, WallpaperConfig::default());
-        assert_eq!(prefs.ai_cli_id, "auto");
-        assert_eq!(
-            prefs.effective_ai_cli_executable(),
-            Path::new("C:/tools/qodercli.exe")
-        );
         assert!(prefs.tray_keep_alive);
         assert!(prefs.terminal_twemoji);
         assert!(prefs.terminal_syntax_highlight);
         assert!(!prefs.auto_record_logs);
         assert_eq!(prefs.session_log_dir, None);
         assert_eq!(prefs.update_repo_url, DEFAULT_UPDATE_REPO_URL);
+        assert_eq!(prefs.llm, LlmConfig::default());
+        assert_eq!(
+            prefs.builtin_assistant_policy,
+            BuiltinAssistantPolicy::default()
+        );
+        assert_eq!(prefs.mcp_server, McpServerSettings::default());
+        assert!(prefs.mcp_clients.is_empty());
+        assert_eq!(prefs.command_assist, CommandAssistSettings::default());
 
         let serialized = serde_json::to_string(&data.hosts[0]).unwrap();
         assert!(!serialized.contains("has_saved_password"));
-        assert!(!default_ai_cli_presets().is_empty());
+        assert!(!serialized.contains("ai_sftp_allowed_roots"));
+        let serialized_prefs = serde_json::to_string(prefs).unwrap();
+        assert!(!serialized_prefs.contains("mcp_clients"));
         assert_eq!(
             DEFAULT_UPDATE_REPO_URL,
             "https://github.com/shxtmaker/NebulaTerm"
@@ -822,15 +1211,324 @@ mod tests {
         assert!(!is_legacy_default_update_repo_url(
             "https://gitea.example.com/team/NebulaTerm"
         ));
+    }
 
-        let default_prefs = Preferences::default();
-        assert!(default_prefs.ai_cli_executable.as_os_str().is_empty());
-        assert!(default_prefs.qoder_executable.as_os_str().is_empty());
+    #[test]
+    fn credential_endpoint_scope_normalizes_validates_and_checks_loopback() {
+        let https = CredentialEndpointScope::from_url("HTTPS://API.OpenAI.COM/v1/?api=1#top")
+            .expect("valid https url");
+        assert_eq!(https.scheme, "https");
+        assert_eq!(https.host, "api.openai.com");
+        assert_eq!(https.port, 443);
+        assert_eq!(https.path_prefix, "/v1");
+        assert!(!https.is_loopback());
+
+        let explicit_default =
+            CredentialEndpointScope::from_url("https://api.openai.com:443/v1").unwrap();
+        assert!(https.matches(&explicit_default));
+
+        let root_with_query =
+            CredentialEndpointScope::from_url("http://LocalHost?foo=bar#frag").unwrap();
+        assert_eq!(root_with_query.scheme, "http");
+        assert_eq!(root_with_query.host, "localhost");
+        assert_eq!(root_with_query.port, 80);
+        assert_eq!(root_with_query.path_prefix, "/");
+        assert!(root_with_query.is_loopback());
+
+        let ipv6 = CredentialEndpointScope::from_url("http://[::1]:11434/v1///chat/").unwrap();
+        assert_eq!(ipv6.scheme, "http");
+        assert_eq!(ipv6.host, "[::1]");
+        assert_eq!(ipv6.port, 11434);
+        assert_eq!(ipv6.path_prefix, "/v1/chat");
+        assert!(ipv6.is_loopback());
+
+        let ipv6_no_port = CredentialEndpointScope::from_url("https://[2001:DB8::1]/").unwrap();
+        assert_eq!(ipv6_no_port.host, "[2001:db8::1]");
+        assert_eq!(ipv6_no_port.port, 443);
+        assert_eq!(ipv6_no_port.path_prefix, "/");
+        assert!(!ipv6_no_port.is_loopback());
+
+        let ipv4_loopback =
+            CredentialEndpointScope::from_url("http://127.0.0.1:38420/mcp").unwrap();
+        assert!(ipv4_loopback.is_loopback());
+
+        let bare_ipv6_scope = CredentialEndpointScope {
+            scheme: "http".into(),
+            host: "::1".into(),
+            port: 38420,
+            path_prefix: "/mcp".into(),
+        };
+        assert!(bare_ipv6_scope.is_loopback());
+
+        let non_loopback_lookalike = CredentialEndpointScope {
+            scheme: "https".into(),
+            host: "localhost.evil.com".into(),
+            port: 443,
+            path_prefix: "/".into(),
+        };
+        assert!(!non_loopback_lookalike.is_loopback());
+
+        assert!(!https.matches(&ipv4_loopback));
         assert!(
-            default_prefs
-                .effective_ai_cli_executable()
-                .as_os_str()
-                .is_empty()
+            !https
+                .matches(&CredentialEndpointScope::from_url("https://api.openai.com/v2").unwrap())
         );
+
+        for invalid in [
+            "",
+            "api.openai.com/v1",
+            "ftp://files.example.com/pub",
+            "ws://127.0.0.1:8080/mcp",
+            "https://user:pass@api.openai.com/v1",
+            "https://token@api.openai.com/v1",
+            "https://api.openai.com:0/v1",
+            "http://[::1]:0/mcp",
+            "https://api.openai.com:/v1",
+            "https://api.openai.com:70000/v1",
+            "http://::1:8080/v1",
+            "http://[::1/v1",
+            "https://api.openai.com/v1/../v2",
+            "https://api.openai.com/v1\\v2",
+            "https://api.openai.com/v1\n",
+            "https://api.openai.com/v1\0",
+            "https:///v1",
+        ] {
+            assert!(
+                CredentialEndpointScope::from_url(invalid).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_validates_ai_sftp_allowed_roots() {
+        let valid_host = Host {
+            ai_sftp_allowed_roots: vec![
+                "/var/log".into(),
+                "/srv/app-data/".into(),
+                "/var/log..1".into(),
+                "/".into(),
+            ],
+            ..host()
+        };
+        assert!(valid_host.validate().is_ok());
+
+        for bad_root in [
+            "",
+            "var/log",
+            "./app",
+            "../etc",
+            "~",
+            "~/secrets",
+            "/..",
+            "/var/../etc",
+            "/var/..",
+            "/var\\log",
+            "/var/log\0",
+            "/var/log\n",
+            " /var/log",
+        ] {
+            let invalid_host = Host {
+                ai_sftp_allowed_roots: vec![bad_root.into()],
+                ..host()
+            };
+            assert!(
+                invalid_host.validate().is_err(),
+                "expected invalid SFTP root error for {bad_root:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_defaults_enforce_safe_by_default_policies_and_settings() {
+        let prefs: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(prefs, Preferences::default());
+
+        assert!(prefs.llm.base_url.is_empty());
+        assert!(prefs.llm.model.is_empty());
+        assert!(prefs.llm.fast_model.is_empty());
+        assert!(!prefs.llm.has_saved_api_key);
+        assert_eq!(prefs.llm.api_key_bound_scope, None);
+        assert_eq!(prefs.llm.timeout_secs, 60);
+        assert_eq!(prefs.llm.max_tool_rounds, 8);
+        assert_eq!(prefs.llm.max_tools_per_round, 4);
+        assert_eq!(prefs.llm.max_total_tool_calls, 16);
+        assert_eq!(prefs.llm.max_tool_result_bytes, 65_536);
+        assert_eq!(prefs.llm.max_turn_duration_secs, 180);
+        assert!(prefs.llm.validate().is_ok());
+        assert!(!prefs.llm.is_configured());
+
+        let ext = &prefs.mcp_server.external_policy;
+        assert!(!ext.allow_write_tools);
+        assert!(!ext.allow_cross_session_read);
+        assert!(!ext.allow_sftp_read);
+        assert!(!ext.allow_sftp_write);
+        assert!(!ext.allow_snippet_content_read);
+
+        let builtin = &prefs.builtin_assistant_policy;
+        assert!(builtin.allow_builtin_tools);
+        assert!(builtin.allow_write_tools);
+        assert!(!builtin.allow_cross_host_read);
+        assert!(!builtin.allow_sftp_read);
+        assert!(!builtin.allow_sftp_write);
+        assert!(!builtin.allow_snippet_content_read);
+
+        assert!(!prefs.mcp_server.enabled);
+        assert_eq!(prefs.mcp_server.port, 38420);
+        assert_eq!(prefs.mcp_server.max_terminal_lines, 200);
+        assert_eq!(prefs.mcp_server.max_sftp_bytes, 524_288);
+        assert!(prefs.mcp_server.validate().is_ok());
+
+        let partial_builtin: BuiltinAssistantPolicy = serde_json::from_str("{}").unwrap();
+        assert_eq!(partial_builtin, BuiltinAssistantPolicy::default());
+
+        let imported_mcp_client: McpClientServerConfig = serde_json::from_str(
+            r#"{"id":"srv1","name":"External","command":"npx","args":["-y","pkg"]}"#,
+        )
+        .unwrap();
+        assert!(!imported_mcp_client.enabled);
+        assert_eq!(imported_mcp_client.transport, McpClientTransport::Stdio);
+        assert!(!imported_mcp_client.has_saved_auth_token);
+        assert_eq!(imported_mcp_client.auth_bound_scope, None);
+        assert_eq!(imported_mcp_client.launch_confirmed_fingerprint, None);
+        assert!(imported_mcp_client.approved_tools.is_empty());
+
+        let assist = &prefs.command_assist;
+        assert!(assist.local_prediction_enabled);
+        assert!(assist.record_command_history);
+        assert!(!assist.cross_host_history_enabled);
+        assert!(assist.nl_local_detect_enabled);
+        assert!(!assist.nl_online_convert_enabled);
+        assert!(!assist.llm_prediction_prefix_egress_enabled);
+        assert_eq!(assist.llm_prediction_debounce_ms, 600);
+        assert!(!assist.nl_include_terminal_context);
+        assert_eq!(assist.nl_terminal_context_lines, 20);
+        assert_eq!(assist.max_history_entries, 2000);
+        assert_eq!(assist.online_egress_confirmed_scope, None);
+        assert!(assist.validate().is_ok());
+    }
+
+    #[test]
+    fn validates_llm_mcp_server_and_command_assist_bounds() {
+        let scope = CredentialEndpointScope::from_url("https://api.openai.com/v1").unwrap();
+        let configured_llm = LlmConfig {
+            base_url: "https://api.openai.com/v1/".into(),
+            model: "gpt-4o-mini".into(),
+            has_saved_api_key: true,
+            api_key_bound_scope: Some(scope),
+            ..LlmConfig::default()
+        };
+        assert!(configured_llm.validate().is_ok());
+        assert!(configured_llm.is_configured());
+        assert!(configured_llm.api_key_scope_matches());
+
+        let changed_llm = LlmConfig {
+            base_url: "https://evil.example.com/v1".into(),
+            ..configured_llm
+        };
+        assert!(!changed_llm.api_key_scope_matches());
+
+        for bad_llm in [
+            LlmConfig {
+                base_url: "ftp://bad.example.com".into(),
+                ..LlmConfig::default()
+            },
+            LlmConfig {
+                model: "bad\nmodel".into(),
+                ..LlmConfig::default()
+            },
+            LlmConfig {
+                timeout_secs: 4,
+                ..LlmConfig::default()
+            },
+            LlmConfig {
+                timeout_secs: 301,
+                ..LlmConfig::default()
+            },
+            LlmConfig {
+                max_tool_rounds: 0,
+                ..LlmConfig::default()
+            },
+            LlmConfig {
+                max_tool_rounds: 21,
+                ..LlmConfig::default()
+            },
+            LlmConfig {
+                max_tools_per_round: 0,
+                ..LlmConfig::default()
+            },
+            LlmConfig {
+                max_tools_per_round: 11,
+                ..LlmConfig::default()
+            },
+            LlmConfig {
+                max_total_tool_calls: 0,
+                ..LlmConfig::default()
+            },
+            LlmConfig {
+                max_total_tool_calls: 51,
+                ..LlmConfig::default()
+            },
+            LlmConfig {
+                max_tool_result_bytes: 0,
+                ..LlmConfig::default()
+            },
+            LlmConfig {
+                max_turn_duration_secs: 0,
+                ..LlmConfig::default()
+            },
+        ] {
+            assert!(bad_llm.validate().is_err());
+        }
+
+        for bad_mcp in [
+            McpServerSettings {
+                port: 0,
+                ..McpServerSettings::default()
+            },
+            McpServerSettings {
+                max_terminal_lines: 0,
+                ..McpServerSettings::default()
+            },
+            McpServerSettings {
+                max_terminal_lines: 1001,
+                ..McpServerSettings::default()
+            },
+            McpServerSettings {
+                max_sftp_bytes: 0,
+                ..McpServerSettings::default()
+            },
+            McpServerSettings {
+                max_sftp_bytes: 4_194_305,
+                ..McpServerSettings::default()
+            },
+        ] {
+            assert!(bad_mcp.validate().is_err());
+        }
+
+        for bad_assist in [
+            CommandAssistSettings {
+                llm_prediction_debounce_ms: 249,
+                ..CommandAssistSettings::default()
+            },
+            CommandAssistSettings {
+                llm_prediction_debounce_ms: 2001,
+                ..CommandAssistSettings::default()
+            },
+            CommandAssistSettings {
+                nl_terminal_context_lines: 4,
+                ..CommandAssistSettings::default()
+            },
+            CommandAssistSettings {
+                nl_terminal_context_lines: 61,
+                ..CommandAssistSettings::default()
+            },
+            CommandAssistSettings {
+                max_history_entries: 0,
+                ..CommandAssistSettings::default()
+            },
+        ] {
+            assert!(bad_assist.validate().is_err());
+        }
     }
 }

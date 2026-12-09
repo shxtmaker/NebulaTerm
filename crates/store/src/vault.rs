@@ -1,11 +1,13 @@
 use crate::Store;
 use anyhow::{Context, Result, ensure};
+use core_model::CredentialEndpointScope;
 use rusqlite::{OptionalExtension, params};
 use std::fmt;
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const VAULT_DOMAIN_TAG: &[u8] = b"qshell-host-vault-v1:";
+const SECRET_DOMAIN_TAG: &[u8] = b"nebulaterm-secret-v1:";
 pub const MASTER_KEY_LEN: usize = 32;
 
 #[cfg(windows)]
@@ -27,6 +29,14 @@ pub enum VaultError {
     MasterKeyMissing,
     #[error("System keyring failed master-key verification: {0}")]
     KeyringVerificationFailed(String),
+    #[error(
+        "Credential '{secret_key}' endpoint scope mismatch (expected {expected}, actual {actual:?})"
+    )]
+    ScopeMismatch {
+        secret_key: String,
+        expected: String,
+        actual: Option<String>,
+    },
 }
 
 pub fn is_legacy_credential_error(error: &anyhow::Error) -> bool {
@@ -52,6 +62,15 @@ pub fn is_master_key_missing_error(error: &anyhow::Error) -> bool {
         matches!(
             cause.downcast_ref::<VaultError>(),
             Some(VaultError::MasterKeyMissing)
+        )
+    })
+}
+
+pub fn is_scope_mismatch_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<VaultError>(),
+            Some(VaultError::ScopeMismatch { .. })
         )
     })
 }
@@ -183,14 +202,140 @@ impl Store {
         let Some(blob) = secret else {
             return Ok(None);
         };
+        let aad = entropy_for_host(host_id);
         let plaintext = if let Some(provider) = &self.key_provider {
-            aead_vault::unprotect_with_provider(provider.as_ref(), host_id, &blob)?
+            aead_vault::unprotect_with_provider_aad(provider.as_ref(), &aad, &blob)?
         } else {
-            unprotect_secret(host_id, &blob)?
+            unprotect_secret_with_aad(&aad, &blob)?
         };
         match std::str::from_utf8(plaintext.as_slice()) {
             Ok(password) => Ok(Some(password.to_owned())),
             Err(_) => anyhow::bail!("Stored host password is not valid UTF-8"),
+        }
+    }
+
+    /// 保存绑定接收端的通用凭据（Windows 走 DPAPI，非 Windows 走系统密钥环主密钥 + AEAD，使用独立域标签 `nebulaterm-secret-v1:`）。
+    pub fn save_scoped_secret(
+        &self,
+        secret_key: &str,
+        scope: Option<&CredentialEndpointScope>,
+        secret: &str,
+    ) -> Result<()> {
+        validate_secret_key(secret_key)?;
+        let bound_scope_json = scope
+            .map(serde_json::to_string)
+            .transpose()
+            .context("Serialize credential endpoint scope")?;
+        let aad = entropy_for_scoped_secret(secret_key, scope);
+        let encrypted = if let Some(provider) = &self.key_provider {
+            aead_vault::protect_with_provider_aad(provider.as_ref(), &aad, secret.as_bytes())?
+        } else {
+            protect_secret_with_aad(&aad, secret.as_bytes())?
+        };
+        self.connection
+            .execute(
+                "INSERT INTO secret_entries (secret_key, bound_scope, secret, updated_at)
+                 VALUES (?1, ?2, ?3, datetime('now'))
+                 ON CONFLICT(secret_key) DO UPDATE SET
+                    bound_scope = excluded.bound_scope,
+                    secret = excluded.secret,
+                    updated_at = excluded.updated_at",
+                params![secret_key, bound_scope_json, encrypted],
+            )
+            .context("Save scoped secret")?;
+        Ok(())
+    }
+
+    /// 读取并解密绑定接收端的通用凭据；解密前先校验 `bound_scope`，不匹配时返回 `VaultError::ScopeMismatch` 并拒绝解密。
+    pub fn load_scoped_secret(
+        &self,
+        secret_key: &str,
+        expected_scope: Option<&CredentialEndpointScope>,
+    ) -> Result<Option<Zeroizing<String>>> {
+        validate_secret_key(secret_key)?;
+        let row: Option<(Option<String>, Vec<u8>)> = self
+            .connection
+            .query_row(
+                "SELECT bound_scope, secret FROM secret_entries WHERE secret_key = ?1",
+                [secret_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .context("Query scoped secret")?;
+        let Some((bound_scope_raw, blob)) = row else {
+            return Ok(None);
+        };
+        let actual_scope = parse_bound_scope(bound_scope_raw.as_deref())?;
+        if actual_scope.as_ref() != expected_scope {
+            return Err(VaultError::ScopeMismatch {
+                secret_key: secret_key.to_owned(),
+                expected: format_expected_scope(expected_scope),
+                actual: actual_scope.as_ref().map(format_scope),
+            }
+            .into());
+        }
+        let aad = entropy_for_scoped_secret(secret_key, actual_scope.as_ref());
+        let mut plaintext = if let Some(provider) = &self.key_provider {
+            aead_vault::unprotect_with_provider_aad(provider.as_ref(), &aad, &blob)?
+        } else {
+            unprotect_secret_with_aad(&aad, &blob)?
+        };
+        let bytes = std::mem::take(&mut *plaintext);
+        match String::from_utf8(bytes) {
+            Ok(secret) => Ok(Some(Zeroizing::new(secret))),
+            Err(err) => {
+                let mut invalid = err.into_bytes();
+                invalid.zeroize();
+                anyhow::bail!("Stored scoped secret is not valid UTF-8")
+            }
+        }
+    }
+
+    /// 删除指定 `secret_key` 的通用凭据（若不存在则静默成功）。
+    pub fn delete_scoped_secret(&self, secret_key: &str) -> Result<()> {
+        validate_secret_key(secret_key)?;
+        self.connection
+            .execute(
+                "DELETE FROM secret_entries WHERE secret_key = ?1",
+                [secret_key],
+            )
+            .context("Delete scoped secret")?;
+        Ok(())
+    }
+
+    /// 检查指定 `secret_key` 是否已保存在 `secret_entries` 中。
+    pub fn has_scoped_secret(&self, secret_key: &str) -> Result<bool> {
+        validate_secret_key(secret_key)?;
+        let exists: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT 1 FROM secret_entries WHERE secret_key = ?1 LIMIT 1",
+                [secret_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("Check scoped secret existence")?;
+        Ok(exists.is_some())
+    }
+
+    /// 读取指定 `secret_key` 当前记录的接收端绑定范围（未保存或无绑定范围时返回 `Ok(None)`）。
+    pub fn scoped_secret_bound_scope(
+        &self,
+        secret_key: &str,
+    ) -> Result<Option<CredentialEndpointScope>> {
+        validate_secret_key(secret_key)?;
+        let bound_scope_raw: Option<Option<String>> = self
+            .connection
+            .query_row(
+                "SELECT bound_scope FROM secret_entries WHERE secret_key = ?1",
+                [secret_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("Query scoped secret bound scope")?;
+        match bound_scope_raw.flatten() {
+            None => Ok(None),
+            Some(raw) => parse_bound_scope(Some(&raw)),
         }
     }
 
@@ -243,10 +388,11 @@ pub(crate) fn encrypt_host_password_with(
     password: &str,
 ) -> Result<Vec<u8>> {
     validate_host_id(host_id)?;
+    let aad = entropy_for_host(host_id);
     if let Some(provider) = provider {
-        aead_vault::protect_with_provider(provider, host_id, password.as_bytes())
+        aead_vault::protect_with_provider_aad(provider, &aad, password.as_bytes())
     } else {
-        protect_secret(host_id, password.as_bytes())
+        protect_secret_with_aad(&aad, password.as_bytes())
     }
 }
 
@@ -291,12 +437,42 @@ fn delete_host_password_on(connection: &rusqlite::Connection, host_id: &str) -> 
     Ok(())
 }
 
-fn validate_host_id(host_id: &str) -> Result<()> {
+fn validate_identifier(value: &str, label: &str) -> Result<()> {
     ensure!(
-        !host_id.trim().is_empty() && !host_id.chars().any(char::is_control),
-        "Host ID is required and cannot contain control characters"
+        !value.trim().is_empty() && !value.chars().any(char::is_control),
+        "{label} is required and cannot contain control characters"
     );
     Ok(())
+}
+
+fn validate_host_id(host_id: &str) -> Result<()> {
+    validate_identifier(host_id, "Host ID")
+}
+
+fn validate_secret_key(secret_key: &str) -> Result<()> {
+    validate_identifier(secret_key, "Secret key")
+}
+
+fn parse_bound_scope(raw: Option<&str>) -> Result<Option<CredentialEndpointScope>> {
+    let Some(json) = raw else {
+        return Ok(None);
+    };
+    let scope: CredentialEndpointScope =
+        serde_json::from_str(json).context("Parse stored credential endpoint scope")?;
+    Ok(Some(scope))
+}
+
+fn format_scope(scope: &CredentialEndpointScope) -> String {
+    format!(
+        "{}://{}:{}{}",
+        scope.scheme, scope.host, scope.port, scope.path_prefix
+    )
+}
+
+fn format_expected_scope(scope: Option<&CredentialEndpointScope>) -> String {
+    scope
+        .map(format_scope)
+        .unwrap_or_else(|| "<none>".to_owned())
 }
 
 fn entropy_for_host(host_id: &str) -> Vec<u8> {
@@ -306,29 +482,52 @@ fn entropy_for_host(host_id: &str) -> Vec<u8> {
     entropy
 }
 
-#[cfg(windows)]
-fn protect_secret(host_id: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
-    dpapi::protect(host_id, plaintext)
+fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn entropy_for_scoped_secret(secret_key: &str, scope: Option<&CredentialEndpointScope>) -> Vec<u8> {
+    let mut entropy = Vec::with_capacity(SECRET_DOMAIN_TAG.len() + secret_key.len() + 64);
+    entropy.extend_from_slice(SECRET_DOMAIN_TAG);
+    push_len_prefixed(&mut entropy, secret_key.as_bytes());
+    match scope {
+        None => entropy.push(0),
+        Some(scope) => {
+            entropy.push(1);
+            push_len_prefixed(&mut entropy, scope.scheme.as_bytes());
+            push_len_prefixed(&mut entropy, scope.host.as_bytes());
+            entropy.extend_from_slice(&scope.port.to_le_bytes());
+            push_len_prefixed(&mut entropy, scope.path_prefix.as_bytes());
+        }
+    }
+    entropy
 }
 
 #[cfg(windows)]
-fn unprotect_secret(host_id: &str, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    dpapi::unprotect(host_id, blob)
+fn protect_secret_with_aad(aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+    dpapi::protect_aad(aad, plaintext)
+}
+
+#[cfg(windows)]
+fn unprotect_secret_with_aad(aad: &[u8], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    dpapi::unprotect_aad(aad, blob)
 }
 
 #[cfg(not(windows))]
-fn protect_secret(host_id: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
-    aead_vault::protect_with_provider(&os_keyring::OsKeyringProvider, host_id, plaintext)
+fn protect_secret_with_aad(aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+    aead_vault::protect_with_provider_aad(&os_keyring::OsKeyringProvider, aad, plaintext)
 }
 
 #[cfg(not(windows))]
-fn unprotect_secret(host_id: &str, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    aead_vault::unprotect_with_provider(&os_keyring::OsKeyringProvider, host_id, blob)
+fn unprotect_secret_with_aad(aad: &[u8], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    aead_vault::unprotect_with_provider_aad(&os_keyring::OsKeyringProvider, aad, blob)
 }
 
 #[cfg(windows)]
 mod dpapi {
-    use super::{DPAPI_PREFIX, LEGACY_FALLBACK_PREFIX, VaultError, entropy_for_host};
+    use super::{DPAPI_PREFIX, LEGACY_FALLBACK_PREFIX, VaultError};
     use anyhow::{Context, Result, ensure};
     use std::ffi::c_void;
     use zeroize::{Zeroize, Zeroizing};
@@ -403,12 +602,11 @@ mod dpapi {
         Ok(DataBlob { cb_data, pb_data })
     }
 
-    pub(super) fn protect(host_id: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
+    pub(super) fn protect_aad(entropy: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
         let mut dummy_in = 0u8;
         let mut dummy_entropy = 0u8;
-        let entropy = entropy_for_host(host_id);
         let data_in = make_input_blob(plaintext, &mut dummy_in)?;
-        let entropy_blob = make_input_blob(&entropy, &mut dummy_entropy)?;
+        let entropy_blob = make_input_blob(entropy, &mut dummy_entropy)?;
         let mut raw_out = DataBlob {
             cb_data: 0,
             pb_data: std::ptr::null_mut(),
@@ -440,7 +638,7 @@ mod dpapi {
         Ok(out)
     }
 
-    pub(super) fn unprotect(host_id: &str, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    pub(super) fn unprotect_aad(entropy: &[u8], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         if blob.starts_with(LEGACY_FALLBACK_PREFIX) {
             return Err(VaultError::LegacyFormatUnsupported.into());
         }
@@ -451,9 +649,8 @@ mod dpapi {
 
         let mut dummy_in = 0u8;
         let mut dummy_entropy = 0u8;
-        let entropy = entropy_for_host(host_id);
         let data_in = make_input_blob(cipher, &mut dummy_in)?;
-        let entropy_blob = make_input_blob(&entropy, &mut dummy_entropy)?;
+        let entropy_blob = make_input_blob(entropy, &mut dummy_entropy)?;
         let mut raw_out = DataBlob {
             cb_data: 0,
             pb_data: std::ptr::null_mut(),
@@ -489,7 +686,7 @@ mod dpapi {
 pub(crate) mod aead_vault {
     use super::{
         KEYRING_AEAD_PREFIX, KeyLookup, LEGACY_FALLBACK_PREFIX, MASTER_KEY_LEN, MasterKey,
-        MasterKeyProvider, VaultError, entropy_for_host,
+        MasterKeyProvider, VaultError,
     };
     use anyhow::{Context, Result, anyhow, ensure};
     use chacha20poly1305::{
@@ -559,23 +756,22 @@ pub(crate) mod aead_vault {
         }
     }
 
-    pub(crate) fn protect_with_provider(
+    pub(crate) fn protect_with_provider_aad(
         provider: &dyn MasterKeyProvider,
-        host_id: &str,
+        aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>> {
         let master_key = get_or_create_master_key(provider)?;
         let mut nonce_bytes = [0u8; NONCE_LEN];
         getrandom::getrandom(&mut nonce_bytes)
             .map_err(|err| anyhow!("Generate random AEAD nonce: {err}"))?;
-        let aad = entropy_for_host(host_id);
         let cipher = ChaCha20Poly1305::new(master_key.as_bytes().into());
         let ciphertext = cipher
             .encrypt(
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
                     msg: plaintext,
-                    aad: &aad,
+                    aad,
                 },
             )
             .map_err(|_| anyhow!("AEAD encryption failed"))?;
@@ -587,9 +783,9 @@ pub(crate) mod aead_vault {
         Ok(out)
     }
 
-    pub(crate) fn unprotect_with_provider(
+    pub(crate) fn unprotect_with_provider_aad(
         provider: &dyn MasterKeyProvider,
-        host_id: &str,
+        aad: &[u8],
         blob: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>> {
         if blob.starts_with(LEGACY_FALLBACK_PREFIX) {
@@ -604,14 +800,13 @@ pub(crate) mod aead_vault {
         );
         let (nonce_slice, ciphertext) = payload.split_at(NONCE_LEN);
         let master_key = load_existing_master_key(provider)?;
-        let aad = entropy_for_host(host_id);
         let cipher = ChaCha20Poly1305::new(master_key.as_bytes().into());
         let plaintext = cipher
             .decrypt(
                 Nonce::from_slice(nonce_slice),
                 Payload {
                     msg: ciphertext,
-                    aad: &aad,
+                    aad,
                 },
             )
             .map_err(|_| anyhow!("AEAD credential integrity verification failed"))?;

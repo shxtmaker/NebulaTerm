@@ -79,39 +79,9 @@ fn port_number(text: &str, label: &str) -> Result<u16> {
 #[cfg(test)]
 fn parse_preferences(
     previous: &core_model::Preferences,
-    cli: &str,
     font: &str,
     scrollback: &str,
 ) -> Result<core_model::Preferences> {
-    let cli = cli.trim();
-    ensure!(
-        !cli.is_empty() && !cli.chars().any(char::is_control),
-        "Enter a CLI executable path or executable name."
-    );
-    let path = PathBuf::from(cli);
-    ensure!(
-        path.is_absolute()
-            || (path.components().count() == 1 && !cli.chars().any(char::is_whitespace)),
-        "Use an absolute executable path or a name on PATH, not a command with arguments."
-    );
-    ensure!(
-        path.file_name().is_some() && !matches!(cli, "." | ".."),
-        "Choose an executable, not a directory."
-    );
-    let extension = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    ensure!(
-        !matches!(extension.as_str(), "cmd" | "bat" | "ps1" | "sh"),
-        "Choose a trusted native executable, not a shell script."
-    );
-    #[cfg(windows)]
-    ensure!(
-        extension.is_empty() || extension == "exe",
-        "Choose the native Qoder .exe or its executable name on PATH."
-    );
     let font = font
         .trim()
         .parse::<f32>()
@@ -129,7 +99,6 @@ fn parse_preferences(
         "Scrollback must be from 100 to 100000 lines."
     );
     Ok(core_model::Preferences {
-        qoder_executable: path,
         terminal_font_size: font,
         terminal_scrollback: scrollback,
         ..previous.clone()
@@ -644,7 +613,7 @@ impl Workspace {
                     failures.push(format!(
                         "{}: {}",
                         forward.name,
-                        qoder_ai::redact_context(&format!("{error:#}"))
+                        nebulaterm_ai::redact_context(&format!("{error:#}"))
                     ));
                 }
             }
@@ -791,7 +760,7 @@ impl Workspace {
                 );
             }
             Err(error) => {
-                let detail = qoder_ai::redact_context(&format!("{error:#}"));
+                let detail = nebulaterm_ai::redact_context(&format!("{error:#}"));
                 self.message(
                     match lang {
                         Lang::Zh => format!("端口转发启动失败：{detail}"),
@@ -860,7 +829,7 @@ impl Workspace {
                 .find(|item| item.id == id)
                 .map(|item| item.host_id.clone());
             if let Some(error) = error {
-                let detail = qoder_ai::redact_context(&error);
+                let detail = nebulaterm_ai::redact_context(&error);
                 self.message(
                     match lang {
                         Lang::Zh => format!("端口转发已退出：{detail}"),
@@ -1975,14 +1944,14 @@ mod tests {
         assert_eq!(port_number("65535", "Port").unwrap(), 65535);
         let previous = Preferences::default();
         for text in ["NaN", "inf", "0", "33"] {
-            assert!(parse_preferences(&previous, "qodercli", text, "10000").is_err());
+            assert!(parse_preferences(&previous, text, "10000").is_err());
         }
         for text in ["0", "99", "100001", "1.5"] {
-            assert!(parse_preferences(&previous, "qodercli", "14", text).is_err());
+            assert!(parse_preferences(&previous, "14", text).is_err());
         }
-        assert!(parse_preferences(&previous, "qodercli --unsafe", "14", "10000").is_err());
-        assert!(parse_preferences(&previous, "qodercli.cmd", "14", "10000").is_err());
-        assert!(parse_preferences(&previous, "qodercli", "14.5", "10000").is_ok());
+        let ok = parse_preferences(&previous, "14.5", "10000").unwrap();
+        assert_eq!(ok.terminal_font_size, 14.5);
+        assert_eq!(ok.terminal_scrollback, 10000);
     }
 
     #[test]

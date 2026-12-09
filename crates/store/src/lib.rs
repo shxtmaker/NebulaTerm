@@ -5,9 +5,9 @@ use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
     fmt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 mod import;
@@ -19,10 +19,74 @@ pub use ssh_config::{import_ssh_config, try_import_ssh_config};
 pub use vault::{
     CredentialAction, KeyLookup, MASTER_KEY_LEN, MasterKey, MasterKeyProvider,
     OwnedCredentialAction, VaultError, is_keyring_unavailable_error, is_legacy_credential_error,
-    is_master_key_missing_error,
+    is_master_key_missing_error, is_scope_mismatch_error,
 };
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
+
+const HOST_CREDENTIALS_TABLE_SQL: &str = "
+CREATE TABLE host_credentials (
+    host_id TEXT PRIMARY KEY,
+    secret BLOB NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);";
+
+const V6_NEW_TABLES_SQL: &str = "
+CREATE TABLE secret_entries (
+    secret_key TEXT PRIMARY KEY,
+    bound_scope TEXT,
+    secret BLOB NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE command_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_key TEXT NOT NULL,
+    host_id TEXT,
+    command TEXT NOT NULL,
+    use_count INTEGER NOT NULL DEFAULT 1,
+    last_used_at INTEGER NOT NULL,
+    UNIQUE(scope_key, command)
+);
+CREATE INDEX idx_command_history_scope_recent
+    ON command_history (scope_key, last_used_at DESC, use_count DESC, id DESC);";
+
+const SCHEMA_V6_ALL_TABLES_SQL: &str = "
+CREATE TABLE workspace (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    revision INTEGER NOT NULL DEFAULT 1,
+    data TEXT NOT NULL
+);
+CREATE TABLE audit_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    timestamp TEXT NOT NULL,
+    host_id TEXT,
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    outcome TEXT NOT NULL
+);
+CREATE TABLE host_credentials (
+    host_id TEXT PRIMARY KEY,
+    secret BLOB NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE secret_entries (
+    secret_key TEXT PRIMARY KEY,
+    bound_scope TEXT,
+    secret BLOB NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE command_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_key TEXT NOT NULL,
+    host_id TEXT,
+    command TEXT NOT NULL,
+    use_count INTEGER NOT NULL DEFAULT 1,
+    last_used_at INTEGER NOT NULL,
+    UNIQUE(scope_key, command)
+);
+CREATE INDEX idx_command_history_scope_recent
+    ON command_history (scope_key, last_used_at DESC, use_count DESC, id DESC);";
 
 /// 保存工作区时检测到并发修改冲突。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +129,32 @@ pub struct AuditPage {
     pub next_before_sequence: Option<i64>,
 }
 
+/// 单条命令历史记录（按非空 `scope_key` 隔离本地与各远程主机历史）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandHistoryEntry {
+    pub id: i64,
+    pub scope_key: String,
+    pub host_id: Option<String>,
+    pub command: String,
+    pub use_count: i64,
+    pub last_used_at: i64,
+}
+
+/// 将可选主机 ID 规范化为非空 `command_history.scope_key`（`local` 或 `host:<id>`）。
+pub fn command_history_scope_key(host_id: Option<&str>) -> String {
+    match host_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => format!("host:{id}"),
+        None => "local".to_owned(),
+    }
+}
+
+fn normalize_history_scope(host_id: Option<&str>) -> (String, Option<String>) {
+    match host_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => (format!("host:{id}"), Some(id.to_owned())),
+        None => ("local".to_owned(), None),
+    }
+}
+
 pub struct Store {
     connection: Connection,
     revision: Cell<i64>,
@@ -76,12 +166,15 @@ impl Store {
         let path = path.as_ref();
         let connection = Connection::open(path)
             .with_context(|| format!("Open workspace database {}", path.display()))?;
-        Self::initialize(connection)
+        Self::initialize(connection, Some(path))
             .with_context(|| format!("Initialize workspace database {}", path.display()))
     }
 
     pub fn memory() -> Result<Self> {
-        Self::initialize(Connection::open_in_memory().context("Open in-memory database")?)
+        Self::initialize(
+            Connection::open_in_memory().context("Open in-memory database")?,
+            None,
+        )
     }
 
     /// 绑定自定义主密钥提供方（供跨平台单测注入模拟密钥环，默认 `None` 走系统原生安全实现）。
@@ -90,18 +183,44 @@ impl Store {
         self
     }
 
-    fn initialize(mut connection: Connection) -> Result<Self> {
+    fn initialize(connection: Connection, db_path: Option<&Path>) -> Result<Self> {
+        Self::initialize_with_backup(connection, db_path, create_pre_upgrade_backup)
+    }
+
+    fn initialize_with_backup<F>(
+        mut connection: Connection,
+        db_path: Option<&Path>,
+        backup_fn: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(&Connection, &Path, i64) -> Result<PathBuf>,
+    {
         connection
             .busy_timeout(Duration::from_secs(5))
             .context("Configure database busy timeout")?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .context("Begin schema transaction")?;
-        let integrity: String = transaction
+        let integrity: String = connection
             .query_row("PRAGMA quick_check", [], |row| row.get(0))
             .context("Check database integrity")?;
         ensure!(integrity == "ok", "Corrupt workspace database: {integrity}");
 
+        let pre_tx_version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .context("Read database schema version")?;
+        if let Some(path) = db_path
+            && pre_tx_version > 0
+            && pre_tx_version < SCHEMA_VERSION
+        {
+            backup_fn(&connection, path, pre_tx_version).with_context(|| {
+                format!(
+                    "Create pre-v{SCHEMA_VERSION} backup before upgrading v{pre_tx_version} database {}",
+                    path.display()
+                )
+            })?;
+        }
+
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("Begin schema transaction")?;
         let version: i64 = transaction
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .context("Read database schema version")?;
@@ -117,27 +236,7 @@ impl Store {
                     "Unversioned database contains existing objects; refusing to overwrite it"
                 );
                 transaction
-                    .execute_batch(
-                        "CREATE TABLE workspace (
-                            id INTEGER PRIMARY KEY CHECK (id = 1),
-                            revision INTEGER NOT NULL DEFAULT 1,
-                            data TEXT NOT NULL
-                        );
-                        CREATE TABLE audit_events (
-                            sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-                            id TEXT NOT NULL UNIQUE,
-                            timestamp TEXT NOT NULL,
-                            host_id TEXT,
-                            action TEXT NOT NULL,
-                            detail TEXT NOT NULL,
-                            outcome TEXT NOT NULL
-                        );
-                        CREATE TABLE host_credentials (
-                            host_id TEXT PRIMARY KEY,
-                            secret BLOB NOT NULL,
-                            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-                        );",
-                    )
+                    .execute_batch(SCHEMA_V6_ALL_TABLES_SQL)
                     .context("Create workspace schema")?;
                 transaction.execute(
                     "INSERT INTO workspace (id, revision, data) VALUES (1, 1, ?1)",
@@ -153,66 +252,70 @@ impl Store {
                 validate_audit_schema(&transaction)?;
                 transaction
                     .execute_batch(
-                        "ALTER TABLE workspace ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
-                         CREATE TABLE host_credentials (
-                             host_id TEXT PRIMARY KEY,
-                             secret BLOB NOT NULL,
-                             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-                         );",
+                        "ALTER TABLE workspace ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;",
                     )
-                    .context("Migrate workspace schema from version 1 to version 5")?;
+                    .context("Add revision column during v1 migration")?;
+                transaction
+                    .execute_batch(HOST_CREDENTIALS_TABLE_SQL)
+                    .context("Create host_credentials table during v1 migration")?;
+                transaction
+                    .execute_batch(V6_NEW_TABLES_SQL)
+                    .context("Migrate workspace schema from version 1 to version 6")?;
                 migrate_legacy_update_repo_url(&transaction)?;
-                migrate_legacy_default_cli_executable(&transaction)?;
                 transaction
                     .pragma_update(None, "user_version", SCHEMA_VERSION)
                     .context("Set database schema version")?;
             }
             2 => {
-                // 先校验 v2 的 workspace 与 audit_events 表结构，再新增凭据表。
+                // 先校验 v2 的 workspace 与 audit_events 表结构，再新增凭据表与 v6 新表。
                 read_workspace(&transaction)?;
                 validate_audit_schema(&transaction)?;
                 transaction
-                    .execute_batch(
-                        "CREATE TABLE host_credentials (
-                             host_id TEXT PRIMARY KEY,
-                             secret BLOB NOT NULL,
-                             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-                         );",
-                    )
-                    .context("Migrate workspace schema from version 2 to version 5")?;
+                    .execute_batch(HOST_CREDENTIALS_TABLE_SQL)
+                    .context("Create host_credentials table during v2 migration")?;
+                transaction
+                    .execute_batch(V6_NEW_TABLES_SQL)
+                    .context("Migrate workspace schema from version 2 to version 6")?;
                 migrate_legacy_update_repo_url(&transaction)?;
-                migrate_legacy_default_cli_executable(&transaction)?;
                 transaction
                     .pragma_update(None, "user_version", SCHEMA_VERSION)
                     .context("Set database schema version")?;
             }
             3 => {
-                // v3 -> v5：校验表结构、迁移旧版内网默认更新地址及旧版默认 AI CLI 路径。
+                // v3 -> v6：校验已有表结构、新建 v6 表并迁移旧版内网默认更新地址。
                 read_workspace(&transaction)?;
                 validate_audit_schema(&transaction)?;
                 validate_credentials_schema(&transaction)?;
+                transaction
+                    .execute_batch(V6_NEW_TABLES_SQL)
+                    .context("Migrate workspace schema from version 3 to version 6")?;
                 migrate_legacy_update_repo_url(&transaction)?;
-                migrate_legacy_default_cli_executable(&transaction)?;
                 transaction
                     .pragma_update(None, "user_version", SCHEMA_VERSION)
                     .context("Set database schema version")?;
             }
-            4 => {
-                // v4 -> v5：自动检测模式下将旧版默认 `qodercli` 路径清空为空，保留用户自定义路径。
+            4 | 5 => {
+                // v4/v5 -> v6：校验已有表结构并新建 secret_entries 与 command_history 表（旧 CLI 字段由 serde 静默忽略）。
                 read_workspace(&transaction)?;
                 validate_audit_schema(&transaction)?;
                 validate_credentials_schema(&transaction)?;
-                migrate_legacy_default_cli_executable(&transaction)?;
+                transaction
+                    .execute_batch(V6_NEW_TABLES_SQL)
+                    .with_context(|| {
+                        format!(
+                            "Migrate workspace schema from version {version} to version {SCHEMA_VERSION}"
+                        )
+                    })?;
                 transaction
                     .pragma_update(None, "user_version", SCHEMA_VERSION)
                     .context("Set database schema version")?;
             }
             SCHEMA_VERSION => {
-                // 幂等整理可能由旧版 v4->v5 遗留的 custom 混合 CLI 路径（仅在确实命中异常组合时写库）。
                 read_workspace(&transaction)?;
                 validate_audit_schema(&transaction)?;
                 validate_credentials_schema(&transaction)?;
-                migrate_legacy_default_cli_executable(&transaction)?;
+                validate_secret_entries_schema(&transaction)?;
+                validate_command_history_schema(&transaction)?;
             }
             _ => bail!("Unsupported database schema version {version}; expected {SCHEMA_VERSION}"),
         }
@@ -221,6 +324,8 @@ impl Store {
         let (revision, _) = read_workspace(&transaction)?;
         validate_audit_schema(&transaction)?;
         validate_credentials_schema(&transaction)?;
+        validate_secret_entries_schema(&transaction)?;
+        validate_command_history_schema(&transaction)?;
         transaction.commit().context("Commit schema transaction")?;
         Ok(Self {
             connection,
@@ -438,28 +543,270 @@ impl Store {
             .context("Read audit events")
     }
 
+    /// 将可选主机 ID 规范化为非空 `command_history.scope_key`（`local` 或 `host:<id>`）。
+    pub fn command_history_scope_key(host_id: Option<&str>) -> String {
+        crate::command_history_scope_key(host_id)
+    }
+
+    /// 记录单行非敏感命令至 `command_history`（按 `scope_key` UPSERT 去重，并按 `max_entries` 淘汰最旧低频记录）。
+    ///
+    /// 若命令为空白、包含换行/`\0`/控制字符、或命中敏感凭据过滤，直接返回 `Ok(false)` 拒绝入库。
+    pub fn record_command_history(
+        &self,
+        host_id: Option<&str>,
+        command: &str,
+        last_used_at: i64,
+        max_entries: usize,
+    ) -> Result<bool> {
+        if command.trim().is_empty()
+            || command
+                .chars()
+                .any(|ch| ch == '\n' || ch == '\r' || ch == '\0' || ch.is_control())
+        {
+            return Ok(false);
+        }
+        let cmd = command.trim();
+        if nebulaterm_ai::contains_sensitive_cli_input(cmd) {
+            return Ok(false);
+        }
+        if max_entries == 0 {
+            return Ok(false);
+        }
+
+        ensure!(
+            host_id.is_none_or(|id| !id.chars().any(char::is_control)),
+            "Host ID cannot contain control characters"
+        );
+        let (scope_key, normalized_host_id) = normalize_history_scope(host_id);
+        let keep_limit = i64::try_from(max_entries).unwrap_or(i64::MAX);
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .context("Begin command history transaction")?;
+        transaction
+            .execute(
+                "INSERT INTO command_history (scope_key, host_id, command, use_count, last_used_at)
+                 VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT(scope_key, command) DO UPDATE SET
+                    use_count = command_history.use_count + 1,
+                    last_used_at = excluded.last_used_at",
+                params![scope_key, normalized_host_id, cmd, last_used_at],
+            )
+            .context("Upsert command history")?;
+        transaction
+            .execute(
+                "DELETE FROM command_history
+                 WHERE id NOT IN (
+                     SELECT id FROM command_history
+                     ORDER BY last_used_at DESC, use_count DESC, id DESC
+                     LIMIT ?1
+                 )",
+                [keep_limit],
+            )
+            .context("Evict excess command history")?;
+        transaction
+            .commit()
+            .context("Commit command history transaction")?;
+        Ok(true)
+    }
+
+    /// 按最近使用时间与频次降序查询命令历史（`scope_key` 为 `Some` 时仅查询指定作用域，`None` 时查询全部作用域）。
+    pub fn query_command_history(
+        &self,
+        scope_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CommandHistoryEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let map_row = |row: &rusqlite::Row<'_>| {
+            Ok(CommandHistoryEntry {
+                id: row.get(0)?,
+                scope_key: row.get(1)?,
+                host_id: row.get(2)?,
+                command: row.get(3)?,
+                use_count: row.get(4)?,
+                last_used_at: row.get(5)?,
+            })
+        };
+        if let Some(scope_key) = scope_key {
+            let mut statement = self
+                .connection
+                .prepare(
+                    "SELECT id, scope_key, host_id, command, use_count, last_used_at
+                     FROM command_history
+                     WHERE scope_key = ?1
+                     ORDER BY last_used_at DESC, use_count DESC, id DESC
+                     LIMIT ?2",
+                )
+                .context("Prepare scoped command history query")?;
+            let rows = statement
+                .query_map(params![scope_key, limit], map_row)
+                .context("Query scoped command history")?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .context("Read scoped command history")
+        } else {
+            let mut statement = self
+                .connection
+                .prepare(
+                    "SELECT id, scope_key, host_id, command, use_count, last_used_at
+                     FROM command_history
+                     ORDER BY last_used_at DESC, use_count DESC, id DESC
+                     LIMIT ?1",
+                )
+                .context("Prepare global command history query")?;
+            let rows = statement
+                .query_map([limit], map_row)
+                .context("Query global command history")?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .context("Read global command history")
+        }
+    }
+
+    /// 删除指定主机对应的全部命令历史记录（删除主机时同步清理）。
+    pub fn delete_command_history_for_host(&self, host_id: &str) -> Result<usize> {
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        ensure!(
+            !trimmed.chars().any(char::is_control),
+            "Host ID cannot contain control characters"
+        );
+        let scope_key = command_history_scope_key(Some(trimmed));
+        self.connection
+            .execute(
+                "DELETE FROM command_history WHERE scope_key = ?1 OR host_id = ?2",
+                params![scope_key, trimmed],
+            )
+            .context("Delete command history for host")
+    }
+
+    /// 清空命令历史记录（`scope_key` 为 `Some` 时仅清空指定作用域，`None` 时清空全部作用域）。
+    pub fn clear_command_history(&self, scope_key: Option<&str>) -> Result<usize> {
+        match scope_key {
+            Some(scope_key) => self
+                .connection
+                .execute(
+                    "DELETE FROM command_history WHERE scope_key = ?1",
+                    [scope_key],
+                )
+                .context("Clear scoped command history"),
+            None => self
+                .connection
+                .execute("DELETE FROM command_history", [])
+                .context("Clear all command history"),
+        }
+    }
+
     /// 使用 SQLite 原生 `VACUUM INTO` 导出一致的独立数据库快照（不覆盖已存在的目标文件）。
     pub fn backup_to(&self, dest_path: impl AsRef<Path>) -> Result<()> {
-        let dest_path = dest_path.as_ref();
-        ensure!(
-            !dest_path.exists(),
-            "Refusing to overwrite existing database at {}",
-            dest_path.display()
-        );
-        if let Some(parent) = dest_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Create parent directory {}", parent.display()))?;
-        }
-        let dest_str = dest_path
-            .to_str()
-            .context("Destination database path must be valid UTF-8")?;
-        self.connection
-            .execute("VACUUM INTO ?1", params![dest_str])
-            .with_context(|| format!("Backup workspace database to {}", dest_path.display()))?;
-        Ok(())
+        vacuum_into_snapshot(&self.connection, dest_path.as_ref())
     }
+}
+
+fn path_exists(path: &Path) -> bool {
+    path.exists() || std::fs::symlink_metadata(path).is_ok()
+}
+
+fn next_pre_upgrade_backup_path(db_path: &Path, version: i64) -> Result<PathBuf> {
+    let file_name = db_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Workspace database path must have a valid UTF-8 file name")?;
+    let base_name = format!("{file_name}.v{version}.pre-v6.bak");
+    let primary = db_path.with_file_name(&base_name);
+    if !path_exists(&primary) {
+        return Ok(primary);
+    }
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for counter in 1u64..=10_000 {
+        let candidate = db_path.with_file_name(format!("{base_name}-{unix_secs}-{counter}"));
+        if !path_exists(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    bail!(
+        "Unable to allocate unique pre-upgrade backup path for {}",
+        db_path.display()
+    );
+}
+
+fn vacuum_into_snapshot(connection: &Connection, dest_path: &Path) -> Result<()> {
+    ensure!(
+        !path_exists(dest_path),
+        "Refusing to overwrite existing database at {}",
+        dest_path.display()
+    );
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Create parent directory {}", parent.display()))?;
+    }
+    let dest_str = dest_path
+        .to_str()
+        .context("Destination database path must be valid UTF-8")?;
+    connection
+        .execute("VACUUM INTO ?1", params![dest_str])
+        .with_context(|| format!("Backup workspace database to {}", dest_path.display()))?;
+    Ok(())
+}
+
+fn verify_pre_upgrade_backup(backup_path: &Path, expected_version: i64) -> Result<()> {
+    let meta = std::fs::metadata(backup_path).with_context(|| {
+        format!(
+            "Verify pre-upgrade backup exists at {}",
+            backup_path.display()
+        )
+    })?;
+    ensure!(
+        meta.is_file() && meta.len() > 0,
+        "Pre-upgrade backup at {} is missing or empty",
+        backup_path.display()
+    );
+    let conn = Connection::open_with_flags(backup_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| {
+            format!(
+                "Open pre-upgrade backup for verification at {}",
+                backup_path.display()
+            )
+        })?;
+    let integrity: String = conn
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .context("Check pre-upgrade backup integrity")?;
+    ensure!(
+        integrity == "ok",
+        "Corrupt pre-upgrade backup at {}: {integrity}",
+        backup_path.display()
+    );
+    let backup_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .context("Read pre-upgrade backup schema version")?;
+    ensure!(
+        backup_version == expected_version,
+        "Pre-upgrade backup version mismatch at {}: expected {expected_version}, got {backup_version}",
+        backup_path.display()
+    );
+    Ok(())
+}
+
+fn create_pre_upgrade_backup(
+    connection: &Connection,
+    db_path: &Path,
+    expected_version: i64,
+) -> Result<PathBuf> {
+    let backup_path = next_pre_upgrade_backup_path(db_path, expected_version)?;
+    vacuum_into_snapshot(connection, &backup_path)?;
+    if let Err(err) = verify_pre_upgrade_backup(&backup_path, expected_version) {
+        let _ = std::fs::remove_file(&backup_path);
+        return Err(err);
+    }
+    Ok(backup_path)
 }
 
 /// 对工作区数据执行确定性三方合并（`base`、`local`、`remote`）。
@@ -677,12 +1024,6 @@ fn merge_preferences(
             &local.terminal_scrollback,
             &remote.terminal_scrollback,
         )?,
-        qoder_executable: merge_preference(
-            "qoder_executable",
-            &base.qoder_executable,
-            &local.qoder_executable,
-            &remote.qoder_executable,
-        )?,
         language: merge_preference(
             "language",
             &base.language,
@@ -700,24 +1041,6 @@ fn merge_preferences(
             &base.wallpaper,
             &local.wallpaper,
             &remote.wallpaper,
-        )?,
-        ai_cli_id: merge_preference(
-            "ai_cli_id",
-            &base.ai_cli_id,
-            &local.ai_cli_id,
-            &remote.ai_cli_id,
-        )?,
-        ai_cli_executable: merge_preference(
-            "ai_cli_executable",
-            &base.ai_cli_executable,
-            &local.ai_cli_executable,
-            &remote.ai_cli_executable,
-        )?,
-        allow_unisolated_ai_cli: merge_preference(
-            "allow_unisolated_ai_cli",
-            &base.allow_unisolated_ai_cli,
-            &local.allow_unisolated_ai_cli,
-            &remote.allow_unisolated_ai_cli,
         )?,
         tray_keep_alive: merge_preference(
             "tray_keep_alive",
@@ -755,6 +1078,32 @@ fn merge_preferences(
             &local.update_repo_url,
             &remote.update_repo_url,
         )?,
+        llm: merge_preference("llm", &base.llm, &local.llm, &remote.llm)?,
+        builtin_assistant_policy: merge_preference(
+            "builtin_assistant_policy",
+            &base.builtin_assistant_policy,
+            &local.builtin_assistant_policy,
+            &remote.builtin_assistant_policy,
+        )?,
+        mcp_server: merge_preference(
+            "mcp_server",
+            &base.mcp_server,
+            &local.mcp_server,
+            &remote.mcp_server,
+        )?,
+        mcp_clients: merge_records(
+            "mcp_client",
+            &base.mcp_clients,
+            &local.mcp_clients,
+            &remote.mcp_clients,
+            |client| &client.id,
+        )?,
+        command_assist: merge_preference(
+            "command_assist",
+            &base.command_assist,
+            &local.command_assist,
+            &remote.command_assist,
+        )?,
     })
 }
 
@@ -790,6 +1139,23 @@ fn validate_credentials_schema(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn validate_secret_entries_schema(connection: &Connection) -> Result<()> {
+    connection
+        .prepare("SELECT secret_key, bound_scope, secret, updated_at FROM secret_entries LIMIT 0")
+        .context("Validate secret_entries schema")?;
+    Ok(())
+}
+
+fn validate_command_history_schema(connection: &Connection) -> Result<()> {
+    connection
+        .prepare(
+            "SELECT id, scope_key, host_id, command, use_count, last_used_at
+             FROM command_history LIMIT 0",
+        )
+        .context("Validate command_history schema")?;
+    Ok(())
+}
+
 fn migrate_legacy_update_repo_url(connection: &Connection) -> Result<()> {
     let (_, mut workspace) = read_workspace(connection)?;
     let url = workspace.preferences.update_repo_url.trim();
@@ -799,55 +1165,6 @@ fn migrate_legacy_update_repo_url(connection: &Connection) -> Result<()> {
         connection
             .execute("UPDATE workspace SET data = ?1 WHERE id = 1", [data])
             .context("Persist migrated update_repo_url")?;
-    }
-    Ok(())
-}
-
-fn migrate_legacy_default_cli_executable(connection: &Connection) -> Result<()> {
-    let (_, mut workspace) = read_workspace(connection)?;
-    let is_auto = workspace.preferences.ai_cli_id.trim().is_empty()
-        || workspace.preferences.ai_cli_id.eq_ignore_ascii_case("auto");
-    let is_custom = workspace
-        .preferences
-        .ai_cli_id
-        .trim()
-        .eq_ignore_ascii_case("custom");
-    let is_legacy_or_empty =
-        |path: &Path| path.as_os_str().is_empty() || path == Path::new("qodercli");
-
-    let mut changed = false;
-    if is_auto
-        && is_legacy_or_empty(&workspace.preferences.ai_cli_executable)
-        && is_legacy_or_empty(&workspace.preferences.qoder_executable)
-        && (!workspace
-            .preferences
-            .ai_cli_executable
-            .as_os_str()
-            .is_empty()
-            || !workspace
-                .preferences
-                .qoder_executable
-                .as_os_str()
-                .is_empty())
-    {
-        workspace.preferences.ai_cli_executable = std::path::PathBuf::new();
-        workspace.preferences.qoder_executable = std::path::PathBuf::new();
-        changed = true;
-    } else if is_custom
-        && is_legacy_or_empty(&workspace.preferences.ai_cli_executable)
-        && !is_legacy_or_empty(&workspace.preferences.qoder_executable)
-    {
-        // custom 模式下新字段留有旧默认值 `"qodercli"` 或为空、而旧字段保存了用户自定义路径：回填自定义路径并清空旧字段。
-        workspace.preferences.ai_cli_executable =
-            std::mem::take(&mut workspace.preferences.qoder_executable);
-        changed = true;
-    }
-
-    if changed {
-        let data = serde_json::to_string(&workspace).context("Serialize migrated workspace")?;
-        connection
-            .execute("UPDATE workspace SET data = ?1 WHERE id = 1", [data])
-            .context("Persist migrated ai_cli_executable")?;
     }
     Ok(())
 }

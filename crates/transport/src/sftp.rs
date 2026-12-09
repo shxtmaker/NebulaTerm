@@ -35,6 +35,107 @@ struct DetailedRemoteEntry {
     is_regular: bool,
 }
 
+const REMOTE_PWD_PREFIX: &str = "Remote working directory: ";
+
+/// SFTP 单文件写入/替换的实际语义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SftpReplaceSemantics {
+    /// 服务端支持覆盖 `rename`（或新建目标不存在），单步直连完成原子替换。
+    DirectAtomicOverwrite,
+    /// 回退至 SFTP v3 三步替换（`rename target bak` -> `rename tmp target` -> `-rm bak`），
+    /// 在第二步完成前目标路径可能短暂不存在。
+    BackupSwapWithRollback,
+}
+
+/// SFTP 单文件写入结果及如实记录的替换语义。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SftpWriteOutcome {
+    pub semantics: SftpReplaceSemantics,
+    pub note: String,
+}
+
+/// 受控 AI/MCP SFTP 访问拒绝或校验失败错误（所有路径隔离与后端核验均采用 fail-closed）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SftpConfinementError {
+    EmptyAllowedRoots,
+    InvalidAllowedRoot {
+        root: String,
+        reason: String,
+    },
+    InvalidPath {
+        path: String,
+        reason: String,
+    },
+    SensitivePathRejected {
+        path: String,
+        reason: String,
+    },
+    OutsideAllowedRoots {
+        path: String,
+        allowed_roots: Vec<String>,
+    },
+    SymlinkEscapeRejected {
+        path: String,
+        detail: String,
+    },
+    BackendVerificationUnsupported {
+        path: String,
+        detail: String,
+    },
+    OperationFailed {
+        path: String,
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for SftpConfinementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyAllowedRoots => {
+                write!(f, "Refusing confined SFTP access: allowed_roots is empty")
+            }
+            Self::InvalidAllowedRoot { root, reason } => {
+                write!(f, "Invalid allowed SFTP root {root:?}: {reason}")
+            }
+            Self::InvalidPath { path, reason } => {
+                write!(f, "Invalid confined SFTP path {path:?}: {reason}")
+            }
+            Self::SensitivePathRejected { path, reason } => {
+                write!(
+                    f,
+                    "Refusing confined SFTP access to sensitive path {path:?}: {reason}"
+                )
+            }
+            Self::OutsideAllowedRoots {
+                path,
+                allowed_roots,
+            } => {
+                write!(
+                    f,
+                    "Refusing confined SFTP access to {path:?}: outside allowed_roots {allowed_roots:?}"
+                )
+            }
+            Self::SymlinkEscapeRejected { path, detail } => {
+                write!(
+                    f,
+                    "Refusing confined SFTP access to {path:?}: symlink or realpath escape detected ({detail})"
+                )
+            }
+            Self::BackendVerificationUnsupported { path, detail } => {
+                write!(
+                    f,
+                    "Refusing confined SFTP access to {path:?}: backend path/symlink verification unsupported ({detail})"
+                )
+            }
+            Self::OperationFailed { path, detail } => {
+                write!(f, "Confined SFTP operation failed for {path:?}: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SftpConfinementError {}
+
 /// Blocking OpenSSH SFTP batch client (key/agent or ephemeral askpass).
 /// Each operation uses a fresh process and a 15s connect timeout; metadata
 /// calls use `metadata_timeout` while transfers monitor I/O progress with
@@ -238,6 +339,11 @@ impl SftpClient {
     /// 单文件失败安全上传：先上传至远端同目录 `.nebulaterm-upload-<id>.part`，
     /// 传输完成且未取消后再安全替换目标（兼容 SFTP v3 的 `.bak` 交换与回滚）。
     pub fn upload(&self, local: &Path, remote: &str) -> Result<()> {
+        self.upload_with_outcome(local, remote).map(|_| ())
+    }
+
+    /// 单文件失败安全上传并返回真实的替换语义（`DirectAtomicOverwrite` 或 `BackupSwapWithRollback`）。
+    pub fn upload_with_outcome(&self, local: &Path, remote: &str) -> Result<SftpWriteOutcome> {
         ensure!(
             local.is_file(),
             "Local upload source is not a file: {}",
@@ -512,48 +618,11 @@ impl SftpClient {
         remote_tmp: &str,
         remote_target: &str,
         remote_bak: &str,
-    ) -> Result<()> {
+    ) -> Result<SftpWriteOutcome> {
         let commit_client = self.cleanup_client();
-        let tmp_op = remote_operand(remote_tmp, false)?;
-        let target_op = remote_operand(remote_target, false)?;
-        let bak_op = remote_operand(remote_bak, false)?;
-        let tmp_rm_op = remote_operand(remote_tmp, true)?;
-        let bak_rm_op = remote_operand(remote_bak, true)?;
-
-        // 优先尝试直接原子 rename（目标不存在或服务端支持覆盖 rename 时一次完成）。
-        let direct_err = match commit_client.run_metadata(&[format!("rename {tmp_op} {target_op}")])
-        {
-            Ok(_) => return Ok(()),
-            Err(err) => err,
-        };
-
-        // 严禁把既有远端目录重命名为备份文件。
-        if commit_client
-            .run_metadata(&[format!("cd {target_op}")])
-            .is_ok()
-        {
-            let _ = commit_client.run_metadata(&[format!("-rm {tmp_rm_op}")]);
-            bail!("Cannot overwrite remote directory with file: {remote_target}");
-        }
-
-        // SFTP v3 不支持覆盖 rename 时：执行 backup-swap 并在第二步失败时回滚原文件。
-        let swap_cmds = vec![
-            format!("rename {target_op} {bak_op}"),
-            format!("rename {tmp_op} {target_op}"),
-            format!("-rm {bak_rm_op}"),
-        ];
-        if let Err(swap_err) = commit_client.run_metadata(&swap_cmds) {
-            let _ = commit_client.run_metadata(&[
-                format!("-rename {bak_op} {target_op}"),
-                format!("-rm {tmp_rm_op}"),
-            ]);
-            return Err(swap_err).with_context(|| {
-                format!(
-                    "Failed to replace remote file {remote_target} safely (initial rename failed: {direct_err:#})"
-                )
-            });
-        }
-        Ok(())
+        commit_single_upload_with_runner(remote_tmp, remote_target, remote_bak, |cmds| {
+            commit_client.run_metadata(cmds)
+        })
     }
 
     fn promote_single_keep_backup(
@@ -949,6 +1018,16 @@ impl SftpClient {
 
     /// Writes UTF-8 text content to a remote file via a local temp file upload.
     pub fn write_text_file(&self, remote_path: &str, content: &str) -> Result<()> {
+        self.write_text_file_with_outcome(remote_path, content)
+            .map(|_| ())
+    }
+
+    /// 以安全临时文件上传写入远端 UTF-8 文本文件，并返回真实的替换语义。
+    pub fn write_text_file_with_outcome(
+        &self,
+        remote_path: &str,
+        content: &str,
+    ) -> Result<SftpWriteOutcome> {
         let _ = remote_operand(remote_path, false)?;
         let mut temp = tempfile::Builder::new()
             .prefix(".qshell-edit-write-")
@@ -959,9 +1038,187 @@ impl SftpClient {
             .context("Write temporary text content")?;
         temp.flush().context("Flush temporary text file")?;
         let temp_path = temp.into_temp_path();
-        let result = self.upload(&temp_path, remote_path);
+        let result = self.upload_with_outcome(&temp_path, remote_path);
         let _ = temp_path.close();
         result
+    }
+
+    /// 校验受控路径是否在 `allowed_roots` 内，并在远端逐级核验祖先目录与目标均未穿过符号链接（fail-closed）。
+    pub fn verify_confined_path(
+        &self,
+        remote_path: &str,
+        allowed_roots: &[String],
+        allow_missing_leaf: bool,
+    ) -> std::result::Result<String, SftpConfinementError> {
+        let canonical = validate_confined_remote_path(remote_path, allowed_roots)?;
+        verify_confined_target_with_runner(
+            &canonical,
+            ConfinedProbeTarget::Any { allow_missing_leaf },
+            |cmds| self.run_metadata(cmds),
+        )?;
+        Ok(canonical)
+    }
+
+    /// 受控列出目录：仅允许 `allowed_roots` 内且全部祖先与目标自身均经真实路径/非符号链接核验的目录。
+    pub fn list_confined(
+        &self,
+        remote: &str,
+        allowed_roots: &[String],
+    ) -> std::result::Result<Vec<RemoteEntry>, SftpConfinementError> {
+        let canonical = validate_confined_remote_path(remote, allowed_roots)?;
+        let verified = verify_confined_target_with_runner(
+            &canonical,
+            ConfinedProbeTarget::ExistingDir,
+            |cmds| self.run_metadata(cmds),
+        )?;
+        Ok(verified
+            .dir_entries
+            .into_iter()
+            .map(|item| item.entry)
+            .collect())
+    }
+
+    /// 受控读取 UTF-8 文本文件：先执行路径白名单与逐级父目录/末级非符号链接核验，再读取正文。
+    pub fn read_text_file_confined(
+        &self,
+        remote_path: &str,
+        max_bytes: usize,
+        allowed_roots: &[String],
+    ) -> std::result::Result<String, SftpConfinementError> {
+        let canonical = validate_confined_file_path(remote_path, allowed_roots)?;
+        if max_bytes == 0 {
+            return Err(SftpConfinementError::OperationFailed {
+                path: canonical,
+                detail: "max_bytes must be greater than zero".to_owned(),
+            });
+        }
+        let verified = verify_confined_target_with_runner(
+            &canonical,
+            ConfinedProbeTarget::ExistingRegularFile,
+            |cmds| self.run_metadata(cmds),
+        )?;
+        if let Some(size) = verified.leaf_entry.and_then(|item| item.entry.size)
+            && size > max_bytes as u64
+        {
+            return Err(SftpConfinementError::OperationFailed {
+                path: canonical,
+                detail: format!(
+                    "Remote file size ({size} bytes) exceeds editor limit ({max_bytes} bytes)"
+                ),
+            });
+        }
+        if self.is_cancelled() {
+            return Err(SftpConfinementError::OperationFailed {
+                path: canonical,
+                detail: "SFTP operation cancelled".to_owned(),
+            });
+        }
+        self.read_text_file(&canonical, max_bytes).map_err(|err| {
+            SftpConfinementError::OperationFailed {
+                path: canonical,
+                detail: format!("{err:#}"),
+            }
+        })
+    }
+
+    /// 受控写入 UTF-8 文本文件：允许新文件创建或覆盖常规文件（拒绝符号链接与目录），并返回实际替换语义。
+    pub fn write_text_file_confined(
+        &self,
+        remote_path: &str,
+        content: &str,
+        allowed_roots: &[String],
+    ) -> std::result::Result<SftpWriteOutcome, SftpConfinementError> {
+        let canonical = validate_confined_file_path(remote_path, allowed_roots)?;
+        verify_confined_target_with_runner(
+            &canonical,
+            ConfinedProbeTarget::WritableFile,
+            |cmds| self.run_metadata(cmds),
+        )?;
+        if self.is_cancelled() {
+            return Err(SftpConfinementError::OperationFailed {
+                path: canonical,
+                detail: "SFTP operation cancelled".to_owned(),
+            });
+        }
+        self.write_text_file_with_outcome(&canonical, content)
+            .map_err(|err| SftpConfinementError::OperationFailed {
+                path: canonical,
+                detail: format!("{err:#}"),
+            })
+    }
+
+    /// 受控新建单级目录（要求全部已存在祖先在 `allowed_roots` 内且非符号链接，末级尚不存在）。
+    pub fn mkdir_confined(
+        &self,
+        remote_path: &str,
+        allowed_roots: &[String],
+    ) -> std::result::Result<(), SftpConfinementError> {
+        let canonical = validate_confined_remote_path(remote_path, allowed_roots)?;
+        if canonical == "/" {
+            return Err(SftpConfinementError::InvalidPath {
+                path: remote_path.to_owned(),
+                reason: "target directory path cannot be root '/'".to_owned(),
+            });
+        }
+        verify_confined_target_with_runner(&canonical, ConfinedProbeTarget::NewDir, |cmds| {
+            self.run_metadata(cmds)
+        })?;
+        if self.is_cancelled() {
+            return Err(SftpConfinementError::OperationFailed {
+                path: canonical,
+                detail: "SFTP operation cancelled".to_owned(),
+            });
+        }
+        self.mkdir(&canonical)
+            .map_err(|err| SftpConfinementError::OperationFailed {
+                path: canonical,
+                detail: format!("{err:#}"),
+            })
+    }
+
+    /// 受控非递归删除文件或空目录（严禁跟随或删除符号链接）。
+    pub fn remove_confined(
+        &self,
+        remote_path: &str,
+        is_dir: bool,
+        allowed_roots: &[String],
+    ) -> std::result::Result<(), SftpConfinementError> {
+        let canonical = if is_dir {
+            let path = validate_confined_remote_path(remote_path, allowed_roots)?;
+            if path == "/" {
+                return Err(SftpConfinementError::InvalidPath {
+                    path: remote_path.to_owned(),
+                    reason: "target directory path cannot be root '/'".to_owned(),
+                });
+            }
+            path
+        } else {
+            validate_confined_file_path(remote_path, allowed_roots)?
+        };
+        let target = if is_dir {
+            ConfinedProbeTarget::ExistingDir
+        } else {
+            ConfinedProbeTarget::ExistingRegularFile
+        };
+        let verified =
+            verify_confined_target_with_runner(&canonical, target, |cmds| self.run_metadata(cmds))?;
+        if is_dir && !verified.dir_entries.is_empty() {
+            return Err(SftpConfinementError::OperationFailed {
+                path: canonical,
+                detail: "Remote directory is not empty".to_owned(),
+            });
+        }
+        if self.is_cancelled() {
+            return Err(SftpConfinementError::OperationFailed {
+                path: canonical,
+                detail: "SFTP operation cancelled".to_owned(),
+            });
+        }
+        self.remove(&canonical, is_dir)
+            .map_err(|err| SftpConfinementError::OperationFailed {
+                path: canonical,
+                detail: format!("{err:#}"),
+            })
     }
 
     fn is_cancelled(&self) -> bool {
@@ -1724,6 +1981,824 @@ fn parse_detailed_entry(line: &str) -> Result<DetailedRemoteEntry> {
     })
 }
 
+/// 校验并规范化受控 AI/MCP SFTP 远端路径（支持目录末尾 `/` 规范化），
+/// 强制校验非空 `allowed_roots`、规范 POSIX 绝对路径语法、高敏路径拦截与 `/` 边界前缀对齐。
+pub fn validate_confined_remote_path(
+    remote_path: &str,
+    allowed_roots: &[String],
+) -> std::result::Result<String, SftpConfinementError> {
+    validate_confined_remote_path_inner(remote_path, allowed_roots, true)
+}
+
+/// 校验并规范化受控 AI/MCP SFTP 远端文件路径（额外拒绝 `/` 与以 `/` 结尾的路径）。
+pub fn validate_confined_file_path(
+    remote_path: &str,
+    allowed_roots: &[String],
+) -> std::result::Result<String, SftpConfinementError> {
+    let canonical = validate_confined_remote_path_inner(remote_path, allowed_roots, false)?;
+    if canonical == "/" {
+        return Err(SftpConfinementError::InvalidPath {
+            path: remote_path.to_owned(),
+            reason: "file path cannot be root '/'".to_owned(),
+        });
+    }
+    Ok(canonical)
+}
+
+fn canonicalize_confined_posix_path(
+    raw: &str,
+    allow_trailing_slash: bool,
+) -> std::result::Result<String, String> {
+    if raw.is_empty() {
+        return Err("path must not be empty".to_owned());
+    }
+    if raw.chars().any(|ch| ch == '\0' || ch.is_control()) {
+        return Err("path must not contain NUL or control characters".to_owned());
+    }
+    if raw.contains('\\') {
+        return Err("path must not contain backslashes '\\'".to_owned());
+    }
+    if raw.starts_with('~') {
+        return Err("tilde '~' paths are forbidden".to_owned());
+    }
+    if !raw.starts_with('/') {
+        return Err("path must be an absolute POSIX path starting with '/'".to_owned());
+    }
+    if raw != "/" && raw.ends_with('/') && !allow_trailing_slash {
+        return Err("file path must not end with '/'".to_owned());
+    }
+    if raw.contains("//") {
+        return Err("path must not contain repeated slashes '//'".to_owned());
+    }
+
+    let trimmed = if raw == "/" {
+        "/"
+    } else {
+        raw.strip_suffix('/').unwrap_or(raw)
+    };
+    if trimmed != "/" {
+        let mut depth = 0usize;
+        for seg in trimmed[1..].split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(format!("forbidden path segment {seg:?}"));
+            }
+            depth += 1;
+            if depth > MAX_TREE_DEPTH {
+                return Err(format!("path depth exceeds maximum ({MAX_TREE_DEPTH})"));
+            }
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn check_sensitive_remote_path(canonical_path: &str) -> Option<&'static str> {
+    if canonical_path == "/" {
+        return None;
+    }
+    let mut segments = canonical_path[1..].split('/');
+    let first = segments.next()?;
+    if first.eq_ignore_ascii_case("etc") {
+        return Some("access to /etc and its subpaths is forbidden");
+    }
+    if first.eq_ignore_ascii_case("boot") {
+        return Some("access to /boot and its subpaths is forbidden");
+    }
+    if std::iter::once(first)
+        .chain(segments)
+        .any(|seg| seg.eq_ignore_ascii_case(".ssh"))
+    {
+        return Some("access to .ssh directories and files is forbidden");
+    }
+    None
+}
+
+fn is_within_canonical_root(canonical_path: &str, canonical_root: &str) -> bool {
+    if canonical_root == "/" {
+        return canonical_path.starts_with('/');
+    }
+    canonical_path == canonical_root
+        || (canonical_path.starts_with(canonical_root)
+            && canonical_path.as_bytes().get(canonical_root.len()) == Some(&b'/'))
+}
+
+fn validate_confined_remote_path_inner(
+    remote_path: &str,
+    allowed_roots: &[String],
+    allow_trailing_slash: bool,
+) -> std::result::Result<String, SftpConfinementError> {
+    if allowed_roots.is_empty() {
+        return Err(SftpConfinementError::EmptyAllowedRoots);
+    }
+    let mut canonical_roots = Vec::with_capacity(allowed_roots.len());
+    for root in allowed_roots {
+        let canonical = canonicalize_confined_posix_path(root, true).map_err(|reason| {
+            SftpConfinementError::InvalidAllowedRoot {
+                root: root.clone(),
+                reason,
+            }
+        })?;
+        canonical_roots.push(canonical);
+    }
+
+    let canonical_path = canonicalize_confined_posix_path(remote_path, allow_trailing_slash)
+        .map_err(|reason| SftpConfinementError::InvalidPath {
+            path: remote_path.to_owned(),
+            reason,
+        })?;
+
+    if let Some(reason) = check_sensitive_remote_path(&canonical_path) {
+        return Err(SftpConfinementError::SensitivePathRejected {
+            path: canonical_path,
+            reason: reason.to_owned(),
+        });
+    }
+
+    if !canonical_roots
+        .iter()
+        .any(|root| is_within_canonical_root(&canonical_path, root))
+    {
+        return Err(SftpConfinementError::OutsideAllowedRoots {
+            path: canonical_path,
+            allowed_roots: canonical_roots,
+        });
+    }
+
+    Ok(canonical_path)
+}
+
+fn ancestor_prefixes_including(canonical_dir: &str) -> Vec<String> {
+    if canonical_dir == "/" {
+        return vec!["/".to_owned()];
+    }
+    let mut dirs = vec!["/".to_owned()];
+    let mut current = String::new();
+    for seg in canonical_dir[1..].split('/') {
+        current.push('/');
+        current.push_str(seg);
+        dirs.push(current.clone());
+    }
+    dirs
+}
+
+fn split_canonical_parent_and_name(canonical_path: &str) -> Option<(String, String)> {
+    if canonical_path == "/" {
+        return None;
+    }
+    let (parent, name) = canonical_path.rsplit_once('/')?;
+    let parent_dir = if parent.is_empty() {
+        "/".to_owned()
+    } else {
+        parent.to_owned()
+    };
+    Some((parent_dir, name.to_owned()))
+}
+
+fn build_confinement_probe_commands(
+    dirs: &[String],
+    target_path: &str,
+) -> std::result::Result<Vec<String>, SftpConfinementError> {
+    let mut cmds = Vec::with_capacity(dirs.len() * 3);
+    for dir in dirs {
+        let dir_op =
+            remote_operand(dir, false).map_err(|err| SftpConfinementError::InvalidPath {
+                path: target_path.to_owned(),
+                reason: format!("{err:#}"),
+            })?;
+        cmds.push(format!("cd {dir_op}"));
+        cmds.push("pwd".to_owned());
+        cmds.push("ls -lan".to_owned());
+    }
+    Ok(cmds)
+}
+
+fn is_sftp_probe_echo_line(line: &str) -> bool {
+    line == "sftp> pwd"
+        || line == "sftp> @pwd"
+        || line.starts_with("sftp> pwd ")
+        || line.starts_with("sftp> @pwd ")
+        || line.starts_with("sftp> ls ")
+        || line.starts_with("sftp> @ls ")
+        || line.starts_with("sftp> cd ")
+        || line.starts_with("sftp> @cd ")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbedDirectorySection {
+    entries: Vec<DetailedRemoteEntry>,
+}
+
+/// 解析逐级 `cd <dir>` + `pwd` + `ls -lan` 批量探测输出并按 fail-closed 原则校验真实路径与非符号链接。
+fn parse_confinement_probe_output(
+    output: &str,
+    expected_dirs: &[String],
+    target_path: &str,
+) -> std::result::Result<Vec<ProbedDirectorySection>, SftpConfinementError> {
+    if output.is_empty() {
+        return Err(SftpConfinementError::BackendVerificationUnsupported {
+            path: target_path.to_owned(),
+            detail: "SFTP probe returned empty output without 'Remote working directory:' lines"
+                .to_owned(),
+        });
+    }
+
+    let mut sections: Vec<(String, Vec<DetailedRemoteEntry>, HashSet<String>)> = Vec::new();
+    for (index, raw) in output.split('\n').enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.is_empty() || is_sftp_probe_echo_line(line) {
+            continue;
+        }
+        if let Some(pwd_path) = line.strip_prefix(REMOTE_PWD_PREFIX) {
+            if pwd_path.is_empty()
+                || !pwd_path.starts_with('/')
+                || pwd_path.chars().any(|ch| ch == '\0' || ch.is_control())
+            {
+                return Err(SftpConfinementError::BackendVerificationUnsupported {
+                    path: target_path.to_owned(),
+                    detail: format!(
+                        "Malformed 'Remote working directory:' line at line {}: {:?}",
+                        index + 1,
+                        line
+                    ),
+                });
+            }
+            sections.push((pwd_path.to_owned(), Vec::new(), HashSet::new()));
+            continue;
+        }
+
+        let Some((_, entries, seen)) = sections.last_mut() else {
+            return Err(SftpConfinementError::BackendVerificationUnsupported {
+                path: target_path.to_owned(),
+                detail: format!(
+                    "Unexpected SFTP probe output before 'Remote working directory:' at line {}: {:?}",
+                    index + 1,
+                    line
+                ),
+            });
+        };
+
+        if let Some(total) = line.strip_prefix("total ")
+            && !total.is_empty()
+            && total.bytes().all(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+
+        let item = parse_detailed_entry(line).map_err(|err| {
+            SftpConfinementError::BackendVerificationUnsupported {
+                path: target_path.to_owned(),
+                detail: format!(
+                    "Unsupported or unverifiable SFTP listing entry at line {}: {err:#}",
+                    index + 1
+                ),
+            }
+        })?;
+        if item.entry.name == "." || item.entry.name == ".." {
+            continue;
+        }
+        if !seen.insert(item.entry.name.clone()) {
+            return Err(SftpConfinementError::BackendVerificationUnsupported {
+                path: target_path.to_owned(),
+                detail: format!(
+                    "Duplicate or ambiguous SFTP listing entry {:?} at line {}",
+                    item.entry.name,
+                    index + 1
+                ),
+            });
+        }
+        entries.push(item);
+    }
+
+    if sections.len() != expected_dirs.len() {
+        return Err(SftpConfinementError::BackendVerificationUnsupported {
+            path: target_path.to_owned(),
+            detail: format!(
+                "Expected {} 'Remote working directory:' sections, got {}",
+                expected_dirs.len(),
+                sections.len()
+            ),
+        });
+    }
+
+    let mut verified_sections = Vec::with_capacity(sections.len());
+    for (idx, (expected_dir, (actual_pwd, entries, _))) in
+        expected_dirs.iter().zip(sections).enumerate()
+    {
+        if actual_pwd != *expected_dir {
+            return Err(SftpConfinementError::SymlinkEscapeRejected {
+                path: target_path.to_owned(),
+                detail: format!(
+                    "Remote working directory mismatch at {expected_dir:?}: server resolved {actual_pwd:?}"
+                ),
+            });
+        }
+        if let Some(reason) = check_sensitive_remote_path(&actual_pwd) {
+            return Err(SftpConfinementError::SensitivePathRejected {
+                path: actual_pwd,
+                reason: reason.to_owned(),
+            });
+        }
+        if idx > 0 {
+            let (_, child_name) =
+                split_canonical_parent_and_name(expected_dir).ok_or_else(|| {
+                    SftpConfinementError::BackendVerificationUnsupported {
+                        path: target_path.to_owned(),
+                        detail: format!("Invalid expected ancestor path {expected_dir:?}"),
+                    }
+                })?;
+            let parent_section: &ProbedDirectorySection = &verified_sections[idx - 1];
+            let Some(child_entry) = parent_section
+                .entries
+                .iter()
+                .find(|item| item.entry.name == child_name)
+            else {
+                return Err(SftpConfinementError::BackendVerificationUnsupported {
+                    path: target_path.to_owned(),
+                    detail: format!(
+                        "Parent directory {:?} listing did not include child component {:?}",
+                        expected_dirs[idx - 1],
+                        child_name
+                    ),
+                });
+            };
+            if child_entry.is_symlink {
+                return Err(SftpConfinementError::SymlinkEscapeRejected {
+                    path: target_path.to_owned(),
+                    detail: format!("Remote path component {expected_dir:?} is a symbolic link"),
+                });
+            }
+            if !child_entry.entry.is_dir {
+                return Err(SftpConfinementError::OperationFailed {
+                    path: target_path.to_owned(),
+                    detail: format!(
+                        "Remote ancestor component {expected_dir:?} is not a directory"
+                    ),
+                });
+            }
+        }
+        verified_sections.push(ProbedDirectorySection { entries });
+    }
+
+    Ok(verified_sections)
+}
+
+fn classify_probe_run_error(err: anyhow::Error, target_path: &str) -> SftpConfinementError {
+    let detail = format!("{err:#}");
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("sftp operation cancelled") {
+        return SftpConfinementError::OperationFailed {
+            path: target_path.to_owned(),
+            detail,
+        };
+    }
+    if lower.contains("no such file")
+        || lower.contains("does not exist")
+        || lower.contains("not a directory")
+        || lower.contains("timed out")
+    {
+        return SftpConfinementError::OperationFailed {
+            path: target_path.to_owned(),
+            detail,
+        };
+    }
+    if lower.contains("sftp listing failed")
+        || lower.contains("couldn't read directory")
+        || lower.contains("unsupported")
+        || lower.contains("not supported")
+        || lower.contains("not implemented")
+        || lower.contains("invalid command")
+        || lower.contains("unknown command")
+        || lower.contains("not utf-8")
+        || lower.contains("exceeded 16 mib")
+        || lower.contains("permission denied")
+    {
+        return SftpConfinementError::BackendVerificationUnsupported {
+            path: target_path.to_owned(),
+            detail,
+        };
+    }
+    SftpConfinementError::OperationFailed {
+        path: target_path.to_owned(),
+        detail,
+    }
+}
+
+enum ConfinedProbeTarget {
+    ExistingDir,
+    ExistingRegularFile,
+    WritableFile,
+    NewDir,
+    Any { allow_missing_leaf: bool },
+}
+
+#[derive(Debug)]
+struct VerifiedConfinement {
+    dir_entries: Vec<DetailedRemoteEntry>,
+    leaf_entry: Option<DetailedRemoteEntry>,
+}
+
+fn verify_confined_target_with_runner<F>(
+    canonical_path: &str,
+    target: ConfinedProbeTarget,
+    mut runner: F,
+) -> std::result::Result<VerifiedConfinement, SftpConfinementError>
+where
+    F: FnMut(&[String]) -> Result<Vec<u8>>,
+{
+    let run_probe = |dirs: &[String],
+                     runner: &mut F|
+     -> (
+        bool,
+        std::result::Result<Vec<ProbedDirectorySection>, SftpConfinementError>,
+    ) {
+        let cmds = match build_confinement_probe_commands(dirs, canonical_path) {
+            Ok(cmds) => cmds,
+            Err(err) => return (false, Err(err)),
+        };
+        let bytes = match runner(&cmds) {
+            Ok(bytes) => bytes,
+            Err(err) => return (true, Err(classify_probe_run_error(err, canonical_path))),
+        };
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(text) => text,
+            Err(err) => {
+                return (
+                    false,
+                    Err(SftpConfinementError::BackendVerificationUnsupported {
+                        path: canonical_path.to_owned(),
+                        detail: format!("SFTP probe output is not valid UTF-8: {err}"),
+                    }),
+                );
+            }
+        };
+        (
+            false,
+            parse_confinement_probe_output(text, dirs, canonical_path),
+        )
+    };
+
+    let probe_chain = |dirs: &[String],
+                       runner: &mut F|
+     -> std::result::Result<
+        Vec<ProbedDirectorySection>,
+        SftpConfinementError,
+    > {
+        let (runner_failed, full_res) = run_probe(dirs, runner);
+        match full_res {
+            Ok(sections) => Ok(sections),
+            Err(full_err) => {
+                // 若探测子进程在某级祖先或末级目录中止（如逃逸 chroot 的符号链接、悬空符号链接、
+                // 指向受限目录的符号链接、普通文件或不存在目录），回退探测更短前缀链以精准诊断。
+                if runner_failed && dirs.len() > 1 {
+                    for prefix_len in (1..dirs.len()).rev() {
+                        let (prefix_failed, prefix_res) = run_probe(&dirs[..prefix_len], runner);
+                        match prefix_res {
+                            Ok(mut sections) => {
+                                let failing_dir = &dirs[prefix_len];
+                                let (_, failing_name) = split_canonical_parent_and_name(
+                                    failing_dir,
+                                )
+                                .ok_or_else(|| {
+                                    SftpConfinementError::BackendVerificationUnsupported {
+                                        path: canonical_path.to_owned(),
+                                        detail: format!("Invalid ancestor path {failing_dir:?}"),
+                                    }
+                                })?;
+                                if let Some(parent_sec) = sections.pop() {
+                                    if let Some(child) = parent_sec
+                                        .entries
+                                        .into_iter()
+                                        .find(|item| item.entry.name == failing_name)
+                                    {
+                                        if child.is_symlink {
+                                            return Err(
+                                                SftpConfinementError::SymlinkEscapeRejected {
+                                                    path: canonical_path.to_owned(),
+                                                    detail: format!(
+                                                        "Remote path component {failing_dir:?} is a symbolic link"
+                                                    ),
+                                                },
+                                            );
+                                        }
+                                        if !child.entry.is_dir {
+                                            return Err(SftpConfinementError::OperationFailed {
+                                                path: canonical_path.to_owned(),
+                                                detail: format!(
+                                                    "Remote path is not a directory: {failing_dir}"
+                                                ),
+                                            });
+                                        }
+                                    } else {
+                                        return Err(SftpConfinementError::OperationFailed {
+                                            path: canonical_path.to_owned(),
+                                            detail: format!(
+                                                "Remote directory does not exist: {failing_dir}"
+                                            ),
+                                        });
+                                    }
+                                }
+                                break;
+                            }
+                            Err(prefix_err) => {
+                                if !prefix_failed {
+                                    return Err(prefix_err);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(full_err)
+            }
+        }
+    };
+
+    if canonical_path == "/" {
+        return match target {
+            ConfinedProbeTarget::ExistingDir | ConfinedProbeTarget::Any { .. } => {
+                let dirs = vec!["/".to_owned()];
+                let mut sections = probe_chain(&dirs, &mut runner)?;
+                let section = sections.pop().ok_or_else(|| {
+                    SftpConfinementError::BackendVerificationUnsupported {
+                        path: canonical_path.to_owned(),
+                        detail: "Missing root section in SFTP probe output".to_owned(),
+                    }
+                })?;
+                Ok(VerifiedConfinement {
+                    dir_entries: section.entries,
+                    leaf_entry: None,
+                })
+            }
+            ConfinedProbeTarget::ExistingRegularFile
+            | ConfinedProbeTarget::WritableFile
+            | ConfinedProbeTarget::NewDir => Err(SftpConfinementError::InvalidPath {
+                path: canonical_path.to_owned(),
+                reason: "target path cannot be root '/'".to_owned(),
+            }),
+        };
+    }
+
+    let (parent, leaf_name) = split_canonical_parent_and_name(canonical_path).ok_or_else(|| {
+        SftpConfinementError::InvalidPath {
+            path: canonical_path.to_owned(),
+            reason: "missing parent directory".to_owned(),
+        }
+    })?;
+
+    if matches!(target, ConfinedProbeTarget::ExistingDir) {
+        let full_dirs = ancestor_prefixes_including(canonical_path);
+        let mut sections = probe_chain(&full_dirs, &mut runner)?;
+        let target_section =
+            sections
+                .pop()
+                .ok_or_else(|| SftpConfinementError::BackendVerificationUnsupported {
+                    path: canonical_path.to_owned(),
+                    detail: "Missing target directory section in SFTP probe".to_owned(),
+                })?;
+        let leaf_entry = sections.last().and_then(|parent_sec| {
+            parent_sec
+                .entries
+                .iter()
+                .find(|item| item.entry.name == leaf_name)
+                .cloned()
+        });
+        return Ok(VerifiedConfinement {
+            dir_entries: target_section.entries,
+            leaf_entry,
+        });
+    }
+
+    let parent_dirs = ancestor_prefixes_including(&parent);
+    let mut parent_sections = probe_chain(&parent_dirs, &mut runner)?;
+    let parent_section = parent_sections.pop().ok_or_else(|| {
+        SftpConfinementError::BackendVerificationUnsupported {
+            path: canonical_path.to_owned(),
+            detail: "Missing parent directory section in SFTP probe".to_owned(),
+        }
+    })?;
+    let leaf_entry = parent_section
+        .entries
+        .into_iter()
+        .find(|item| item.entry.name == leaf_name);
+
+    if let Some(ref leaf) = leaf_entry
+        && leaf.is_symlink
+    {
+        return Err(SftpConfinementError::SymlinkEscapeRejected {
+            path: canonical_path.to_owned(),
+            detail: format!("Remote path {canonical_path:?} is a symbolic link"),
+        });
+    }
+
+    match target {
+        ConfinedProbeTarget::ExistingDir => unreachable!(),
+        ConfinedProbeTarget::ExistingRegularFile => {
+            let Some(leaf) = leaf_entry else {
+                return Err(SftpConfinementError::OperationFailed {
+                    path: canonical_path.to_owned(),
+                    detail: format!("Remote file does not exist: {canonical_path}"),
+                });
+            };
+            if leaf.entry.is_dir {
+                return Err(SftpConfinementError::OperationFailed {
+                    path: canonical_path.to_owned(),
+                    detail: format!(
+                        "Remote path is a directory, not a regular file: {canonical_path}"
+                    ),
+                });
+            }
+            if !leaf.is_regular {
+                return Err(SftpConfinementError::OperationFailed {
+                    path: canonical_path.to_owned(),
+                    detail: format!("Remote path is not a regular file: {canonical_path}"),
+                });
+            }
+            Ok(VerifiedConfinement {
+                dir_entries: Vec::new(),
+                leaf_entry: Some(leaf),
+            })
+        }
+        ConfinedProbeTarget::WritableFile => {
+            if let Some(ref leaf) = leaf_entry {
+                if leaf.entry.is_dir {
+                    return Err(SftpConfinementError::OperationFailed {
+                        path: canonical_path.to_owned(),
+                        detail: format!(
+                            "Cannot overwrite remote directory with file: {canonical_path}"
+                        ),
+                    });
+                }
+                if !leaf.is_regular {
+                    return Err(SftpConfinementError::OperationFailed {
+                        path: canonical_path.to_owned(),
+                        detail: format!(
+                            "Cannot overwrite non-regular remote file: {canonical_path}"
+                        ),
+                    });
+                }
+            }
+            Ok(VerifiedConfinement {
+                dir_entries: Vec::new(),
+                leaf_entry,
+            })
+        }
+        ConfinedProbeTarget::NewDir => {
+            if leaf_entry.is_some() {
+                return Err(SftpConfinementError::OperationFailed {
+                    path: canonical_path.to_owned(),
+                    detail: format!("Remote path already exists: {canonical_path}"),
+                });
+            }
+            Ok(VerifiedConfinement {
+                dir_entries: Vec::new(),
+                leaf_entry: None,
+            })
+        }
+        ConfinedProbeTarget::Any { allow_missing_leaf } => {
+            if let Some(ref leaf) = leaf_entry {
+                if leaf.entry.is_dir {
+                    let target_dirs = vec![canonical_path.to_owned()];
+                    let (_, target_res) = run_probe(&target_dirs, &mut runner);
+                    let mut sections = target_res?;
+                    let target_section = sections.pop().ok_or_else(|| {
+                        SftpConfinementError::BackendVerificationUnsupported {
+                            path: canonical_path.to_owned(),
+                            detail: "Missing target directory section in SFTP probe".to_owned(),
+                        }
+                    })?;
+                    return Ok(VerifiedConfinement {
+                        dir_entries: target_section.entries,
+                        leaf_entry,
+                    });
+                }
+                if !leaf.is_regular {
+                    return Err(SftpConfinementError::OperationFailed {
+                        path: canonical_path.to_owned(),
+                        detail: format!(
+                            "Remote path is neither a regular file nor a directory: {canonical_path}"
+                        ),
+                    });
+                }
+                return Ok(VerifiedConfinement {
+                    dir_entries: Vec::new(),
+                    leaf_entry,
+                });
+            }
+            if !allow_missing_leaf {
+                return Err(SftpConfinementError::OperationFailed {
+                    path: canonical_path.to_owned(),
+                    detail: format!("Remote path does not exist: {canonical_path}"),
+                });
+            }
+            Ok(VerifiedConfinement {
+                dir_entries: Vec::new(),
+                leaf_entry: None,
+            })
+        }
+    }
+}
+
+fn commit_single_upload_with_runner<F>(
+    remote_tmp: &str,
+    remote_target: &str,
+    remote_bak: &str,
+    mut runner: F,
+) -> Result<SftpWriteOutcome>
+where
+    F: FnMut(&[String]) -> Result<Vec<u8>>,
+{
+    let tmp_op = remote_operand(remote_tmp, false)?;
+    let target_op = remote_operand(remote_target, false)?;
+    let bak_op = remote_operand(remote_bak, false)?;
+    let tmp_rm_op = remote_operand(remote_tmp, true)?;
+    let bak_rm_op = remote_operand(remote_bak, true)?;
+
+    // 优先尝试直接原子 rename（目标不存在或服务端支持覆盖 rename 时一次完成）。
+    let direct_err = match runner(&[format!("rename {tmp_op} {target_op}")]) {
+        Ok(_) => {
+            return Ok(SftpWriteOutcome {
+                semantics: SftpReplaceSemantics::DirectAtomicOverwrite,
+                note: format!(
+                    "Replaced {remote_target} via direct single-step SFTP rename \
+                     (atomic overwrite when supported by server, or new file creation)."
+                ),
+            });
+        }
+        Err(err) => err,
+    };
+
+    // 严禁把既有远端目录重命名为备份文件。
+    if runner(&[format!("cd {target_op}")]).is_ok() {
+        let _ = runner(&[format!("-rm {tmp_rm_op}")]);
+        bail!("Cannot overwrite remote directory with file: {remote_target}");
+    }
+
+    // SFTP v3 不支持覆盖 rename 时执行三步 backup-swap：
+    // 1) rename target -> bak（第二步完成前目标路径会短暂不存在）；
+    // 2) rename tmp -> target；
+    // 3) -rm bak。
+    if let Err(backup_err) = runner(&[format!("rename {target_op} {bak_op}")]) {
+        let cleanup_note = match runner(&[format!("rm {tmp_rm_op}")]) {
+            Ok(_) => String::new(),
+            Err(cleanup_err) => {
+                format!("; temp cleanup ({remote_tmp}) also failed: {cleanup_err:#}")
+            }
+        };
+        return Err(backup_err).with_context(|| {
+            format!(
+                "Failed to back up existing remote file {remote_target} to {remote_bak} \
+                 before backup-swap replacement (initial direct rename failed: {direct_err:#}){cleanup_note}"
+            )
+        });
+    }
+
+    let swap_cmds = vec![
+        format!("rename {tmp_op} {target_op}"),
+        format!("-rm {bak_rm_op}"),
+    ];
+    if let Err(promote_err) = runner(&swap_cmds) {
+        let restore_res = runner(&[format!("rename {bak_op} {target_op}")]);
+        let tmp_cleanup_res = runner(&[format!("rm {tmp_rm_op}")]);
+        return match (restore_res, tmp_cleanup_res) {
+            (Ok(_), Ok(_)) => Err(promote_err).with_context(|| {
+                format!(
+                    "Failed to promote staged SFTP file to {remote_target} \
+                     (initial rename failed: {direct_err:#}); original file restored from {remote_bak}"
+                )
+            }),
+            (Ok(_), Err(cleanup_err)) => Err(promote_err).with_context(|| {
+                format!(
+                    "Failed to promote staged SFTP file to {remote_target} \
+                     (initial rename failed: {direct_err:#}); original file restored from {remote_bak}, \
+                     but temp cleanup ({remote_tmp}) failed: {cleanup_err:#}"
+                )
+            }),
+            (Err(restore_err), Ok(_)) => Err(promote_err).with_context(|| {
+                format!(
+                    "Failed to promote staged SFTP file to {remote_target} \
+                     (initial rename failed: {direct_err:#}) AND rollback rename from backup failed \
+                     ({restore_err:#}); original file backup remains at {remote_bak}"
+                )
+            }),
+            (Err(restore_err), Err(cleanup_err)) => Err(promote_err).with_context(|| {
+                format!(
+                    "Failed to promote staged SFTP file to {remote_target} \
+                     (initial rename failed: {direct_err:#}) AND rollback rename from backup failed \
+                     ({restore_err:#}); original file backup remains at {remote_bak}; \
+                     temp cleanup ({remote_tmp}) also failed: {cleanup_err:#}"
+                )
+            }),
+        };
+    }
+
+    Ok(SftpWriteOutcome {
+        semantics: SftpReplaceSemantics::BackupSwapWithRollback,
+        note: format!(
+            "Replaced {remote_target} via non-atomic backup-swap fallback \
+             (rename target -> backup, rename temp -> target, -rm backup); \
+             target may briefly not exist before step 2."
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2036,5 +3111,606 @@ mod tests {
         assert_eq!(plan[3].1.len(), 2);
         assert!(plan[3].1[0].starts_with("rm ") && plan[3].1[0].contains("a.txt"));
         assert!(plan[3].1[1].starts_with("rename ") && plan[3].1[1].contains("a.txt.bak"));
+    }
+
+    #[test]
+    fn confined_path_validation_rejects_empty_roots_syntax_sensitive_and_prefix_escapes() {
+        // 1. 空 allowed_roots 一律拒绝
+        assert_eq!(
+            validate_confined_remote_path("/srv/app/config.toml", &[]),
+            Err(SftpConfinementError::EmptyAllowedRoots)
+        );
+        assert_eq!(
+            validate_confined_file_path("/srv/app/config.toml", &[]),
+            Err(SftpConfinementError::EmptyAllowedRoots)
+        );
+
+        // 2. 非法 allowed_roots 拒绝
+        for bad_root in [
+            "",
+            "srv/app",
+            "./srv",
+            "../srv",
+            "~",
+            "~/app",
+            "/srv/../etc",
+            "/srv/./app",
+            "/srv\\app",
+            "/srv/app\0",
+            "/srv/app\n",
+            "/srv//app",
+        ] {
+            let roots = vec![bad_root.to_owned()];
+            let err = validate_confined_remote_path("/srv/app/a.txt", &roots)
+                .expect_err("invalid allowed root must be rejected");
+            assert!(
+                matches!(err, SftpConfinementError::InvalidAllowedRoot { .. }),
+                "expected InvalidAllowedRoot for {bad_root:?}, got {err:?}"
+            );
+        }
+
+        let app_roots = vec!["/srv/app/".to_owned()];
+
+        // 3. 语法非法路径：空、相对路径、~、~/.ssh、..、.、\、\0、控制字符、//、文件尾 /
+        for bad_path in [
+            "",
+            "relative/file.txt",
+            "file.txt",
+            ".",
+            "..",
+            "./file.txt",
+            "../etc/passwd",
+            "~",
+            "~/",
+            "~/.ssh",
+            "~/.ssh/id_ed25519",
+            "~alice/.ssh/authorized_keys",
+            "/srv/app/..",
+            "/srv/app/../app2/secret",
+            "/srv/app/.",
+            "/srv/app/./config.toml",
+            "/srv/app\\secret",
+            "/srv/app/file\0.txt",
+            "/srv/app/file\n.txt",
+            "/srv/app/file\r.txt",
+            "/srv/app/file\t.txt",
+            "/srv//app/file.txt",
+        ] {
+            let err = validate_confined_remote_path(bad_path, &app_roots)
+                .expect_err("invalid path must be rejected");
+            assert!(
+                matches!(err, SftpConfinementError::InvalidPath { .. }),
+                "expected InvalidPath for {bad_path:?}, got {err:?}"
+            );
+        }
+
+        assert!(matches!(
+            validate_confined_file_path("/srv/app/sub/", &app_roots),
+            Err(SftpConfinementError::InvalidPath { .. })
+        ));
+        assert!(matches!(
+            validate_confined_file_path("/", &["/".to_owned()]),
+            Err(SftpConfinementError::InvalidPath { .. })
+        ));
+
+        // 4. 高敏系统与凭据路径拒绝（即使 allowed_roots 覆盖 "/" 或 "/home/alice"）
+        let broad_roots = vec!["/".to_owned(), "/home/alice".to_owned()];
+        for sensitive in [
+            "/etc",
+            "/etc/passwd",
+            "/ETC/shadow",
+            "/boot",
+            "/boot/vmlinuz",
+            "/BOOT/grub/grub.cfg",
+            "/.ssh",
+            "/root/.ssh/id_rsa",
+            "/home/alice/.ssh",
+            "/home/alice/.ssh/authorized_keys",
+            "/home/alice/.ssh/id_ed25519",
+            "/srv/app/.ssh/config",
+        ] {
+            let err = validate_confined_remote_path(sensitive, &broad_roots)
+                .expect_err("sensitive path must be rejected");
+            assert!(
+                matches!(err, SftpConfinementError::SensitivePathRejected { .. }),
+                "expected SensitivePathRejected for {sensitive:?}, got {err:?}"
+            );
+        }
+
+        // 5. 前缀目录边界对齐（防止 /srv/app2 绕过 /srv/app）
+        for escaped in ["/srv/app2", "/srv/app2/secret.txt", "/srv/ap", "/var/log"] {
+            let err = validate_confined_remote_path(escaped, &app_roots)
+                .expect_err("prefix escape must be rejected");
+            assert!(
+                matches!(err, SftpConfinementError::OutsideAllowedRoots { .. }),
+                "expected OutsideAllowedRoots for {escaped:?}, got {err:?}"
+            );
+        }
+
+        // 6. 合法路径与规范化结果
+        assert_eq!(
+            validate_confined_remote_path("/srv/app/", &app_roots).unwrap(),
+            "/srv/app"
+        );
+        assert_eq!(
+            validate_confined_file_path("/srv/app/config..toml", &app_roots).unwrap(),
+            "/srv/app/config..toml"
+        );
+        assert_eq!(
+            validate_confined_file_path("/etcetera/app.conf", &["/".to_owned()]).unwrap(),
+            "/etcetera/app.conf"
+        );
+        assert_eq!(
+            validate_confined_file_path("/srv/app/boot/logo.png", &app_roots).unwrap(),
+            "/srv/app/boot/logo.png"
+        );
+    }
+
+    #[test]
+    fn confinement_probe_rejects_pwd_mismatch_symlinks_and_unsupported_backends() {
+        let expected = vec!["/".to_owned(), "/srv".to_owned(), "/srv/app".to_owned()];
+
+        // 1. 合法多层祖先目录核验通过
+        let valid_probe = "\
+Remote working directory: /\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 .\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 ..\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 srv\n\
+Remote working directory: /srv\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 .\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 ..\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 app\n\
+Remote working directory: /srv/app\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 .\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 ..\n\
+-rw-r--r--    1 1000     1000           42 Jan  1 00:00 config.toml\n";
+        let sections =
+            parse_confinement_probe_output(valid_probe, &expected, "/srv/app/config.toml").unwrap();
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections[2].entries.len(), 1);
+        assert_eq!(sections[2].entries[0].entry.name, "config.toml");
+
+        // 2. cd/pwd 真实工作目录与字面规范路径不一致 -> SymlinkEscapeRejected
+        let pwd_mismatch = "\
+Remote working directory: /\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 srv\n\
+Remote working directory: /srv\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 app\n\
+Remote working directory: /etc\n\
+-rw-r--r--    1 0        0             100 Jan  1 00:00 passwd\n";
+        let err = parse_confinement_probe_output(pwd_mismatch, &expected, "/srv/app/passwd")
+            .expect_err("pwd mismatch must fail");
+        assert!(
+            matches!(err, SftpConfinementError::SymlinkEscapeRejected { .. }),
+            "expected SymlinkEscapeRejected, got {err:?}"
+        );
+
+        // 3. 父目录 ls -lan 检出祖先符号链接条目（含 Windows 掩码权限 lrwx******）-> SymlinkEscapeRejected
+        let symlink_ancestor = "\
+Remote working directory: /\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 srv\n\
+Remote working directory: /srv\n\
+lrwx******    ? 0        0               4 Jan  1 00:00 app\n\
+Remote working directory: /srv/app\n\
+-rw-******    ? 0        0              10 Jan  1 00:00 config.toml\n";
+        let err =
+            parse_confinement_probe_output(symlink_ancestor, &expected, "/srv/app/config.toml")
+                .expect_err("symlink ancestor must fail");
+        assert!(
+            matches!(err, SftpConfinementError::SymlinkEscapeRejected { .. }),
+            "expected SymlinkEscapeRejected, got {err:?}"
+        );
+
+        // 4. 未知/不支持后端输出 fail-closed 拒跑 -> BackendVerificationUnsupported
+        for bad_output in [
+            "",
+            "Connected to host.\nconfig.toml\n",
+            "Remote working directory: \n",
+            "Remote working directory: relative/path\n",
+            // 缺失后续 Remote working directory: 段
+            "Remote working directory: /\n\
+             drwxr-xr-x    1 0        0            4096 Jan  1 00:00 srv\n",
+            // 权限位无法核验
+            "Remote working directory: /\n\
+             drwxr-xr-x    1 0        0            4096 Jan  1 00:00 srv\n\
+             Remote working directory: /srv\n\
+             ??????????    ? ?        ?               ? Jan  1 00:00 app\n\
+             Remote working directory: /srv/app\n",
+            // ls 仅输出短文件名而无 ls -lan 权限与类型
+            "Remote working directory: /\n\
+             srv\n\
+             Remote working directory: /srv\n\
+             app\n\
+             Remote working directory: /srv/app\n",
+            // 父目录列出成功但未包含实际进入的子目录（裁剪/虚拟视图后端）
+            "Remote working directory: /\n\
+             drwxr-xr-x    1 0        0            4096 Jan  1 00:00 other\n\
+             Remote working directory: /srv\n\
+             drwxr-xr-x    1 0        0            4096 Jan  1 00:00 app\n\
+             Remote working directory: /srv/app\n",
+        ] {
+            let err = parse_confinement_probe_output(bad_output, &expected, "/srv/app/config.toml")
+                .expect_err("unsupported backend output must fail closed");
+            assert!(
+                matches!(
+                    err,
+                    SftpConfinementError::BackendVerificationUnsupported { .. }
+                ),
+                "expected BackendVerificationUnsupported for {bad_output:?}, got {err:?}"
+            );
+        }
+
+        // 5. 受限 chroot / 拒绝 READDIR 等子进程错误 fail-closed 映射为 BackendVerificationUnsupported
+        for raw_err in [
+            anyhow::anyhow!("SFTP listing failed: Couldn't read directory: Permission denied"),
+            anyhow::anyhow!(
+                "SFTP failed (exit code: 1): Couldn't canonicalize: Operation unsupported"
+            ),
+            anyhow::anyhow!("SFTP listing is not UTF-8"),
+        ] {
+            let err = classify_probe_run_error(raw_err, "/srv/app/config.toml");
+            assert!(
+                matches!(
+                    err,
+                    SftpConfinementError::BackendVerificationUnsupported { .. }
+                ),
+                "expected BackendVerificationUnsupported, got {err:?}"
+            );
+        }
+
+        // 6. 末级符号链接（含悬空符号链接）与 allow_missing_leaf 行为验证
+        let probe_with_leaf_symlink = "\
+Remote working directory: /\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 srv\n\
+Remote working directory: /srv\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 app\n\
+Remote working directory: /srv/app\n\
+lrwxrwxrwx    1 1000     1000           11 Jan  1 00:00 secret.txt\n\
+-rw-r--r--    1 1000     1000           20 Jan  1 00:00 ok.txt\n";
+        let err = verify_confined_target_with_runner(
+            "/srv/app/secret.txt",
+            ConfinedProbeTarget::ExistingRegularFile,
+            |_| Ok(probe_with_leaf_symlink.as_bytes().to_vec()),
+        )
+        .expect_err("leaf symlink read must be rejected");
+        assert!(matches!(
+            err,
+            SftpConfinementError::SymlinkEscapeRejected { .. }
+        ));
+
+        let err = verify_confined_target_with_runner(
+            "/srv/app/secret.txt",
+            ConfinedProbeTarget::WritableFile,
+            |_| Ok(probe_with_leaf_symlink.as_bytes().to_vec()),
+        )
+        .expect_err("leaf symlink write must be rejected");
+        assert!(matches!(
+            err,
+            SftpConfinementError::SymlinkEscapeRejected { .. }
+        ));
+
+        // 悬空符号链接目录（cd 失败后退回父目录核验仍识别为 SymlinkEscapeRejected）
+        let mut calls = 0usize;
+        let err = verify_confined_target_with_runner(
+            "/srv/app/secret.txt",
+            ConfinedProbeTarget::ExistingDir,
+            |cmds| {
+                calls += 1;
+                if calls == 1 {
+                    assert!(cmds.iter().any(|c| c.contains("/srv/app/secret.txt")));
+                    anyhow::bail!(
+                        "SFTP failed: Couldn't stat remote file: No such file or directory"
+                    );
+                }
+                Ok(probe_with_leaf_symlink.as_bytes().to_vec())
+            },
+        )
+        .expect_err("dangling symlink dir must be rejected as SymlinkEscapeRejected");
+        assert!(matches!(
+            err,
+            SftpConfinementError::SymlinkEscapeRejected { .. }
+        ));
+
+        // 新建文件/目录在 allow_missing_leaf 场景下放行，读取场景拒绝不存在目标
+        assert!(
+            verify_confined_target_with_runner(
+                "/srv/app/new.txt",
+                ConfinedProbeTarget::WritableFile,
+                |_| Ok(probe_with_leaf_symlink.as_bytes().to_vec()),
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_confined_target_with_runner(
+                "/srv/app/newdir",
+                ConfinedProbeTarget::NewDir,
+                |_| Ok(probe_with_leaf_symlink.as_bytes().to_vec()),
+            )
+            .is_ok()
+        );
+        let missing_err = verify_confined_target_with_runner(
+            "/srv/app/new.txt",
+            ConfinedProbeTarget::ExistingRegularFile,
+            |_| Ok(probe_with_leaf_symlink.as_bytes().to_vec()),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            missing_err,
+            SftpConfinementError::OperationFailed { .. }
+        ));
+
+        // 覆盖既有常规文件放行、覆盖既有目录拒跑、新建已存在目录拒跑
+        assert!(
+            verify_confined_target_with_runner(
+                "/srv/app/ok.txt",
+                ConfinedProbeTarget::WritableFile,
+                |_| Ok(probe_with_leaf_symlink.as_bytes().to_vec()),
+            )
+            .is_ok()
+        );
+        let dir_probe = "\
+Remote working directory: /\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 srv\n\
+Remote working directory: /srv\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 app\n\
+Remote working directory: /srv/app\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 logs\n";
+        assert!(matches!(
+            verify_confined_target_with_runner(
+                "/srv/app/logs",
+                ConfinedProbeTarget::WritableFile,
+                |_| Ok(dir_probe.as_bytes().to_vec()),
+            )
+            .unwrap_err(),
+            SftpConfinementError::OperationFailed { .. }
+        ));
+        assert!(matches!(
+            verify_confined_target_with_runner(
+                "/srv/app/logs",
+                ConfinedProbeTarget::NewDir,
+                |_| Ok(dir_probe.as_bytes().to_vec()),
+            )
+            .unwrap_err(),
+            SftpConfinementError::OperationFailed { .. }
+        ));
+
+        // 真实目录但服务端拒绝 READDIR 列出时 fail-closed 返回 BackendVerificationUnsupported
+        let mut readdir_calls = 0usize;
+        let readdir_err = verify_confined_target_with_runner(
+            "/srv/app/logs",
+            ConfinedProbeTarget::ExistingDir,
+            |_| {
+                readdir_calls += 1;
+                if readdir_calls == 1 {
+                    anyhow::bail!(
+                        "SFTP listing failed: Couldn't read directory: Permission denied"
+                    );
+                }
+                Ok(dir_probe.as_bytes().to_vec())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            readdir_err,
+            SftpConfinementError::BackendVerificationUnsupported { .. }
+        ));
+
+        // Any 模式下存在目录会追加验证目标自身 cd/pwd，不存在目标随 allow_missing_leaf 放行或拒绝
+        let mut any_dir_calls = 0usize;
+        let any_ok = verify_confined_target_with_runner(
+            "/srv/app/logs",
+            ConfinedProbeTarget::Any {
+                allow_missing_leaf: false,
+            },
+            |_| {
+                any_dir_calls += 1;
+                if any_dir_calls == 1 {
+                    Ok(dir_probe.as_bytes().to_vec())
+                } else {
+                    Ok("Remote working directory: /srv/app/logs\n"
+                        .as_bytes()
+                        .to_vec())
+                }
+            },
+        );
+        assert!(any_ok.is_ok());
+        assert!(matches!(
+            verify_confined_target_with_runner(
+                "/srv/app/missing",
+                ConfinedProbeTarget::Any {
+                    allow_missing_leaf: false,
+                },
+                |_| Ok(dir_probe.as_bytes().to_vec()),
+            )
+            .unwrap_err(),
+            SftpConfinementError::OperationFailed { .. }
+        ));
+        assert!(
+            verify_confined_target_with_runner(
+                "/srv/app/missing",
+                ConfinedProbeTarget::Any {
+                    allow_missing_leaf: true,
+                },
+                |_| Ok(dir_probe.as_bytes().to_vec()),
+            )
+            .is_ok()
+        );
+
+        // 多白名单匹配与 Display 输出校验
+        let multi_roots = vec!["/var/log".to_owned(), "/srv/app".to_owned()];
+        assert_eq!(
+            validate_confined_file_path("/srv/app/logs/app.log", &multi_roots).unwrap(),
+            "/srv/app/logs/app.log"
+        );
+        assert!(
+            !SftpConfinementError::EmptyAllowedRoots
+                .to_string()
+                .is_empty()
+        );
+
+        // 父目录为逃逸出 chroot 的符号链接时，读/写/建目录探测均须回退识别为 SymlinkEscapeRejected
+        let parent_with_link = "\
+Remote working directory: /\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 srv\n\
+Remote working directory: /srv\n\
+drwxr-xr-x    1 0        0            4096 Jan  1 00:00 app\n\
+Remote working directory: /srv/app\n\
+lrwxrwxrwx    1 0        0              10 Jan  1 00:00 escape_dir\n";
+        for target_kind in [
+            ConfinedProbeTarget::ExistingRegularFile,
+            ConfinedProbeTarget::WritableFile,
+            ConfinedProbeTarget::NewDir,
+        ] {
+            let mut n = 0usize;
+            let err = verify_confined_target_with_runner(
+                "/srv/app/escape_dir/secret.txt",
+                target_kind,
+                |_| {
+                    n += 1;
+                    if n == 1 {
+                        anyhow::bail!(
+                            "SFTP failed: Couldn't canonicalize: No such file or directory"
+                        );
+                    }
+                    Ok(parent_with_link.as_bytes().to_vec())
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, SftpConfinementError::SymlinkEscapeRejected { .. }),
+                "escaping parent symlink must reject as SymlinkEscapeRejected, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_single_upload_reports_semantics_and_preserves_backup_path_on_rollback_failure() {
+        let tmp = "/srv/app/.nebulaterm-upload-1.part";
+        let target = "/srv/app/config.toml";
+        let bak = "/srv/app/config.toml.nebulaterm-bak-1";
+
+        // 1. 直连覆盖成功 -> DirectAtomicOverwrite
+        let direct = commit_single_upload_with_runner(tmp, target, bak, |cmds| {
+            assert_eq!(cmds.len(), 1);
+            assert!(cmds[0].starts_with("rename "));
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert_eq!(
+            direct.semantics,
+            SftpReplaceSemantics::DirectAtomicOverwrite
+        );
+
+        // 2. 回退到 rename target bak -> rename tmp target -> -rm bak -> BackupSwapWithRollback
+        let mut recorded = Vec::new();
+        let swapped = commit_single_upload_with_runner(tmp, target, bak, |cmds| {
+            recorded.push(cmds.to_vec());
+            match recorded.len() {
+                1 => anyhow::bail!("SFTP v3 does not overwrite existing file"),
+                2 => anyhow::bail!("Not a directory"),
+                3 => {
+                    assert!(cmds[0].starts_with("rename ") && cmds[0].contains(bak));
+                    Ok(Vec::new())
+                }
+                4 => {
+                    assert_eq!(cmds.len(), 2);
+                    assert!(cmds[0].starts_with("rename ") && cmds[0].contains(tmp));
+                    assert!(cmds[1].starts_with("-rm ") && cmds[1].contains(bak));
+                    Ok(Vec::new())
+                }
+                _ => unreachable!("unexpected batch call: {cmds:?}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            swapped.semantics,
+            SftpReplaceSemantics::BackupSwapWithRollback
+        );
+        assert!(
+            swapped.note.contains("briefly not exist") || swapped.note.contains("step 2"),
+            "note must disclose non-atomic window before step 2: {}",
+            swapped.note
+        );
+
+        // 3. 严禁覆盖既有远端目录
+        let mut dir_calls = 0usize;
+        let dir_err = commit_single_upload_with_runner(tmp, target, bak, |cmds| {
+            dir_calls += 1;
+            match dir_calls {
+                1 => anyhow::bail!("rename failed"),
+                2 => {
+                    assert!(cmds[0].starts_with("cd "));
+                    Ok(Vec::new())
+                }
+                3 => {
+                    assert!(cmds[0].starts_with("-rm "));
+                    Ok(Vec::new())
+                }
+                _ => unreachable!(),
+            }
+        })
+        .unwrap_err();
+        assert!(format!("{dir_err:#}").contains("directory"));
+
+        // 4. 第二步 rename tmp->target 失败但回滚 rename bak->target 成功 -> 如实报告已从备份恢复
+        let mut ok_rb_calls = 0usize;
+        let restored_err = commit_single_upload_with_runner(tmp, target, bak, |cmds| {
+            ok_rb_calls += 1;
+            match ok_rb_calls {
+                1 => anyhow::bail!("overwrite unsupported"),
+                2 => anyhow::bail!("not a directory"),
+                3 => Ok(Vec::new()), // rename target bak
+                4 => anyhow::bail!("disk full on promote rename tmp->target"),
+                5 => {
+                    assert!(cmds[0].starts_with("rename ") && !cmds[0].starts_with("-rename "));
+                    Ok(Vec::new()) // rename bak target succeeds
+                }
+                6 => {
+                    assert!(cmds[0].starts_with("rm "));
+                    Ok(Vec::new())
+                }
+                _ => unreachable!(),
+            }
+        })
+        .unwrap_err();
+        let restored_msg = format!("{restored_err:#}");
+        assert!(restored_msg.contains("restored"), "{restored_msg}");
+        assert!(restored_msg.contains(bak), "{restored_msg}");
+
+        // 5. 第二步失败且回滚 rename bak->target 也失败 -> 必须明确含原文件备份路径，绝不静默吞错
+        let mut fail_rb_calls = 0usize;
+        let double_fail_err = commit_single_upload_with_runner(tmp, target, bak, |cmds| {
+            fail_rb_calls += 1;
+            match fail_rb_calls {
+                1 => anyhow::bail!("overwrite unsupported"),
+                2 => anyhow::bail!("not a directory"),
+                3 => Ok(Vec::new()), // rename target bak
+                4 => anyhow::bail!("I/O error during rename tmp->target"),
+                5 => {
+                    assert!(cmds[0].starts_with("rename ") && !cmds[0].starts_with("-rename "));
+                    anyhow::bail!("permission denied during rollback rename bak->target");
+                }
+                6 => anyhow::bail!("cleanup rm tmp failed too"),
+                _ => unreachable!(),
+            }
+        })
+        .unwrap_err();
+        let double_fail_msg = format!("{double_fail_err:#}");
+        assert!(
+            double_fail_msg.contains(bak),
+            "error must contain backup path {bak}: {double_fail_msg}"
+        );
+        assert!(
+            double_fail_msg.contains("rollback rename from backup failed"),
+            "{double_fail_msg}"
+        );
+        assert!(
+            double_fail_msg.contains("permission denied during rollback rename bak->target"),
+            "{double_fail_msg}"
+        );
+        assert!(
+            double_fail_msg.contains("cleanup rm tmp failed too"),
+            "{double_fail_msg}"
+        );
     }
 }

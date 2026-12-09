@@ -1,10 +1,14 @@
 use crate::{
     AppShellController,
-    assistant::{AssistantState, active_cli_display_name},
+    assistant::AssistantState,
     files::FilesState,
     hosts::HostEditor,
     icons::{AppIcon, BRAND_LOGO_PATH, icon},
     library::LibraryEditor,
+    mcp_bridge::{
+        ApprovalConsumeError, ApprovalTicket, BackendSessionInfo, McpGateway, McpRealBackend,
+        McpUiDirectExecutor, McpUiRequest, WriteOutcomePayload, WriteOutcomeState,
+    },
     terminal::{TerminalView, monitor_ui::ResourceMonitorView},
     theme,
     updater::{self, UpdateCheckOutcome},
@@ -16,12 +20,14 @@ use core_model::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{Enter as InputEnter, Input, InputEvent, InputState};
+use nebulaterm_ai::{RiskLevel, RiskReason};
 use ssh_transport::{
     AskpassSecret, PendingHostKeyPrompt, RdpSessionHandle, SerialParams, SerialSession, SftpClient,
     TelnetSession, TerminalSession,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use workspace_store::{CredentialAction, OwnedCredentialAction, Store};
@@ -33,6 +39,12 @@ const NOTICE_AUTO_DISMISS_AFTER: Duration = Duration::from_secs(30);
 pub(crate) const AUDIT_PAGE_SIZE: usize = 200;
 const TERMINAL_CMD_CONTEXT: &str = "TerminalCommandInput";
 const CMD_CTX: &str = "TerminalCommandInput > Input";
+const CMD_ASSIST_POPOVER_CTX: &str = "CmdAssistPopoverOpen";
+const CMD_ASSIST_INLINE_CTX: &str = "CmdAssistInlineReady";
+const CMD_ASSIST_ACTIVE_CTX: &str = "CmdAssistActive";
+const CMD_ASSIST_POPOVER_INPUT_CTX: &str = "CmdAssistPopoverOpen > Input";
+const CMD_ASSIST_INLINE_INPUT_CTX: &str = "CmdAssistInlineReady > Input";
+const CMD_ASSIST_ACTIVE_INPUT_CTX: &str = "CmdAssistActive > Input";
 const TERMINAL_PWD_CONTEXT: &str = "TerminalPasswordInput";
 const PWD_CTX: &str = "TerminalPasswordInput > Input";
 pub(crate) const ASSISTANT_CMD_CONTEXT: &str = "AssistantCommandInput";
@@ -52,7 +64,13 @@ actions!(
         SendTerminalPassword,
         PasteTerminalPassword,
         ReviewAssistantCommand,
-        PasteAssistantCommand
+        PasteAssistantCommand,
+        CmdAssistAccept,
+        CmdAssistAcceptInline,
+        CmdAssistSelectPrev,
+        CmdAssistSelectNext,
+        CmdAssistDismiss,
+        CmdAssistConvertNl
     ]
 );
 
@@ -72,6 +90,7 @@ pub struct SessionTab {
     pub label: String,
     pub host: Option<Host>,
     pub terminal: Entity<TerminalView>,
+    pub connection_generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +132,16 @@ pub enum Confirmation {
         host_label: String,
         target: String,
         prompt: String,
+    },
+    McpApproval {
+        ticket_id: String,
+        is_external_mcp: bool,
+        target_label: String,
+        tool_name: String,
+        args_summary: String,
+        risk_level: RiskLevel,
+        risk_reasons: Vec<RiskReason>,
+        is_sftp_write: bool,
     },
 }
 
@@ -573,14 +602,20 @@ pub struct Workspace {
     pub confirmation: Option<Confirmation>,
     host_key_responders: HashMap<String, PendingHostKeyPrompt>,
     queued_host_key_prompts: VecDeque<Confirmation>,
+    window_id: u64,
+    mcp_backend: Option<Arc<McpRealBackend>>,
+    mcp_gateway: Option<Arc<McpGateway<McpRealBackend>>>,
+    mcp_ui_rx: Option<Receiver<McpUiRequest>>,
+    queued_mcp_approvals: VecDeque<Confirmation>,
     pub notice: String,
     pub notice_error: bool,
     notice_expires_at: Option<Instant>,
     pub ai_visible: bool,
     pub assistant: AssistantState,
+    pub(crate) command_assist: crate::command_assist::CommandAssistState,
+    pub(crate) settings_mcp: crate::settings_mcp::SettingsMcpState,
     pub files: FilesState,
     pub tunnels: std::collections::HashMap<String, ssh_transport::Tunnel>,
-    pub setting_cli: Entity<InputState>,
     pub setting_font: Entity<InputState>,
     pub setting_scrollback: Entity<InputState>,
     pub setting_update_url: Entity<InputState>,
@@ -820,7 +855,7 @@ fn import_confirmation_description_for_lang(
                 ));
             }
             description.push_str(
-                "\n\n本次导入会新增副本，不会覆盖现有记录；端口转发关联也会自动指向新导入的主机（重复导入会生成新副本）。\n\n本机偏好设置、AI CLI 路径、已保存密码和 known_hosts 均保持不变，现有审计历史也会完整保留。密钥仅导入文件路径，可能需要根据本机路径调整。\n\n导入过程中不会建立任何连接、执行命令或启动转发，请在使用前核对导入内容。",
+                "\n\n本次导入会新增副本，不会覆盖现有记录；端口转发关联也会自动指向新导入的主机（重复导入会生成新副本）。\n\n本机偏好设置、AI 与 MCP 配置、已保存密码和 known_hosts 均保持不变，现有审计历史也会完整保留。密钥仅导入文件路径，可能需要根据本机路径调整。\n\n导入过程中不会建立任何连接、执行命令或启动转发，请在使用前核对导入内容。",
             );
             description
         }
@@ -840,7 +875,7 @@ fn import_confirmation_description_for_lang(
                 ));
             }
             description.push_str(
-                "\n\nNew copies will be added. Existing records will not be replaced; forwarding references will follow the imported hosts. Repeating an import creates additional copies.\n\nLocal preferences, CLI path, login credentials and known_hosts will remain unchanged. Existing audit history will be preserved. Key paths are references only and may need updating on this computer.\n\nNo connections, commands or forwarding processes will start. Review imported hosts and snippets before using them.",
+                "\n\nNew copies will be added. Existing records will not be replaced; forwarding references will follow the imported hosts. Repeating an import creates additional copies.\n\nLocal preferences, AI & MCP settings, login credentials and known_hosts will remain unchanged. Existing audit history will be preserved. Key paths are references only and may need updating on this computer.\n\nNo connections, commands or forwarding processes will start. Review imported hosts and snippets before using them.",
             );
             description
         }
@@ -1153,61 +1188,12 @@ fn merge_and_save_workspace(
 
 fn validate_settings_preferences_for_lang(
     previous: &Preferences,
-    cli: &str,
     font: &str,
     scrollback: &str,
     log_dir: &str,
     update_url: &str,
     lang: Lang,
 ) -> anyhow::Result<Preferences> {
-    let cli = cli.trim();
-    let cli_path = if cli.is_empty() {
-        PathBuf::new()
-    } else {
-        anyhow::ensure!(
-            !cli.chars().any(char::is_control),
-            "{}",
-            match lang {
-                Lang::Zh => "CLI 路径不能包含控制字符。",
-                Lang::En => "CLI path cannot contain control characters.",
-            }
-        );
-        let path = PathBuf::from(cli);
-        anyhow::ensure!(
-            path.is_absolute()
-                || (path.components().count() == 1 && !cli.chars().any(char::is_whitespace)),
-            "{}",
-            match lang {
-                Lang::Zh => "请填写可执行文件的绝对路径或 PATH 中的命令名，不能包含命令行参数。",
-                Lang::En =>
-                    "Use an absolute executable path or a name on PATH, not a command with arguments.",
-            }
-        );
-        anyhow::ensure!(
-            path.file_name().is_some() && !matches!(cli, "." | ".."),
-            "{}",
-            match lang {
-                Lang::Zh => "请选择可执行文件，而不是目录。",
-                Lang::En => "Choose an executable, not a directory.",
-            }
-        );
-        let extension = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        anyhow::ensure!(
-            !matches!(extension.as_str(), "ps1" | "vbs"),
-            "{}",
-            match lang {
-                Lang::Zh => "不支持使用 PowerShell 或 VBScript 脚本包装作为 CLI 可执行文件。",
-                Lang::En =>
-                    "PowerShell and VBScript wrappers are not supported as CLI executables.",
-            }
-        );
-        path
-    };
-
     let font = font.trim().parse::<f32>().map_err(|_| {
         anyhow::anyhow!(match lang {
             Lang::Zh => "终端字体大小必须为 8 到 32 之间的数字。",
@@ -1257,17 +1243,7 @@ fn validate_settings_preferences_for_lang(
         updater::parse_repo_url(update_trimmed)?;
     }
 
-    let ai_cli_id =
-        if cli_path.as_os_str().is_empty() && previous.ai_cli_id.eq_ignore_ascii_case("custom") {
-            "auto".to_owned()
-        } else {
-            previous.ai_cli_id.clone()
-        };
-
     Ok(Preferences {
-        qoder_executable: cli_path.clone(),
-        ai_cli_id,
-        ai_cli_executable: cli_path,
         terminal_font_size: font,
         terminal_scrollback: scrollback,
         session_log_dir,
@@ -1283,7 +1259,6 @@ fn validate_settings_preferences_for_lang(
 #[allow(dead_code)]
 fn validate_settings_preferences(
     previous: &Preferences,
-    cli: &str,
     font: &str,
     scrollback: &str,
     log_dir: &str,
@@ -1291,7 +1266,6 @@ fn validate_settings_preferences(
 ) -> anyhow::Result<Preferences> {
     validate_settings_preferences_for_lang(
         previous,
-        cli,
         font,
         scrollback,
         log_dir,
@@ -1348,6 +1322,29 @@ impl Workspace {
             KeyBinding::new("ctrl-tab", NextTerminal, Some("Workspace")),
             KeyBinding::new("enter", SendTerminalCommand, Some(CMD_CTX)),
             KeyBinding::new("shift-enter", InputEnter { secondary: true }, Some(CMD_CTX)),
+            KeyBinding::new("ctrl-l", CmdAssistConvertNl, Some(CMD_CTX)),
+            KeyBinding::new("tab", CmdAssistAccept, Some(CMD_ASSIST_POPOVER_INPUT_CTX)),
+            KeyBinding::new("tab", CmdAssistAccept, Some(CMD_ASSIST_INLINE_INPUT_CTX)),
+            KeyBinding::new(
+                "right",
+                CmdAssistAcceptInline,
+                Some(CMD_ASSIST_INLINE_INPUT_CTX),
+            ),
+            KeyBinding::new(
+                "up",
+                CmdAssistSelectPrev,
+                Some(CMD_ASSIST_POPOVER_INPUT_CTX),
+            ),
+            KeyBinding::new(
+                "down",
+                CmdAssistSelectNext,
+                Some(CMD_ASSIST_POPOVER_INPUT_CTX),
+            ),
+            KeyBinding::new(
+                "escape",
+                CmdAssistDismiss,
+                Some(CMD_ASSIST_ACTIVE_INPUT_CTX),
+            ),
             #[cfg(target_os = "macos")]
             KeyBinding::new("cmd-v", PasteTerminalCommand, Some(CMD_CTX)),
             #[cfg(not(target_os = "macos"))]
@@ -1385,15 +1382,6 @@ impl Workspace {
                     this.submit_sidebar_new_group(window, cx);
                 }
             });
-        let setting_cli = input(
-            &data
-                .preferences
-                .effective_ai_cli_executable()
-                .to_string_lossy(),
-            tr(lang, "ai.cli_executable_placeholder"),
-            window,
-            cx,
-        );
         let setting_font = input(
             &data.preferences.terminal_font_size.to_string(),
             "14",
@@ -1428,6 +1416,17 @@ impl Workspace {
                 .auto_grow(1, 6)
                 .placeholder(tr(lang, "terminal.cmd_placeholder"))
         });
+        let terminal_cmd_sub = cx.subscribe_in(
+            &terminal_cmd_input,
+            window,
+            |this, _, event, _window, cx| {
+                if let InputEvent::Change = event
+                    && !this.command_assist.take_suppress_next_change()
+                {
+                    this.on_terminal_cmd_input_changed(cx);
+                }
+            },
+        );
         let terminal_password_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -1435,6 +1434,9 @@ impl Workspace {
         });
 
         let assistant = AssistantState::new(lang, window, cx);
+        let command_assist = crate::command_assist::CommandAssistState::new();
+        let settings_mcp =
+            crate::settings_mcp::SettingsMcpState::new(&data.preferences, lang, window, cx);
         let files = FilesState::new(lang, window, cx);
         let monitor = cx.new(|cx| ResourceMonitorView::new(lang, cx));
         let audit_page = store
@@ -1454,6 +1456,9 @@ impl Workspace {
                         this.poll_updater(cx);
                         this.poll_drop_uploads(cx);
                         this.poll_host_key_prompts(cx);
+                        this.poll_mcp_bridge(window, cx);
+                        this.poll_command_assist(window, cx);
+                        this.poll_settings_mcp(cx);
                         this.poll_active_terminal_password_prompt(window, cx);
                         this.poll_rdp_handles();
                         this.poll_notice_expiry(cx);
@@ -1468,7 +1473,7 @@ impl Workspace {
             }
         });
 
-        let mut workspace = Self {
+        Self {
             focus,
             store,
             data,
@@ -1494,14 +1499,20 @@ impl Workspace {
             confirmation: None,
             host_key_responders: HashMap::new(),
             queued_host_key_prompts: VecDeque::new(),
+            window_id: 0,
+            mcp_backend: None,
+            mcp_gateway: None,
+            mcp_ui_rx: None,
+            queued_mcp_approvals: VecDeque::new(),
             notice: String::new(),
             notice_error: false,
             notice_expires_at: None,
             ai_visible: false,
             assistant,
+            command_assist,
+            settings_mcp,
             files,
             tunnels: Default::default(),
-            setting_cli,
             setting_font,
             setting_scrollback,
             setting_update_url,
@@ -1531,11 +1542,9 @@ impl Workspace {
             exit_overlay: None,
             exit_lock_focus: cx.focus_handle(),
             titlebar_drag_pending: false,
-            _subscriptions: vec![new_group_sub],
+            _subscriptions: vec![new_group_sub, terminal_cmd_sub],
             _refresh: refresh,
-        };
-        workspace.scan_ai_clis(cx);
-        workspace
+        }
     }
 
     pub fn lang(&self) -> Lang {
@@ -1569,9 +1578,550 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn attach_mcp_runtime(
+        &mut self,
+        window_id: u64,
+        backend: Arc<McpRealBackend>,
+        gateway: Arc<McpGateway<McpRealBackend>>,
+    ) {
+        self.window_id = window_id;
+        let rx = backend.register_window(window_id);
+        backend.sync_workspace_data(&self.data);
+        if gateway.active_window_id().is_none() {
+            gateway.set_active_target(Some(window_id), None, None);
+        }
+        self.mcp_ui_rx = Some(rx);
+        self.mcp_backend = Some(backend);
+        self.mcp_gateway = Some(gateway);
+    }
+
+    pub(crate) fn window_id(&self) -> u64 {
+        self.window_id
+    }
+
+    pub(crate) fn mcp_gateway(&self) -> Option<Arc<McpGateway<McpRealBackend>>> {
+        self.mcp_gateway.clone()
+    }
+
+    /// 将建议或代码块命令填入底部命令框（绝不自动发送，并屏蔽该次程序写入触发的重复预测）。
+    pub(crate) fn fill_terminal_command_input(
+        &mut self,
+        cmd: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.command_assist.set_suppress_next_change(true);
+        let value = cmd.to_owned();
+        self.terminal_cmd_input.update(cx, |state, cx| {
+            state.set_value(value, window, cx);
+            let pos = state.cursor_position();
+            state.set_cursor_position(pos, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// 返回当前活跃会话的 `(session_id, host_id, connection_generation, is_at_password_prompt, has_pending_command_queue)`。
+    pub(crate) fn active_session_assist_context(
+        &self,
+        cx: &App,
+    ) -> (String, Option<String>, u64, bool, bool) {
+        let Some(tab) = self.active_session.and_then(|idx| self.sessions.get(idx)) else {
+            return (String::new(), None, 0, false, false);
+        };
+        let view = tab.terminal.read(cx);
+        (
+            tab.id.clone(),
+            tab.host.as_ref().map(|h| h.id.clone()),
+            tab.connection_generation,
+            view.is_at_password_prompt(),
+            view.has_pending_command_queue(),
+        )
+    }
+
+    /// 获取当前活跃终端已脱敏的末尾 `max_lines` 行；无活跃会话或处于密码态/待发队列时返回 `None`。
+    pub(crate) fn active_terminal_tail_lines(&self, max_lines: usize, cx: &App) -> Option<String> {
+        let tab = self.active_session.and_then(|idx| self.sessions.get(idx))?;
+        let view = tab.terminal.read(cx);
+        if view.is_at_password_prompt() || view.has_pending_command_queue() {
+            return None;
+        }
+        let snapshot = view.text_snapshot();
+        let lines: Vec<&str> = snapshot.lines().collect();
+        let limit = max_lines.max(1);
+        let start = lines.len().saturating_sub(limit);
+        let tail = lines[start..].join("\n");
+        if tail.trim().is_empty() {
+            None
+        } else {
+            Some(nebulaterm_ai::redact_context(&tail))
+        }
+    }
+
+    /// 返回当前活跃会话的 Shell 环境提示，供命令转换提示词参考。
+    pub(crate) fn active_terminal_shell_hint(&self) -> String {
+        let is_local = self
+            .active_session
+            .and_then(|idx| self.sessions.get(idx))
+            .is_none_or(|tab| tab.host.is_none());
+        if is_local && cfg!(windows) {
+            "powershell / cmd (Windows)".to_owned()
+        } else {
+            "bash / sh (POSIX Linux/Unix)".to_owned()
+        }
+    }
+
+    /// 跳转到设置页（供侧边栏与命令辅助快捷按钮调用）。
+    pub(crate) fn open_mcp_ai_settings(&mut self, cx: &mut Context<Self>) {
+        self.page = Page::Settings;
+        self.sync_terminal_visibility(cx);
+        self.sync_monitor_visibility(cx);
+        cx.notify();
+    }
+
+    /// 重连或替换指定标签页底层终端实例时递增 `connection_generation`，自动作废旧连接代次的审批票据。
+    #[allow(dead_code)]
+    pub(crate) fn replace_session_terminal(
+        &mut self,
+        index: usize,
+        terminal: Entity<TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.sessions.get_mut(index) {
+            tab.terminal = terminal;
+            tab.connection_generation = tab.connection_generation.saturating_add(1);
+            self.sync_mcp_sessions_snapshot(cx);
+            self.on_command_assist_context_changed(cx);
+            cx.notify();
+        }
+    }
+
+    fn sync_mcp_sessions_snapshot(&self, cx: &App) {
+        let Some(backend) = &self.mcp_backend else {
+            return;
+        };
+        let infos: Vec<BackendSessionInfo> = self
+            .sessions
+            .iter()
+            .map(|tab| {
+                let view = tab.terminal.read(cx);
+                BackendSessionInfo {
+                    session_id: tab.id.clone(),
+                    window_id: self.window_id,
+                    host_id: tab.host.as_ref().map(|h| h.id.clone()),
+                    label: tab.label.clone(),
+                    connection_generation: tab.connection_generation,
+                    is_at_password_prompt: view.is_at_password_prompt(),
+                    has_pending_command_queue: view.has_pending_command_queue(),
+                }
+            })
+            .collect();
+        backend.sync_window_sessions(self.window_id, infos);
+    }
+
+    fn sync_mcp_active_target(&self) {
+        let Some(gateway) = &self.mcp_gateway else {
+            return;
+        };
+        let active_tab = self.active_session.and_then(|idx| self.sessions.get(idx));
+        let active_sid = active_tab.map(|t| t.id.clone());
+        let active_host = active_tab.and_then(|t| t.host.as_ref().map(|h| h.id.clone()));
+        gateway.set_active_target(Some(self.window_id), active_sid, active_host);
+    }
+
+    fn mcp_sync_viewport_for_session(
+        &self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<BackendSessionInfo> {
+        let tab = self
+            .sessions
+            .iter()
+            .find(|t| t.id == session_id)
+            .ok_or_else(|| anyhow::anyhow!("Session '{session_id}' not found on this window"))?;
+        let (is_at_password_prompt, has_pending_command_queue) = tab.terminal.update(cx, |v, _| {
+            v.sync_viewport();
+            (v.is_at_password_prompt(), v.has_pending_command_queue())
+        });
+        let info = BackendSessionInfo {
+            session_id: tab.id.clone(),
+            window_id: self.window_id,
+            host_id: tab.host.as_ref().map(|h| h.id.clone()),
+            label: tab.label.clone(),
+            connection_generation: tab.connection_generation,
+            is_at_password_prompt,
+            has_pending_command_queue,
+        };
+        self.sync_mcp_sessions_snapshot(cx);
+        Ok(info)
+    }
+
+    fn mcp_read_terminal_output_for_session(
+        &self,
+        session_id: &str,
+        max_lines: usize,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<String> {
+        let tab = self
+            .sessions
+            .iter()
+            .find(|t| t.id == session_id)
+            .ok_or_else(|| anyhow::anyhow!("Session '{session_id}' not found on this window"))?;
+        let snapshot = tab.terminal.update(cx, |v, _| -> anyhow::Result<String> {
+            v.sync_viewport();
+            if v.is_at_password_prompt() {
+                anyhow::bail!("Terminal output reading is blocked while at a password prompt");
+            }
+            if v.has_pending_command_queue() {
+                anyhow::bail!(
+                    "Terminal output reading is blocked while a pending command queue is active"
+                );
+            }
+            Ok(v.text_snapshot())
+        })?;
+        let lines: Vec<&str> = snapshot.lines().collect();
+        let limit = max_lines.max(1);
+        let start = lines.len().saturating_sub(limit);
+        Ok(lines[start..].join("\n"))
+    }
+
+    fn mcp_open_session(
+        &mut self,
+        host_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<BackendSessionInfo> {
+        let lang = self.lang();
+        let scrollback = self.data.preferences.terminal_scrollback;
+        let font_size = self.data.preferences.terminal_font_size;
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() || trimmed == "local" {
+            let session = TerminalSession::local(32, 110, scrollback)?;
+            let terminal = cx.new(|cx| TerminalView::new(session, font_size, cx));
+            self.record(None, "session.open", "Local terminal (MCP)", "started");
+            self.attach_terminal_tab(
+                None,
+                tr(lang, "terminal.local_terminal").into(),
+                terminal,
+                window,
+                cx,
+            );
+        } else {
+            let host = self
+                .data
+                .hosts
+                .iter()
+                .find(|h| h.id == trimmed)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Host '{trimmed}' not found"))?;
+            match host.protocol {
+                HostProtocol::Ssh => {
+                    let askpass = self.host_askpass(&host)?;
+                    let session = TerminalSession::ssh_with_askpass(
+                        &host,
+                        &self.transport_options(),
+                        askpass.as_ref(),
+                        32,
+                        110,
+                        scrollback,
+                    )?;
+                    let label = host.label.clone();
+                    let terminal = cx.new(|cx| TerminalView::new(session, font_size, cx));
+                    self.record(
+                        Some(host.id.clone()),
+                        "session.open",
+                        &format!("{label} (MCP)"),
+                        "process started; authentication pending",
+                    );
+                    self.attach_terminal_tab(Some(host), label, terminal, window, cx);
+                }
+                HostProtocol::Serial => {
+                    let serial_cfg = host
+                        .serial
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("Serial configuration is missing"))?;
+                    let params = SerialParams::from_core(serial_cfg);
+                    let session = SerialSession::open(&params, 32, 110, scrollback)?;
+                    let label = host.label.clone();
+                    let terminal = cx.new(|cx| TerminalView::from_serial(session, font_size, cx));
+                    self.record(
+                        Some(host.id.clone()),
+                        "session.open",
+                        &format!("{label} (Serial, MCP)"),
+                        "opened",
+                    );
+                    self.attach_terminal_tab(Some(host), label, terminal, window, cx);
+                }
+                HostProtocol::Telnet => {
+                    let session =
+                        TelnetSession::connect(&host.address, host.port, 32, 110, scrollback)?;
+                    let label = host.label.clone();
+                    let terminal = cx.new(|cx| TerminalView::from_telnet(session, font_size, cx));
+                    self.record(
+                        Some(host.id.clone()),
+                        "session.open",
+                        &format!("{label} (Telnet, MCP)"),
+                        "opened",
+                    );
+                    self.attach_terminal_tab(Some(host), label, terminal, window, cx);
+                }
+                HostProtocol::Rdp => {
+                    anyhow::bail!(
+                        "RDP hosts launch an external desktop client and do not expose an MCP terminal session"
+                    );
+                }
+            }
+        }
+        let created = self
+            .sessions
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("Newly opened session tab is missing"))?;
+        let sid = created.id.clone();
+        self.mcp_sync_viewport_for_session(&sid, cx)
+    }
+
+    fn mcp_send_command_to_session(
+        &mut self,
+        session_id: &str,
+        command: &str,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<WriteOutcomePayload> {
+        if command.contains('\n')
+            || command.contains('\r')
+            || command.contains('\u{2028}')
+            || command.contains('\u{2029}')
+            || command.chars().any(|ch| ch.is_control() && ch != '\t')
+        {
+            anyhow::bail!("MCP send_command rejects multiline or control-character inputs");
+        }
+        let lang = self.lang();
+        let tab = self
+            .sessions
+            .iter()
+            .find(|t| t.id == session_id)
+            .ok_or_else(|| anyhow::anyhow!("Session '{session_id}' not found on this window"))?;
+        let res = tab
+            .terminal
+            .update(cx, |view, cx| -> anyhow::Result<WriteOutcomePayload> {
+                view.sync_viewport();
+                if view.is_at_password_prompt() {
+                    anyhow::bail!("Refusing send_command while terminal is at a password prompt");
+                }
+                if view.has_pending_command_queue() {
+                    anyhow::bail!("Refusing send_command while a pending command queue is active");
+                }
+                let payload = crate::terminal::format_command_payload(command, lang)?;
+                match view.send_prepared_command_payload(payload.as_bytes(), cx) {
+                    Ok(()) => Ok(WriteOutcomePayload {
+                        outcome_state: WriteOutcomeState::Dispatched,
+                        detail: format!("Dispatched single-line command to session {session_id}"),
+                        output_tail: None,
+                        sftp_semantics: None,
+                    }),
+                    Err(err) => Ok(WriteOutcomePayload {
+                        outcome_state: WriteOutcomeState::OutcomeUnknown,
+                        detail: nebulaterm_ai::redact_context(&format!("{err:#}")),
+                        output_tail: None,
+                        sftp_semantics: None,
+                    }),
+                }
+            });
+        self.sync_mcp_sessions_snapshot(cx);
+        res
+    }
+
+    fn build_mcp_approval_confirmation(&self, ticket: &ApprovalTicket) -> Confirmation {
+        let lang = self.lang();
+        let target_label = if let Some(sid) = &ticket.target_session_id {
+            self.sessions
+                .iter()
+                .find(|t| &t.id == sid)
+                .map(|t| format!("{} ({sid})", t.label))
+                .unwrap_or_else(|| sid.clone())
+        } else if let Some(hid) = &ticket.target_host_id {
+            self.data
+                .hosts
+                .iter()
+                .find(|h| &h.id == hid)
+                .map(|h| format!("{} ({hid})", h.label))
+                .unwrap_or_else(|| hid.clone())
+        } else {
+            tr(lang, "terminal.local_terminal").to_owned()
+        };
+        Confirmation::McpApproval {
+            ticket_id: ticket.ticket_id.clone(),
+            is_external_mcp: ticket.caller.is_external_mcp(),
+            target_label,
+            tool_name: ticket.tool_name.clone(),
+            args_summary: ticket.args_display.clone(),
+            risk_level: ticket.risk_assessment.level,
+            risk_reasons: ticket.risk_assessment.reasons.clone(),
+            is_sftp_write: ticket.tool_name == "sftp_write_file",
+        }
+    }
+
+    fn poll_mcp_bridge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 1. 排空来自后台 MCP Server 线程的 UI 动作请求（sync_viewport / 读取 / 建连 / 写入）
+        let mut pending_requests = Vec::new();
+        if let Some(rx) = &self.mcp_ui_rx {
+            while let Ok(req) = rx.try_recv() {
+                pending_requests.push(req);
+            }
+        }
+        for req in pending_requests {
+            match req {
+                McpUiRequest::SyncViewport { session_id, reply } => {
+                    let _ = reply.send(self.mcp_sync_viewport_for_session(&session_id, cx));
+                }
+                McpUiRequest::ReadTerminalOutput {
+                    session_id,
+                    max_lines,
+                    reply,
+                } => {
+                    let _ = reply.send(self.mcp_read_terminal_output_for_session(
+                        &session_id,
+                        max_lines,
+                        cx,
+                    ));
+                }
+                McpUiRequest::OpenSession { host_id, reply } => {
+                    let _ = reply.send(self.mcp_open_session(&host_id, window, cx));
+                }
+                McpUiRequest::SendCommand {
+                    session_id,
+                    command,
+                    reply,
+                } => {
+                    let _ = reply.send(self.mcp_send_command_to_session(&session_id, &command, cx));
+                }
+            }
+        }
+
+        // 2. 同步当前窗口实时终端拓扑并排空 MCP 审计事件入库
+        self.sync_mcp_sessions_snapshot(cx);
+        let pending_audits = self
+            .mcp_backend
+            .as_ref()
+            .map(|b| b.drain_pending_audits())
+            .unwrap_or_default();
+        let mut changed = false;
+        for event in pending_audits {
+            if !self.migration_in_progress {
+                let _ = self.store.append_audit(&event);
+            }
+            self.audit.insert(0, event);
+            self.audit_total_count = self.audit_total_count.saturating_add(1);
+            changed = true;
+        }
+
+        // 3. 同步归属当前窗口的待审批 MCP 票据到确认弹窗/队列，并自动撤销已过期或被外部取消的陈旧弹窗
+        let Some(gateway) = self.mcp_gateway.clone() else {
+            if changed {
+                cx.notify();
+            }
+            return;
+        };
+        let pending_for_window: Vec<ApprovalTicket> = gateway
+            .pending_approvals()
+            .into_iter()
+            .filter(|t| t.window_id == self.window_id)
+            .collect();
+        let live_ids: HashSet<&str> = pending_for_window
+            .iter()
+            .map(|t| t.ticket_id.as_str())
+            .collect();
+
+        let prev_queued = self.queued_mcp_approvals.len();
+        self.queued_mcp_approvals.retain(|item| match item {
+            Confirmation::McpApproval { ticket_id, .. } => live_ids.contains(ticket_id.as_str()),
+            _ => true,
+        });
+        if self.queued_mcp_approvals.len() != prev_queued {
+            changed = true;
+        }
+
+        if let Some(Confirmation::McpApproval { ticket_id, .. }) = &self.confirmation
+            && !live_ids.contains(ticket_id.as_str())
+        {
+            self.confirmation = None;
+            let _ = self.promote_next_queued_confirmation();
+            changed = true;
+        }
+
+        for ticket in &pending_for_window {
+            let already_active = matches!(
+                &self.confirmation,
+                Some(Confirmation::McpApproval { ticket_id, .. }) if ticket_id == &ticket.ticket_id
+            );
+            let already_queued = self.queued_mcp_approvals.iter().any(|item| {
+                matches!(
+                    item,
+                    Confirmation::McpApproval { ticket_id, .. } if ticket_id == &ticket.ticket_id
+                )
+            });
+            if already_active || already_queued {
+                continue;
+            }
+            let dialog = self.build_mcp_approval_confirmation(ticket);
+            if self.confirmation.is_none() {
+                self.confirmation = Some(dialog);
+            } else {
+                self.queued_mcp_approvals.push_back(dialog);
+            }
+            changed = true;
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn promote_next_queued_confirmation(&mut self) -> bool {
+        if self.promote_next_host_key_prompt() {
+            return true;
+        }
+        if self.confirmation.is_some() {
+            return false;
+        }
+        let live_ids: HashSet<String> = self
+            .mcp_gateway
+            .as_ref()
+            .map(|gw| {
+                gw.pending_approvals()
+                    .into_iter()
+                    .filter(|t| t.window_id == self.window_id)
+                    .map(|t| t.ticket_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        while let Some(next) = self.queued_mcp_approvals.pop_front() {
+            let valid = match &next {
+                Confirmation::McpApproval { ticket_id, .. } => live_ids.contains(ticket_id),
+                _ => true,
+            };
+            if valid {
+                self.confirmation = Some(next);
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn shutdown_cleanup(&mut self, cx: &mut Context<Self>) {
         self.assistant.cancel_all();
+        self.command_assist.cancel_all();
+        self.settings_mcp.cancel_all();
         self.reject_all_host_key_prompts();
+        if matches!(self.confirmation, Some(Confirmation::McpApproval { .. })) {
+            self.confirmation = None;
+        }
+        self.queued_mcp_approvals.clear();
+        if let Some(gateway) = &self.mcp_gateway {
+            gateway.on_window_closed(self.window_id);
+        }
+        if let Some(backend) = &self.mcp_backend {
+            backend.unregister_window(self.window_id);
+        }
+        self.mcp_ui_rx = None;
         for tab in &self.sessions {
             tab.terminal.update(cx, |view, _| {
                 if view.is_recording() {
@@ -1617,15 +2167,13 @@ impl Workspace {
             self.terminal_password_input.update(cx, |state, cx| {
                 state.set_placeholder(pwd_placeholder, window, cx);
             });
-            let cli_placeholder = tr(lang, "ai.cli_executable_placeholder").to_owned();
-            self.setting_cli.update(cx, |state, cx| {
-                state.set_placeholder(cli_placeholder, window, cx);
-            });
             let group_placeholder = tr(lang, "group.new_placeholder").to_owned();
             self.new_group_input.update(cx, |state, cx| {
                 state.set_placeholder(group_placeholder, window, cx);
             });
             self.assistant.set_language(lang, window, cx);
+            self.settings_mcp
+                .set_language(&self.data.preferences, lang, window, cx);
             self.files.set_language(lang, window, cx);
             cx.notify();
         } else {
@@ -1719,18 +2267,8 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn sync_settings_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn sync_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let preferences = &self.data.preferences;
-        self.setting_cli.update(cx, |state, cx| {
-            state.set_value(
-                preferences
-                    .effective_ai_cli_executable()
-                    .to_string_lossy()
-                    .into_owned(),
-                window,
-                cx,
-            )
-        });
         self.setting_font.update(cx, |state, cx| {
             state.set_value(preferences.terminal_font_size.to_string(), window, cx)
         });
@@ -1751,6 +2289,12 @@ impl Workspace {
                 cx,
             )
         });
+        self.settings_mcp.sync_from_preferences(
+            &self.data.preferences,
+            &self.store,
+            Some(window),
+            cx,
+        );
     }
 
     pub(crate) fn sync_terminal_visibility(&mut self, cx: &mut Context<Self>) {
@@ -1907,8 +2451,26 @@ impl Workspace {
         );
         match &outcome {
             PersistOutcome::Saved => {
-                if let Some(ctrl) = cx.try_global::<AppShellController>() {
+                if let Some(ctrl) = cx.try_global::<AppShellController>().cloned() {
                     ctrl.set_tray_keep_alive(self.data.preferences.tray_keep_alive);
+                    ctrl.sync_mcp_workspace_data(&self.data);
+                    if let Err(err) = ctrl.reconcile_mcp_settings(
+                        &self.store,
+                        &self.data.preferences.mcp_server,
+                        self.data.preferences.builtin_assistant_policy.clone(),
+                    ) {
+                        let lang = self.lang();
+                        self.message(
+                            match lang {
+                                Lang::Zh => format!("更新本地 MCP Server 失败：{err:#}"),
+                                Lang::En => format!("Failed updating local MCP server: {err:#}"),
+                            },
+                            true,
+                            cx,
+                        );
+                    }
+                } else if let Some(backend) = &self.mcp_backend {
+                    backend.sync_workspace_data(&self.data);
                 }
                 cx.notify();
             }
@@ -1937,6 +2499,9 @@ impl Workspace {
                 self.stale_after_failed_merge = false;
                 self.sync_settings_inputs(window, cx);
                 self.sync_sftp_host_config();
+                if let Some(backend) = &self.mcp_backend {
+                    backend.sync_workspace_data(&self.data);
+                }
                 self.apply_wallpaper_theme_state();
                 theme::apply_theme(self.data.preferences.theme_mode, Some(window), cx);
                 self.message(
@@ -1981,6 +2546,9 @@ impl Workspace {
                 self.library_editor = None;
                 self.sync_settings_inputs(window, cx);
                 self.sync_sftp_host_config();
+                if let Some(backend) = &self.mcp_backend {
+                    backend.sync_workspace_data(&self.data);
+                }
                 self.apply_wallpaper_theme_state();
                 theme::apply_theme(self.data.preferences.theme_mode, Some(window), cx);
                 self.record(
@@ -2114,7 +2682,8 @@ impl Workspace {
             .filter(|tab| tab.terminal.read(cx).is_recording())
             .count();
         let active_sftp_transfers = self.files.active_transfer_count() + self.drop_upload_rx.len();
-        let active_ai_tasks = self.assistant.active_task_count();
+        let active_ai_tasks =
+            self.assistant.active_task_count() + self.command_assist.active_task_count();
         let dirty_remote_editors = usize::from(
             self.files
                 .editor
@@ -2125,10 +2694,20 @@ impl Workspace {
             + usize::from(self.library_editor.is_some())
             + usize::from(self.new_group_open);
         let pending_conflicts = usize::from(self.conflict_pending.is_some());
+        let active_mcp_requests = cx
+            .try_global::<AppShellController>()
+            .map(|ctrl| ctrl.mcp_in_flight_requests())
+            .or_else(|| {
+                self.mcp_gateway
+                    .as_ref()
+                    .map(|gw| gw.active_request_count())
+            })
+            .unwrap_or(0);
         crate::migration::WindowActivitySnapshot {
             active_recordings,
             active_sftp_transfers,
             active_ai_tasks,
+            active_mcp_requests,
             dirty_remote_editors,
             open_config_editors,
             pending_conflicts,
@@ -2555,9 +3134,10 @@ impl Workspace {
         self.new_group_workspace_dir = None;
         self.new_group_error.clear();
         self.confirmation = None;
+        self.assistant.on_workspace_switched();
+        self.command_assist.on_workspace_switched();
         self.sync_sftp_host_config();
         self.apply_wallpaper_theme_state();
-        self.scan_ai_clis(cx);
         if let Some(window) = window {
             self.sync_settings_inputs(window, cx);
             let log_placeholder = self.data_dir.join("logs").to_string_lossy().into_owned();
@@ -2565,6 +3145,9 @@ impl Workspace {
                 state.set_placeholder(log_placeholder, window, cx);
             });
             theme::apply_theme(theme_mode, Some(window), cx);
+        } else {
+            self.settings_mcp
+                .sync_from_preferences(&self.data.preferences, &self.store, None, cx);
         }
         cx.notify();
     }
@@ -2620,7 +3203,7 @@ impl Workspace {
     }
 
     pub fn record(&mut self, host: Option<String>, action: &str, detail: &str, outcome: &str) {
-        let event = AuditEvent::new(host, action, qoder_ai::redact_context(detail), outcome);
+        let event = AuditEvent::new(host, action, nebulaterm_ai::redact_context(detail), outcome);
         if self.migration_in_progress {
             self.audit.insert(0, event);
             if self.audit_next_cursor.is_none() {
@@ -2707,6 +3290,7 @@ impl Workspace {
             label,
             host: host.clone(),
             terminal,
+            connection_generation: 1,
         });
         self.active_session = Some(self.sessions.len() - 1);
         self.files_view_visible = false;
@@ -2714,6 +3298,9 @@ impl Workspace {
         self.sync_terminal_visibility(cx);
         self.sync_monitor_target(cx);
         self.sync_monitor_visibility(cx);
+        self.sync_mcp_sessions_snapshot(cx);
+        self.sync_mcp_active_target();
+        self.on_command_assist_context_changed(cx);
 
         if is_ssh && let Some(ssh_host) = &host {
             self.start_auto_tunnels_for_host(ssh_host, cx);
@@ -3322,26 +3909,45 @@ impl Workspace {
 
     fn cancel_confirmation(&mut self, cx: &mut Context<Self>) {
         let lang = self.lang();
-        if let Some(Confirmation::TrustHostKey {
-            request_id,
-            host_id,
-            host_label,
-            target,
-            ..
-        }) = self.confirmation.take()
-        {
-            if let Some(responder) = self.host_key_responders.remove(&request_id) {
-                responder.reject();
-            }
-            self.record(
+        match self.confirmation.take() {
+            Some(Confirmation::TrustHostKey {
+                request_id,
                 host_id,
-                "host_key.trust",
-                &format!("{host_label} ({target})"),
-                "rejected",
-            );
-            self.message(tr(lang, "confirm.host_key_rejected_notice"), true, cx);
+                host_label,
+                target,
+                ..
+            }) => {
+                if let Some(responder) = self.host_key_responders.remove(&request_id) {
+                    responder.reject();
+                }
+                self.record(
+                    host_id,
+                    "host_key.trust",
+                    &format!("{host_label} ({target})"),
+                    "rejected",
+                );
+                self.message(tr(lang, "confirm.host_key_rejected_notice"), true, cx);
+            }
+            Some(Confirmation::McpApproval {
+                ticket_id,
+                tool_name,
+                ..
+            }) => {
+                if let Some(gateway) = &self.mcp_gateway {
+                    gateway.reject_ticket(&ticket_id);
+                }
+                self.message(
+                    match lang {
+                        Lang::Zh => format!("已拒绝 MCP 操作：{tool_name}"),
+                        Lang::En => format!("Rejected MCP action: {tool_name}"),
+                    },
+                    true,
+                    cx,
+                );
+            }
+            _ => {}
         }
-        let _ = self.promote_next_host_key_prompt();
+        let _ = self.promote_next_queued_confirmation();
         cx.notify();
     }
 
@@ -3403,6 +4009,9 @@ impl Workspace {
         self.sync_terminal_visibility(cx);
         self.sync_monitor_target(cx);
         self.sync_monitor_visibility(cx);
+        self.sync_mcp_sessions_snapshot(cx);
+        self.sync_mcp_active_target();
+        self.on_command_assist_context_changed(cx);
         cx.notify();
     }
 
@@ -3426,6 +4035,9 @@ impl Workspace {
         self.sync_terminal_visibility(cx);
         self.sync_monitor_target(cx);
         self.sync_monitor_visibility(cx);
+        self.sync_mcp_sessions_snapshot(cx);
+        self.sync_mcp_active_target();
+        self.on_command_assist_context_changed(cx);
         cx.notify();
     }
 
@@ -3512,6 +4124,7 @@ impl Workspace {
             });
             if !carried.is_empty() {
                 carried.zeroize();
+                self.command_assist.set_suppress_next_change(true);
                 self.terminal_cmd_input
                     .update(cx, |state, cx| state.set_value("", window, cx));
             }
@@ -3540,6 +4153,7 @@ impl Workspace {
                     .focus(window);
             }
         }
+        self.on_command_assist_context_changed(cx);
         cx.notify();
     }
 
@@ -3606,9 +4220,35 @@ impl Workspace {
     }
 
     fn send_terminal_command_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 竞态兜底：若终端刚刚出现密码提示但底栏尚未切换，直接交由安全密码路径处理，绝不触发命令辅助拦截。
+        let at_password_prompt = !self.broadcast_mode
+            && self
+                .active_session
+                .and_then(|i| self.sessions.get(i))
+                .is_some_and(|tab| tab.terminal.read(cx).is_at_password_prompt());
+        if !at_password_prompt && !self.broadcast_mode {
+            if self.is_cmd_assist_converting() {
+                // 转换请求在途时忽略连击 Enter，防止误将原始自然语言描述直接发送到 PTY。
+                return;
+            }
+            let cmd = self.terminal_cmd_input.read(cx).value().to_string();
+            if self.should_intercept_enter_for_nl(&cmd, cx) {
+                self.trigger_cmd_assist_nl_convert(window, cx);
+                return;
+            }
+        }
+        self.send_terminal_command_input_raw(window, cx);
+    }
+
+    /// 跳过自然语言拦截，直接沿原安全路径发送底部命令框内容（仍保留密码提示兜底、广播确认与单行历史记录）。
+    pub(crate) fn send_terminal_command_input_raw(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let lang = self.lang();
         // 竞态兜底：若终端刚刚出现密码提示但底栏尚未切换，仍强制走安全密码提交路径，
-        // 避免首尾换行/多行被误发消耗 sudo 认证次数，且绝不记录明文密码到审计日志。
+        // 避免首尾换行/多行被误发消耗 sudo 认证次数，且绝不记录明文密码到审计日志或命令历史。
         if !self.broadcast_mode
             && let Some(tab) = self.active_session.and_then(|i| self.sessions.get(i))
             && tab.terminal.read(cx).is_at_password_prompt()
@@ -3625,8 +4265,10 @@ impl Workspace {
             secret.zeroize();
             match result {
                 Ok(()) => {
+                    self.command_assist.set_suppress_next_change(true);
                     self.terminal_cmd_input
                         .update(cx, |state, cx| state.set_value("", window, cx));
+                    self.on_command_assist_context_changed(cx);
                 }
                 Err(error) => {
                     self.message(
@@ -3644,6 +4286,7 @@ impl Workspace {
         if cmd.trim().is_empty() {
             return;
         }
+        let cmd_for_history = cmd.clone();
         let descriptors = self.session_target_descriptors();
         match plan_bottom_input_command(
             &descriptors,
@@ -3667,10 +4310,16 @@ impl Workspace {
                         view.send_prepared_command_payload(payload.as_bytes(), cx)
                     }) {
                         Ok(()) => {
+                            let trimmed_cmd = cmd_for_history.trim();
+                            if !trimmed_cmd.is_empty() && !trimmed_cmd.contains(['\n', '\r']) {
+                                self.record_sent_command_history(host_id.as_deref(), trimmed_cmd);
+                            }
                             let detail = command_audit_detail(&label, None);
                             self.record(host_id, "command.send", &detail, "sent to terminal");
+                            self.command_assist.set_suppress_next_change(true);
                             self.terminal_cmd_input
                                 .update(cx, |state, cx| state.set_value("", window, cx));
+                            self.on_command_assist_context_changed(cx);
                         }
                         Err(error) => {
                             self.message(
@@ -3803,6 +4452,7 @@ impl Workspace {
                     self.persist_with_credential(CredentialAction::Delete { host_id: &id }, cx),
                     PersistOutcome::Saved
                 ) {
+                    let _ = self.store.delete_command_history_for_host(&id);
                     self.host_editor = None;
                     self.sync_sftp_host_config();
                     self.record(
@@ -3871,8 +4521,116 @@ impl Workspace {
                     self.message(tr(lang, "terminal.session_closed_err"), true, cx);
                 }
             }
+            Confirmation::McpApproval {
+                ticket_id,
+                tool_name,
+                ..
+            } => {
+                if let Some(gateway) = self.mcp_gateway.clone() {
+                    struct WorkspaceUiExec<'a, 'b, 'c, 'd> {
+                        ws: &'a mut Workspace,
+                        window: &'b mut Window,
+                        cx: &'c mut Context<'d, Workspace>,
+                    }
+                    impl McpUiDirectExecutor for WorkspaceUiExec<'_, '_, '_, '_> {
+                        fn sync_viewport(
+                            &mut self,
+                            session_id: &str,
+                        ) -> anyhow::Result<BackendSessionInfo> {
+                            self.ws.mcp_sync_viewport_for_session(session_id, self.cx)
+                        }
+
+                        fn read_terminal_output(
+                            &mut self,
+                            session_id: &str,
+                            max_lines: usize,
+                        ) -> anyhow::Result<String> {
+                            self.ws.mcp_read_terminal_output_for_session(
+                                session_id, max_lines, self.cx,
+                            )
+                        }
+
+                        fn open_session(
+                            &mut self,
+                            host_id: &str,
+                            _window_id: Option<u64>,
+                        ) -> anyhow::Result<BackendSessionInfo> {
+                            self.ws.mcp_open_session(host_id, self.window, self.cx)
+                        }
+
+                        fn send_command(
+                            &mut self,
+                            session_id: &str,
+                            command: &str,
+                        ) -> anyhow::Result<WriteOutcomePayload> {
+                            self.ws
+                                .mcp_send_command_to_session(session_id, command, self.cx)
+                        }
+                    }
+
+                    let outcome = {
+                        let mut exec = WorkspaceUiExec {
+                            ws: self,
+                            window,
+                            cx,
+                        };
+                        gateway.approve_ticket_on_ui(&ticket_id, &mut exec)
+                    };
+                    self.sync_mcp_sessions_snapshot(cx);
+                    match outcome {
+                        Ok(payload) => {
+                            if payload.outcome_state == WriteOutcomeState::OutcomeUnknown {
+                                self.message(tr(lang, "mcp.outcome_unknown_hint"), true, cx);
+                            } else {
+                                self.message(
+                                    match lang {
+                                        Lang::Zh => format!("已批准并执行 MCP 操作：{tool_name}"),
+                                        Lang::En => {
+                                            format!("Approved and executed MCP action: {tool_name}")
+                                        }
+                                    },
+                                    false,
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let msg = match err {
+                                ApprovalConsumeError::Expired => {
+                                    tr(lang, "mcp.reject_ticket_expired")
+                                }
+                                ApprovalConsumeError::AlreadyConsumed
+                                | ApprovalConsumeError::Cancelled
+                                | ApprovalConsumeError::NotFound => {
+                                    tr(lang, "mcp.reject_ticket_consumed")
+                                }
+                                ApprovalConsumeError::PasswordPromptActive => {
+                                    tr(lang, "mcp.reject_password_prompt")
+                                }
+                                ApprovalConsumeError::PendingCommandQueueActive => {
+                                    tr(lang, "mcp.reject_pending_queue")
+                                }
+                                ApprovalConsumeError::PolicyDenied
+                                | ApprovalConsumeError::PolicyEpochChanged => {
+                                    tr(lang, "mcp.reject_read_only_policy")
+                                }
+                                ApprovalConsumeError::WindowClosed
+                                | ApprovalConsumeError::SessionUnavailable
+                                | ApprovalConsumeError::HostChanged
+                                | ApprovalConsumeError::ConnectionGenerationChanged
+                                | ApprovalConsumeError::WorkspaceDirChanged => {
+                                    tr(lang, "mcp.reject_conn_changed")
+                                }
+                            };
+                            self.message(msg, true, cx);
+                        }
+                    }
+                } else {
+                    self.message(tr(lang, "mcp.reject_ticket_consumed"), true, cx);
+                }
+            }
         }
-        let _ = self.promote_next_host_key_prompt();
+        let _ = self.promote_next_queued_confirmation();
         cx.notify();
     }
 
@@ -4022,14 +4780,12 @@ impl Workspace {
 
     fn save_all_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.lang();
-        let cli = self.setting_cli.read(cx).value().to_string();
         let font = self.setting_font.read(cx).value().to_string();
         let scrollback = self.setting_scrollback.read(cx).value().to_string();
         let log_dir = self.setting_log_dir.read(cx).value().to_string();
         let update_url = self.setting_update_url.read(cx).value().to_string();
         match validate_settings_preferences_for_lang(
             &self.data.preferences,
-            &cli,
             &font,
             &scrollback,
             &log_dir,
@@ -4070,15 +4826,6 @@ impl Workspace {
     fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let lang = self.lang();
         let prefs = self.data.preferences.clone();
-        let active_cli_label = active_cli_display_name(
-            &prefs.ai_cli_id,
-            prefs.effective_ai_cli_executable(),
-            &self.assistant.detected_clis,
-            lang,
-        );
-        let is_auto =
-            prefs.ai_cli_id.trim().is_empty() || prefs.ai_cli_id.eq_ignore_ascii_case("auto");
-        let is_custom = prefs.ai_cli_id.eq_ignore_ascii_case("custom");
         let wallpaper_label = prefs
             .wallpaper
             .path
@@ -4109,8 +4856,6 @@ impl Workspace {
                 })
                 .unwrap_or_else(|| tr(lang, "audit.local_workspace").into())
         });
-        let _ = window;
-
         let card = || {
             div()
                 .flex()
@@ -4556,172 +5301,8 @@ impl Workspace {
                             )),
                     ),
             )
-            // 4. AI CLI 提供方
-            .child(
-                card()
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(card_header(
-                                AppIcon::Bot,
-                                tr(lang, "ai.cli_selector").to_owned(),
-                            ))
-                            .child(
-                                compact_icon_button(
-                                    "settings-rescan-clis",
-                                    AppIcon::RefreshCw,
-                                    if self.assistant.is_scanning() {
-                                        tr(lang, "common.scanning").to_owned()
-                                    } else {
-                                        tr(lang, "common.refresh").to_owned()
-                                    },
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.scan_ai_clis(cx))),
-                            ),
-                    )
-                    .child(hint(format!(
-                        "{}: {active_cli_label}",
-                        tr(lang, "ai.active_cli_prefix")
-                    )))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                select_chip_with_icon(
-                                    "settings-cli-auto",
-                                    Some(AppIcon::Sparkles),
-                                    tr(lang, "ai.cli_auto").to_owned(),
-                                    is_auto,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.select_ai_cli("auto".into(), None, window, cx);
-                                    },
-                                )),
-                            )
-                            .children(self.assistant.detected_clis.iter().enumerate().map(
-                                |(idx, cli)| {
-                                    let id = cli.id.clone();
-                                    let selected = prefs.ai_cli_id.eq_ignore_ascii_case(&id);
-                                    let text = match &cli.version {
-                                        Some(v) => format!("{} ({v})", cli.display_name),
-                                        None => cli.display_name.clone(),
-                                    };
-                                    select_chip_with_icon(
-                                        ("settings-cli-item", idx),
-                                        Some(AppIcon::Bot),
-                                        text,
-                                        selected,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.select_ai_cli(id.clone(), None, window, cx);
-                                        },
-                                    ))
-                                },
-                            ))
-                            .child(
-                                select_chip_with_icon(
-                                    "settings-cli-custom",
-                                    Some(AppIcon::FolderOpen),
-                                    tr(lang, "ai.cli_custom").to_owned(),
-                                    is_custom,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.choose_custom_ai_cli(window, cx);
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_end()
-                            .gap_2()
-                            .child({
-                                let wrap = div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(field(
-                                        tr(lang, "ai.cli_executable").to_owned(),
-                                        &self.setting_cli,
-                                    ));
-                                #[cfg(test)]
-                                let wrap = wrap.on_children_prepainted(|bounds, _, _| {
-                                    if let Some(first) = bounds.first() {
-                                        layout_probe::record_settings_cli_input(f32::from(
-                                            first.size.width,
-                                        ));
-                                    }
-                                });
-                                wrap
-                            })
-                            .child(
-                                icon_button(
-                                    "choose-custom-cli-path",
-                                    AppIcon::FolderOpen,
-                                    tr(lang, "common.browse").to_owned(),
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| this.choose_custom_ai_cli(window, cx),
-                                )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .p_2p5()
-                            .rounded_md()
-                            .bg(theme::background())
-                            .border_1()
-                            .border_color(if prefs.allow_unisolated_ai_cli {
-                                theme::amber()
-                            } else {
-                                theme::border()
-                            })
-                            .child(
-                                checkbox_button(
-                                    "toggle-allow-unisolated-ai-cli",
-                                    tr(lang, "ai.allow_unisolated_label").to_owned(),
-                                    prefs.allow_unisolated_ai_cli,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.toggle_bool_pref(
-                                            |p| {
-                                                p.allow_unisolated_ai_cli =
-                                                    !p.allow_unisolated_ai_cli
-                                            },
-                                            |_, _| {},
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_start()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .text_color(theme::amber())
-                                    .child(icon(AppIcon::TriangleAlert, 13.))
-                                    .child(tr(lang, "ai.allow_unisolated_desc").to_owned()),
-                            ),
-                    ),
-            )
+            // 4. LLM API、本地 MCP Server、内外策略隔离、外部 MCP Client 与命令辅助正式卡片（全部与其余卡片等宽）
+            .children(self.render_settings_mcp_cards(window, cx))
             // 5. 软件更新
             .child(
                 card()
@@ -6469,7 +7050,7 @@ impl Workspace {
                                 )
                             }),
                     )
-                    // 底部命令输入与广播栏（检测到交互密码提示时自动切换为单行掩码密码输入模式）
+                    // 底部命令输入与广播栏（检测到交互密码提示时自动切换为单行掩码密码输入模式；非密码态按需叠加命令辅助浮层与内联提示）
                     .child({
                         let password_prompt_hint = if !self.broadcast_mode {
                             self.active_password_prompt.clone()
@@ -6477,6 +7058,16 @@ impl Workspace {
                             None
                         };
                         let in_password_mode = password_prompt_hint.is_some();
+                        let assist_overlay = if !in_password_mode && !self.broadcast_mode {
+                            self.render_command_assist_overlays(window, cx)
+                        } else {
+                            None
+                        };
+                        let inline_hint = if !in_password_mode && !self.broadcast_mode {
+                            self.render_command_assist_inline_hint(cx)
+                        } else {
+                            None
+                        };
                         let mut bar = div()
                             .flex()
                             .items_end()
@@ -6513,6 +7104,7 @@ impl Workspace {
                                     |this, _, window, cx| {
                                         this.broadcast_mode = !this.broadcast_mode;
                                         this.poll_active_terminal_password_prompt(window, cx);
+                                        this.on_command_assist_context_changed(cx);
                                         cx.notify();
                                     },
                                 )),
@@ -6599,11 +7191,34 @@ impl Workspace {
                                     )),
                                 );
                         } else {
+                            let (cmd_text, cursor_at_end) = {
+                                let st = self.terminal_cmd_input.read(cx);
+                                let val = st.value();
+                                let at_end =
+                                    !val.contains(['\n', '\r']) && st.cursor() == val.len();
+                                (val, at_end)
+                            };
+                            let mut cmd_key_ctx = KeyContext::default();
+                            cmd_key_ctx.add(TERMINAL_CMD_CONTEXT);
+                            if !self.broadcast_mode {
+                                if self.command_assist.is_popover_open() {
+                                    cmd_key_ctx.add(CMD_ASSIST_POPOVER_CTX);
+                                }
+                                if self
+                                    .command_assist
+                                    .can_accept_inline(cmd_text.as_ref(), cursor_at_end)
+                                {
+                                    cmd_key_ctx.add(CMD_ASSIST_INLINE_CTX);
+                                }
+                                if self.command_assist.is_dismissible() {
+                                    cmd_key_ctx.add(CMD_ASSIST_ACTIVE_CTX);
+                                }
+                            }
                             bar = bar
                                 .child(
                                     div()
                                         .id("terminal-cmd-input-wrap")
-                                        .key_context(TERMINAL_CMD_CONTEXT)
+                                        .key_context(cmd_key_ctx)
                                         .on_action(cx.listener(
                                             |this, _: &SendTerminalCommand, window, cx| {
                                                 this.send_terminal_command_input(window, cx);
@@ -6614,13 +7229,67 @@ impl Workspace {
                                                 this.paste_terminal_command_input(window, cx);
                                             },
                                         ))
+                                        .on_action(cx.listener(
+                                            |this, _: &CmdAssistAccept, window, cx| {
+                                                let _ = this.handle_cmd_assist_tab(window, cx);
+                                            },
+                                        ))
+                                        .on_action(cx.listener(
+                                            |this, _: &CmdAssistAcceptInline, window, cx| {
+                                                let _ = this.handle_cmd_assist_right(window, cx);
+                                            },
+                                        ))
+                                        .on_action(cx.listener(
+                                            |this, _: &CmdAssistSelectPrev, _, cx| {
+                                                let _ = this.handle_cmd_assist_up(cx);
+                                            },
+                                        ))
+                                        .on_action(cx.listener(
+                                            |this, _: &CmdAssistSelectNext, _, cx| {
+                                                let _ = this.handle_cmd_assist_down(cx);
+                                            },
+                                        ))
+                                        .on_action(cx.listener(
+                                            |this, _: &CmdAssistDismiss, _, cx| {
+                                                let _ = this.handle_cmd_assist_escape(cx);
+                                            },
+                                        ))
+                                        .on_action(cx.listener(
+                                            |this, _: &CmdAssistConvertNl, window, cx| {
+                                                if !this.broadcast_mode {
+                                                    this.trigger_cmd_assist_nl_convert(window, cx);
+                                                }
+                                            },
+                                        ))
                                         .flex()
+                                        .items_center()
+                                        .gap_2()
                                         .flex_1()
                                         .min_w_0()
                                         .child(
                                             Input::new(&self.terminal_cmd_input).flex_1().min_w_0(),
-                                        ),
+                                        )
+                                        .when_some(inline_hint, |wrap, hint_el| {
+                                            wrap.child(hint_el)
+                                        }),
                                 )
+                                .when(!self.broadcast_mode, |row| {
+                                    row.child(
+                                        compact_icon_button(
+                                            "trigger-cmd-assist-nl",
+                                            AppIcon::Sparkles,
+                                            format!(
+                                                "{} (Ctrl+L)",
+                                                tr(lang, "cmd_assist.convert_btn")
+                                            ),
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.trigger_cmd_assist_nl_convert(window, cx);
+                                            }),
+                                        ),
+                                    )
+                                })
                                 .child(
                                     primary_icon_button(
                                         "send-bottom-cmd",
@@ -6634,7 +7303,12 @@ impl Workspace {
                                     )),
                                 );
                         }
-                        bar
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .when_some(assist_overlay, |col, overlay| col.child(overlay))
+                            .child(bar)
                     });
             }
         }
@@ -6724,6 +7398,57 @@ impl Workspace {
                     tr(lang, "confirm.host_key_reject"),
                     tr(lang, "confirm.host_key_trust"),
                 ),
+                Confirmation::McpApproval {
+                    is_external_mcp,
+                    target_label,
+                    tool_name,
+                    args_summary,
+                    risk_level,
+                    risk_reasons,
+                    is_sftp_write,
+                    ..
+                } => {
+                    let caller_text = if *is_external_mcp {
+                        tr(lang, "mcp.approval_caller_external")
+                    } else {
+                        tr(lang, "mcp.approval_caller_assistant")
+                    };
+                    let risk_text = match risk_level {
+                        RiskLevel::ReadOnlyHint => tr(lang, "mcp.risk_read_only_hint"),
+                        RiskLevel::StandardOrUnknown => tr(lang, "mcp.risk_standard_unknown"),
+                        RiskLevel::HighRisk => tr(lang, "mcp.risk_high"),
+                    };
+                    let mut desc_lines = vec![
+                        caller_text.to_owned(),
+                        format!("{}: {target_label}", tr(lang, "mcp.approval_target")),
+                        format!("{}: {tool_name}", tr(lang, "mcp.approval_tool")),
+                        risk_text.to_owned(),
+                    ];
+                    for reason in risk_reasons {
+                        desc_lines.push(format!("• [{}] {}", reason.code, reason.message));
+                    }
+                    if *is_sftp_write {
+                        desc_lines.push(String::new());
+                        desc_lines.push(tr(lang, "mcp.sftp_semantics_notice").to_owned());
+                    }
+                    let is_high = *risk_level == RiskLevel::HighRisk;
+                    (
+                        tr(lang, "mcp.approval_title"),
+                        desc_lines.join("\n"),
+                        Some(format!(
+                            "{}:\n{args_summary}",
+                            tr(lang, "mcp.approval_args")
+                        )),
+                        if is_high {
+                            AppIcon::TriangleAlert
+                        } else {
+                            AppIcon::ShieldCheck
+                        },
+                        is_high,
+                        tr(lang, "mcp.approval_reject"),
+                        tr(lang, "mcp.approval_approve"),
+                    )
+                }
             };
         div()
             .absolute()
@@ -7088,6 +7813,10 @@ impl Render for Workspace {
             .when_some(self.confirmation.clone(), |body, action| {
                 body.child(self.render_confirmation(&action, cx))
             })
+            .when_some(
+                self.render_settings_mcp_overlays(window, cx),
+                |body, modal| body.child(modal),
+            )
             .when_some(self.exit_overlay.clone(), |body, overlay| match overlay {
                 ExitOverlayState::PrimaryPrompt(prompt) => {
                     body.child(self.render_exit_prompt(&prompt, cx))
@@ -7496,7 +8225,7 @@ mod tests {
             let event = AuditEvent::new(
                 Some("h1".into()),
                 "command.send",
-                qoder_ai::redact_context(&detail),
+                nebulaterm_ai::redact_context(&detail),
                 "sent to terminal; verify output",
             );
             store.append_audit(&event).unwrap();
@@ -7522,7 +8251,7 @@ mod tests {
             let event = AuditEvent::new(
                 None,
                 "command.send",
-                qoder_ai::redact_context(&detail),
+                nebulaterm_ai::redact_context(&detail),
                 "sent to terminal; verify output",
             );
             store.append_audit(&event).unwrap();
@@ -7740,7 +8469,6 @@ mod tests {
         let prev = Preferences::default();
         let ok = validate_settings_preferences(
             &prev,
-            "claude",
             "15",
             "20000",
             "",
@@ -7755,7 +8483,6 @@ mod tests {
         );
         let ok_gitea = validate_settings_preferences(
             &prev,
-            "claude",
             "14",
             "10000",
             "",
@@ -7769,7 +8496,6 @@ mod tests {
         assert!(
             validate_settings_preferences(
                 &prev,
-                "claude",
                 "14",
                 "10000",
                 "",
@@ -7777,10 +8503,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            validate_settings_preferences(&prev, "claude", "14", "10000", "", "ftp://bad/url")
-                .is_err()
-        );
+        assert!(validate_settings_preferences(&prev, "14", "10000", "", "ftp://bad/url").is_err());
     }
 
     #[test]
@@ -7791,27 +8514,29 @@ mod tests {
     }
 
     #[test]
-    fn settings_validation_allows_clearing_cli_executable_to_empty() {
-        let prev = Preferences {
-            ai_cli_id: "custom".into(),
-            ai_cli_executable: "C:/tools/claude.exe".into(),
-            qoder_executable: "C:/tools/claude.exe".into(),
+    fn settings_validation_preserves_mcp_and_llm_preferences_and_clears_log_dir() {
+        let mut prev = Preferences {
+            session_log_dir: Some(PathBuf::from("C:/logs/nebulaterm")),
             ..Preferences::default()
         };
+        prev.llm.base_url = "https://api.openai.com/v1".into();
+        prev.llm.model = "gpt-4o-mini".into();
+        prev.mcp_server.enabled = true;
+        prev.mcp_server.port = 39000;
 
-        let cleared = validate_settings_preferences(
+        let updated = validate_settings_preferences(
             &prev,
+            "16",
+            "15000",
             "   ",
-            "14",
-            "10000",
-            "",
             core_model::DEFAULT_UPDATE_REPO_URL,
         )
         .unwrap();
-        assert!(cleared.ai_cli_executable.as_os_str().is_empty());
-        assert!(cleared.qoder_executable.as_os_str().is_empty());
-        assert!(cleared.effective_ai_cli_executable().as_os_str().is_empty());
-        assert_eq!(cleared.ai_cli_id, "auto");
+        assert_eq!(updated.terminal_font_size, 16.0);
+        assert_eq!(updated.terminal_scrollback, 15000);
+        assert_eq!(updated.session_log_dir, None);
+        assert_eq!(updated.llm, prev.llm);
+        assert_eq!(updated.mcp_server, prev.mcp_server);
     }
 
     #[test]
@@ -8083,22 +8808,22 @@ mod tests {
         let snap = layout_probe::snapshot();
         let _ = std::fs::remove_dir_all(&temp_dir);
 
-        // 1. 设置页面所有卡片宽度必须统一，且与 AI CLI 工具卡片一致、铺满页面。
+        // 1. 设置页面所有卡片宽度必须统一，且与 MCP & AI 摘要卡片一致、铺满页面。
         assert!(
             snap.settings_card_widths.len() >= 7,
             "Expected at least 7 settings cards, got {:?}",
             snap.settings_card_widths
         );
-        let ai_cli_card_width = snap.settings_card_widths[3];
+        let mcp_ai_card_width = snap.settings_card_widths[3];
         assert!(
-            ai_cli_card_width >= 1000.0,
-            "Settings cards should fill the page at 1400px width, got {ai_cli_card_width}px ({:?})",
+            mcp_ai_card_width >= 1000.0,
+            "Settings cards should fill the page at 1400px width, got {mcp_ai_card_width}px ({:?})",
             snap.settings_card_widths
         );
         for (idx, &width) in snap.settings_card_widths.iter().enumerate() {
             assert!(
-                (width - ai_cli_card_width).abs() <= 1.0,
-                "Settings card {idx} width ({width}px) differs from AI CLI card ({ai_cli_card_width}px): {:?}",
+                (width - mcp_ai_card_width).abs() <= 1.0,
+                "Settings card {idx} width ({width}px) differs from MCP & AI card ({mcp_ai_card_width}px): {:?}",
                 snap.settings_card_widths
             );
         }
@@ -8107,14 +8832,10 @@ mod tests {
         let log_w = snap
             .settings_log_input_width
             .expect("missing setting_log_dir width");
-        let cli_w = snap
-            .settings_cli_input_width
-            .expect("missing setting_cli width");
         let upd_w = snap
             .settings_update_input_width
             .expect("missing setting_update_url width");
         assert!(log_w >= 800.0, "setting_log_dir collapsed to {log_w}px");
-        assert!(cli_w >= 800.0, "setting_cli collapsed to {cli_w}px");
         assert!(upd_w >= 800.0, "setting_update_url collapsed to {upd_w}px");
 
         // 3. 主机编辑页面密码输入框必须与同表单其他字段等宽铺满。
@@ -8530,6 +9251,7 @@ mod tests {
                                 label: "Capture Terminal".into(),
                                 host: None,
                                 terminal: term,
+                                connection_generation: 1,
                             });
                             w.active_session = Some(0);
                             w.page = Page::Terminal;
@@ -8842,6 +9564,7 @@ mod tests {
                                 label: "Capture Sudo".into(),
                                 host: None,
                                 terminal: term,
+                                connection_generation: 1,
                             });
                             w.active_session = Some(0);
                             w.page = Page::Terminal;
@@ -9199,7 +9922,6 @@ pub(crate) mod layout_probe {
     pub struct LayoutSnapshot {
         pub settings_card_widths: Vec<f32>,
         pub settings_log_input_width: Option<f32>,
-        pub settings_cli_input_width: Option<f32>,
         pub settings_update_input_width: Option<f32>,
         pub host_editor_field_widths: Vec<f32>,
         pub host_editor_password_input_width: Option<f32>,
@@ -9226,10 +9948,6 @@ pub(crate) mod layout_probe {
 
     pub fn record_settings_log_input(width: f32) {
         SNAPSHOT.with(|s| s.borrow_mut().settings_log_input_width = Some(width));
-    }
-
-    pub fn record_settings_cli_input(width: f32) {
-        SNAPSHOT.with(|s| s.borrow_mut().settings_cli_input_width = Some(width));
     }
 
     pub fn record_settings_update_input(width: f32) {
