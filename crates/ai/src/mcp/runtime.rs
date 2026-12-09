@@ -869,7 +869,9 @@ mod tests {
                 .unwrap();
         assert_eq!(
             win_dir,
-            PathBuf::from(r"C:\Users\alice\AppData\Local\NebulaTerm\run")
+            PathBuf::from(r"C:\Users\alice\AppData\Local")
+                .join("NebulaTerm")
+                .join("run")
         );
         assert!(resolve_windows_runtime_dir(None, None).is_err());
     }
