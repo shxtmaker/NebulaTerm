@@ -3384,7 +3384,7 @@ mod tests {
                 fn load_key(&self) -> anyhow::Result<KeyLookup> {
                     Ok(match self.0.lock().unwrap().as_ref() {
                         Some(key) => KeyLookup::Found(key.clone()),
-                        None => KeyLookup::Missing,
+                        None => KeyLookup::NotFound,
                     })
                 }
                 fn store_key(&self, key: &MasterKey) -> anyhow::Result<()> {
