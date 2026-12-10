@@ -7928,6 +7928,24 @@ password=super_secret_pw"#;
     #[test]
     fn external_http_pool_restores_bound_url_secret_and_rejects_mismatched_endpoint() {
         use nebulaterm_ai::mcp::protocol::mcp_url_secret_key;
+        use workspace_store::{KeyLookup, MasterKey, MasterKeyProvider};
+
+        #[derive(Default)]
+        struct TestKeyring(Mutex<Option<MasterKey>>);
+
+        impl MasterKeyProvider for TestKeyring {
+            fn load_key(&self) -> anyhow::Result<KeyLookup> {
+                Ok(match self.0.lock().unwrap().as_ref() {
+                    Some(key) => KeyLookup::Found(key.clone()),
+                    None => KeyLookup::NotFound,
+                })
+            }
+
+            fn store_key(&self, key: &MasterKey) -> anyhow::Result<()> {
+                *self.0.lock().unwrap() = Some(key.clone());
+                Ok(())
+            }
+        }
 
         let srv = spawn_loopback_http_mcp_server("check_url_secret");
         let mcp_url = srv.url.clone();
@@ -7937,8 +7955,9 @@ password=super_secret_pw"#;
             core_model::new_id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let store =
-            workspace_store::Store::open(dir.join("workspace.db")).expect("open temp store");
+        let store = workspace_store::Store::open(dir.join("workspace.db"))
+            .expect("open temp store")
+            .with_key_provider(Arc::new(TestKeyring::default()));
 
         let server_id = format!("srv-url-sec-{}", core_model::new_id());
         let scope = make_scope(&mcp_url);
