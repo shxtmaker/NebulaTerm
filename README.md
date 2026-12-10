@@ -6,7 +6,7 @@
 
 **基于 Rust 与 GPUI 构建的 GPU 加速多协议远程终端与 AI 运维工作台**
 
-[![Version](https://img.shields.io/badge/version-v0.5.0-9474f4?style=flat-square)](https://github.com/shxtmaker/NebulaTerm/tags)
+[![Version](https://img.shields.io/badge/version-v0.6.0-9474f4?style=flat-square)](https://github.com/shxtmaker/NebulaTerm/tags)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-GPUI%200.2-5bc0de?style=flat-square)](https://www.gpui.rs/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-6bd4a2?style=flat-square)](#平台支持矩阵)
@@ -67,12 +67,12 @@ NebulaTerm 已彻底移除旧版外部 AI CLI 集成，改为原生 **OpenAI 兼
 
 | 架构域 | 核心实现与能力 | 安全边界与防护机制 |
 | :--- | :--- | :--- |
-| **OpenAI 兼容 LLM 引擎与凭据接收端绑定** | 支持任意 OpenAI 兼容 HTTP 端点（OpenAI、DeepSeek、Ollama、vLLM 等），提供 SSE 流式回复、Tool Calling 分片重组、连接探测、可选快速模型（`fast_model`）与单轮资源配额（`max_tool_rounds` / `max_tools_per_round` / `max_total_tool_calls` / `max_tool_result_bytes` / `max_turn_duration_secs`） | API Key 加密存于 `secret_entries` 并严格绑定 **`CredentialEndpointScope`**（`scheme + host + port + path_prefix`）；修改 `base_url` 自动解绑旧 Key 拒绝复用；HTTP 客户端**禁止跨源 `3xx` 重定向携带凭据**；非环回 `http://` 明文发 Key 显示高危警示；多轮对话引入显式 **`EgressGrant`**（绑定接收端、模型、允许会话/主机来源、有效期与字节预算），首次外发、作用域扩展或超预算前暂停展示脱敏预览确认；终端/文件/工具输出封装为 `UNTRUSTED_DATA` 且代码层禁止其扩大授权 |
-| **三权解耦与隔离策略** | 彻底解耦「读取对象授权（Read Scope）」「工具执行权限（Execution Policy）」与「数据外发授权（Egress Grant）」；内置 AI 助手与外部 MCP 客户端共用底层执行与票据机制，但持有完全独立的两套策略 | `BuiltinAssistantPolicy` 与 `ExternalMcpServerPolicy` 严格隔离，放宽任一方绝不连带放宽另一方；外部策略默认全禁用写工具、跨会话读、SFTP 与命令正文读；Tools 与 Resources（`nebulaterm://hosts`、`nebulaterm://sessions`、`nebulaterm://sessions/{id}/output`）经同一权限与启发式脱敏网关（明确标注 `redact_context` 为启发式脱敏而非完整 DLP）；`list_snippets` 仅返回元数据，`list_hosts` 不暴露密码/私钥内容且默认省略本地私钥路径 |
-| **本地 MCP Server（`127.0.0.1` + `--mcp-stdio` 桥接）** | 默认关闭（`enabled = false`），仅绑定本机环回 `127.0.0.1:<port>/mcp`（默认 `38420`），严格遵循 **MCP `2025-11-25` Streamable HTTP**，同时提供轻量非 GUI 入口 `nebulaterm --mcp-stdio` 供 stdio 客户端桥接 | 长效 Bearer Token 常量时间校验并支持一键轮换（立即吊销旧 Token 及存量 Bearer 会话）；严格校验 `Host`、`Origin`（非环回返回 `403`）与 `MCP-Protocol-Version`；JSON-RPC 通知返回空体 `202 Accepted`、`GET /mcp` 返回 `405`、过期/吊销会话返回 `404`、`DELETE /mcp` 撤销会话与未决票据；`ReadOnlyOnly` 在 `tools/call` 分发层硬性拦截写工具；短期桥接凭据 `mcp-runtime.json` 仅落于 **OS 用户私有运行目录**（核验 `0700`/`0600`、属主、防联接点与双实例活 PID 冲突），`--mcp-stdio` 不为 `202` 通知伪造输出且 `--url` 模式绝不读取或携带本地运行凭据；数据目录迁移前自动触发 **Draining** 排空保护 |
-| **外部 MCP Client 安全接入** | 内置 AI 助手可连接外部 **`stdio`**（经 `proc-tree` 托管进程树）与 **`Streamable HTTP`**（`2025-11-25`）MCP Server；支持区分 Claude/Cursor（`mcpServers`）与 VS Code（`servers`）格式的 JSON 互导 | **新导入服务强制默认停用（`enabled = false`）** 且导入零进程启动；拒导含不支持变量占位符（`${...}`）的配置；全字段扫描 `headers`/`env`/`args`/URL 查询参数，敏感字段逐项确认转存至绑定接收端的加密凭据库或拒导；导出仅留脱敏占位引用；`stdio` 首次启动或改配置前弹出**独立启动确认窗**（明示完整路径/参数/`cwd`/环境变量名，用户拒绝启动数为 `0`），强制环境变量白名单并禁止显式 `env` 恢复 `LD_PRELOAD`/`DYLD_*`/`NODE_OPTIONS`/`PYTHONSTARTUP`/`SSH_AUTH_SOCK` 等受限注入变量；**绝不信任服务端自报 `readOnlyHint: true`**，工具授权绑定 `tool_name + input_schema_sha256 + target_fingerprint`，任一要素变更自动撤销 |
-| **终端写工具与受控 SFTP 边界** | 提供 `open_session`、`send_command`、`sftp_list_dir`、`sftp_read_file`、`sftp_write_file`、`sftp_mkdir`、`sftp_delete` 等受控工具，并在 `danger.rs` 提供高危风险静态标注 | **首版对任意 `send_command` 强制逐次 GUI 审批**（风险分级器仅用于 UI 标注与理由提示，绝不作为自动放行依据），每次写操作签发一次性 **`ApprovalTicket`**（120s TTL，绑定窗口/会话/`connection_generation`/参数摘要/`policy_epoch`/工作区），写入前在目标窗口 UI 线程实时 `sync_viewport()` 原子复核非密码态、无待发认证队列且连接未变后消费（重复批准最多执行 1 次）；`send_command` 拒绝多行脚本，尾部等待期间进入密码提示态立即截断扣留输出；区分 `dispatched`/`completed`/`outcome_unknown` 且对 `outcome_unknown` **绝不自动重试**；受控 SFTP 强制每主机 **`ai_sftp_allowed_roots`** 绝对路径白名单（默认空即全拒，禁相对路径/`~`/`..`/`/etc`/`/boot`/`.ssh`）、远端真实路径与逐级父目录符号链接 **fail-closed** 核验，`sftp_write_file` 如实返回「单步原子覆盖或带备份回滚两步替换（第二步前目标可能短暂不存在）」语义 |
-| **命令预测与描述转命令** | **默认纯本地零网络**：融合当前 `scope_key` 命令历史（`local` / `host:<id>`）、个人 Snippets 与内置 **180+ 条运维词典** 提供上方悬浮 Popover 与行尾内联预览；支持 `# 描述` / `Ctrl + L` / 自然语言意图三合一触发，离线态检索内置 **66+ 条中英文运维意图词典** | 跨主机命令历史默认隔离，历史入库自动过滤空白、多行与敏感凭据输入（`contains_sensitive_cli_input`，覆盖带空格密码参数与带认证 URL）；在线描述转换、LLM 输入前缀外发与附带终端上下文**均默认关闭**，离线态严格零网络请求；密码提示态、待发认证队列、广播模式、敏感输入、IME 组字态及多行/`#!`/`#` 注释块前置零联网拦截；首次联网或切换端点须弹窗确认 `online_egress_confirmed_scope`；异步响应绑定五元组修订号 **`CommandAssistRevision`**（窗口/会话/连接代次/输入修订号/请求号）防迟到串台，转换结果仅回填底部输入框（支持 1–3 候选切换、高危警告与「还原原描述 / 按原样发送」），**绝不自动执行** |
+| **OpenAI 兼容 LLM 引擎与凭据接收端绑定** | 支持任意 OpenAI 兼容 HTTP 端点（OpenAI、DeepSeek、Ollama、vLLM 等），提供 SSE 流式回复、Tool Calling 分片重组、连接探测、可选快速模型（`fast_model`）与单轮资源配额（`max_tool_rounds` / `max_tools_per_round` / `max_total_tool_calls` / `max_tool_result_bytes` / `max_turn_duration_secs`） | API Key 加密存于 `secret_entries` 并严格绑定 **`CredentialEndpointScope`**（`scheme + host + port + path_prefix`）；修改 `base_url` 自动解绑旧 Key 拒绝复用；HTTP 客户端**禁止跨源 `3xx` 重定向携带凭据**；非环回 `http://` 明文发 Key 显示高危警示；多轮对话引入跨线程版本化 **`EgressGrant`**（绑定接收端、模型、允许会话/主机来源、有效期与字节预算），支持随时即时撤销（中止在途任务并阻止旧状态回写）与新建对话清权，首次外发、切换端点（展示完整待发历史范围与截断标注）、作用域扩展或超预算前暂停确认；工具发现、审批等待、模型请求与工具调用共用统一绝对截止时间；终端/文件/工具输出封装为 `UNTRUSTED_DATA` 且代码层禁止其扩大授权 |
+| **三权解耦与隔离策略** | 彻底解耦「读取对象授权（Read Scope）」「工具执行权限（Execution Policy）」与「数据外发授权（Egress Grant）」；内置 AI 助手与外部 MCP 客户端共用底层执行与票据机制，但持有完全独立的两套策略 | `BuiltinAssistantPolicy` 与 `ExternalMcpServerPolicy` 严格隔离，放宽任一方绝不连带放宽另一方；内置助手每轮可读范围严格锁定到 `(window_id, session_id, host_id, connection_generation)`，绝不随其他窗口切换越权读取；外部策略默认全禁用写工具、跨会话读、SFTP 与命令正文读；Tools 与 Resources（`nebulaterm://hosts`、`nebulaterm://sessions`、`nebulaterm://sessions/{id}/output`）经同一权限与启发式脱敏网关（明确标注 `redact_context` 为启发式脱敏而非完整 DLP）；`list_snippets` 仅返回元数据，`list_hosts` 不暴露密码/私钥内容且默认省略本地私钥路径 |
+| **本地 MCP Server（`127.0.0.1` + `--mcp-stdio` 桥接）** | 默认关闭（`enabled = false`），仅绑定本机环回 `127.0.0.1:<port>/mcp`（默认 `38420`），严格遵循 **MCP `2025-11-25` Streamable HTTP**，同时提供轻量非 GUI 入口 `nebulaterm --mcp-stdio` 供 stdio 客户端桥接 | 长效 Bearer Token 常量时间校验并支持一键轮换（立即吊销旧 Token 及存量 Bearer 会话）；严格校验 `Host`、`Origin`（非环回返回 `403`）与 `MCP-Protocol-Version`；JSON-RPC 通知返回空体 `202 Accepted`、`GET /mcp` 返回 `405`、过期/吊销会话返回 `404`、`DELETE /mcp` 撤销会话；在途请求于等待 UI 前即登记可撤销会话身份与代次，会话关闭、令牌轮换或停止服务立即中止在途等待与未决票据；`ReadOnlyOnly` 在 `tools/call` 分发层硬性拦截写工具；短期桥接凭据 `mcp-runtime.json` 仅落于 **OS 用户私有运行目录**（Unix 核验 `0700`/`0600` 与属主、Windows 强制受保护私有 DACL 与属主校验并拒绝 `Everyone`/非受信任主体 ACE、全平台防符号链接/重解析点与双实例活 PID 冲突），`--mcp-stdio` 不为 `202` 通知伪造输出且 `--url` 模式绝不读取或携带本地运行凭据；数据目录迁移前自动触发 **Draining** 排空保护 |
+| **外部 MCP Client 安全接入** | 内置 AI 助手可连接外部 **`stdio`**（经 `proc-tree` 托管进程树）与 **`Streamable HTTP`**（`2025-11-25`）MCP Server；支持区分 Claude/Cursor（`mcpServers`）与 VS Code（`servers`）格式的 JSON 互导 | **新导入服务强制默认停用（`enabled = false`）** 且导入零进程启动；拒导含不支持变量占位符（`${...}`）的配置；全字段扫描 `headers`/`env`/`args`（含短选项、紧连与等号写法）/URL 查询参数，手填与导入敏感头（含 `Cookie`）统一加密转存至绑定接收端的凭据库且拒绝明文落盘或跨端点泄漏，运行期按目标绑定恢复 `:arg:`/`:url:` 凭据、删除/替换配置同步清理全部关联密文，导出仅留脱敏占位引用；工具分页统一去重游标并限量；`stdio` 首次启动或改配置前弹出**独立启动确认窗**（明示完整路径/参数/`cwd`/环境变量名，用户拒绝启动数为 `0`），强制环境变量白名单并禁止显式 `env` 恢复 `LD_PRELOAD`/`DYLD_*`/`NODE_OPTIONS`/`PYTHONSTARTUP`/`SSH_AUTH_SOCK` 等受限注入变量；**绝不信任服务端自报 `readOnlyHint: true`**，工具授权与连接配置指纹分离，支持跨窗口即时撤销工具授权与淘汰旧连接池 |
+| **终端写工具与受控 SFTP 边界** | 提供 `open_session`、`send_command`、`sftp_list_dir`、`sftp_read_file`、`sftp_write_file`、`sftp_mkdir`、`sftp_delete` 等受控工具，并在 `danger.rs` 提供高危风险静态标注 | **首版对任意 `send_command` 强制逐次 GUI 审批**（风险分级器仅用于 UI 标注与理由提示，绝不作为自动放行依据），每次写操作签发一次性 **`ApprovalTicket`**（120s TTL，绑定窗口/会话/`connection_generation`/参数摘要/`policy_epoch`/工作区），终态（完成/拒绝/取消/超时）即时释放动作正文与终端基线快照并改用有界 TTL 墓碑防重放；写入前在目标窗口 UI 线程实时 `sync_viewport()` 原子复核非密码态、无待发认证队列且连接未变后消费（重复批准最多执行 1 次）；`send_command` 拒绝多行脚本，尾部等待期间进入密码提示态立即截断扣留输出；区分 `dispatched`/`completed`/`outcome_unknown` 且对 `outcome_unknown` **绝不自动重试**；受控 SFTP 审批冻结不可变主机配置快照并在弹窗展示实际目标（变更即拒），强制每主机 **`ai_sftp_allowed_roots`** 绝对路径白名单（默认空即全拒，禁相对路径/`~`/`..`/`/etc`/`/boot`/`.ssh`）、远端真实路径与逐级父目录符号链接 **fail-closed** 核验，文件正文与命令库正文读取接入单次可过期审批入口，`sftp_write_file` 如实返回「单步原子覆盖或带备份回滚两步替换（第二步前目标可能短暂不存在）」语义 |
+| **命令预测与描述转命令** | **默认纯本地零网络**：融合当前 `scope_key` 命令历史（`local` / `host:<id>`）、个人 Snippets 与内置 **180+ 条运维词典** 提供上方悬浮 Popover 与行尾内联预览；支持 `# 描述` / `Ctrl + L` / 自然语言意图三合一触发，离线态检索内置 **66+ 条中英文运维意图词典** | 跨主机命令历史默认隔离，历史入库自动过滤空白、多行与敏感凭据输入（`contains_sensitive_cli_input`，覆盖带空格密码参数与带认证 URL）；在线描述转换、LLM 输入前缀外发与附带终端上下文**均默认关闭**，离线态严格零网络请求；密码提示态、待发认证队列、广播模式、敏感输入、IME 组字态及多行/`#!`/`#` 注释块前置零联网拦截；按用途（前缀预测 vs 描述转命令）、端点、模型与已批准终端上下文行数分别保存独立外发授权，前缀预测具备独立首次授权入口，扩大上下文范围或切换端点/模型时强制重新确认；异步响应绑定五元组修订号 **`CommandAssistRevision`**（窗口/会话/连接代次/输入修订号/请求号）防迟到串台，转换结果仅回填底部输入框（支持 1–3 候选切换、高危警告与「还原原描述 / 按原样发送」），**绝不自动执行** |
 
 ---
 
@@ -115,7 +115,7 @@ NebulaTerm 已彻底移除旧版外部 AI CLI 集成，改为原生 **OpenAI 兼
 
 ```text
 NebulaTerm/
-├── Cargo.toml                      # Workspace 清单（v0.5.0，Rust Edition 2024）
+├── Cargo.toml                      # Workspace 清单（v0.6.0，Rust Edition 2024）
 ├── rust-toolchain.toml             # 固定 Rust stable 工具链及 rustfmt / clippy 组件
 ├── LICENSE                         # MIT 开源许可证
 ├── THIRD-PARTY-NOTICES.md          # 第三方依赖许可汇总（源自 Cargo.lock 元数据）
@@ -191,15 +191,15 @@ cargo build --release -p nebulaterm --locked
 
 ```powershell
 # Windows x86_64（生成图形化向导 setup.exe 与 portable.zip）
-.\scripts\package-windows.ps1 -Version 0.5.0 -OutDir dist\v0.5.0
+.\scripts\package-windows.ps1 -Version 0.6.0 -OutDir dist\v0.6.0
 
 # 使用仓库外离线 Ed25519 私钥签发 SHA256SUMS.txt.sig 并发布 Release
-.\scripts\publish-release.ps1 -Tag v0.5.0 -DistDir dist\v0.5.0 -SigningKeyPath "$env:USERPROFILE\.nebulaterm-release-keys\release-signing.key"
+.\scripts\publish-release.ps1 -Tag v0.6.0 -DistDir dist\v0.6.0 -SigningKeyPath "$env:USERPROFILE\.nebulaterm-release-keys\release-signing.key"
 ```
 
 ```bash
 # Linux x86_64（生成 .deb 与 .tar.gz，内含支持 --prefix / --interactive 的 install.sh）
-bash scripts/package-linux.sh --version 0.5.0 --out-dir dist/v0.5.0
+bash scripts/package-linux.sh --version 0.6.0 --out-dir dist/v0.6.0
 ```
 
 ---
