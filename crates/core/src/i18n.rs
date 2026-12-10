@@ -2523,6 +2523,117 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
         "Discarded outdated suggestion after input or session changed.",
         "输入或会话已变化，已丢弃过时建议结果。",
     ),
+    (
+        "cmd_assist.egress_prefix_confirm_title",
+        "Authorize LLM Prefix Prediction",
+        "确认开启 LLM 输入前缀预测外发",
+    ),
+    (
+        "cmd_assist.egress_prefix_confirm_desc",
+        "Confirm sending your single-line non-sensitive command prefix to the configured LLM endpoint after typing stops. Terminal output is never attached; password prompts, broadcast mode, multiline scripts, # comments, and sensitive flags are always blocked locally.",
+        "确认在输入停顿后将单行非敏感命令前缀发送至已配置的 LLM 端点以获取补全建议。前缀预测绝不附带终端输出，密码态、广播模式、多行脚本、# 注释与敏感参数始终在本地前置拦截。",
+    ),
+    (
+        "cmd_assist.egress_scope_expanded_notice",
+        "Egress scope changed or expanded (endpoint, model, or terminal context lines); re-confirmation is required before sending.",
+        "检测到外发范围变更或扩大（端点、模型或终端上下文行数变化），重新确认前不会发送数据。",
+    ),
+    (
+        "cmd_assist.egress_purpose_nl",
+        "Purpose: Description → Command",
+        "用途：描述转命令",
+    ),
+    (
+        "cmd_assist.egress_purpose_prefix",
+        "Purpose: Prefix Prediction (No Terminal Context)",
+        "用途：输入前缀预测（不附带终端上下文）",
+    ),
+    (
+        "settings.command_assist_authorize_prefix",
+        "Authorize Prefix Egress",
+        "授权前缀预测外发",
+    ),
+    (
+        "settings.command_assist_authorize_nl",
+        "Authorize Online Convert",
+        "授权在线转换外发",
+    ),
+    (
+        "settings.command_assist_revoke_egress",
+        "Revoke Egress Grants",
+        "撤销命令辅助外发授权",
+    ),
+    (
+        "settings.command_assist_egress_revoked",
+        "Command assistance egress grants revoked.",
+        "已撤销命令辅助在线外发授权。",
+    ),
+    (
+        "settings.command_assist_prefix_pending_confirm",
+        "Prefix prediction has no valid authorization for the current LLM endpoint/model yet; zero requests will be sent until confirmed.",
+        "输入前缀预测尚未获得当前 LLM 端点与模型的独立授权，确认前不会发起任何网络请求。",
+    ),
+    (
+        "settings.command_assist_nl_pending_confirm",
+        "Online conversion (or expanded terminal context scope) requires explicit confirmation before sending.",
+        "在线描述转换（或已扩大的终端上下文范围）尚未确认授权，确认前不会发送数据。",
+    ),
+    (
+        "settings.command_assist_grant_active_prefix",
+        "Prefix Egress Authorized",
+        "前缀外发已授权",
+    ),
+    (
+        "settings.command_assist_grant_active_nl",
+        "Online Convert Authorized",
+        "在线转换已授权",
+    ),
+    (
+        "settings.mcp_client_headers_hint",
+        "Sensitive headers (Cookie, Authorization, or token/key/secret/auth/session headers) are encrypted in the local vault and bound to the endpoint URL. Changing the URL invalidates bound secrets until re-saved.",
+        "敏感请求头（Cookie、Authorization 或含 token/key/secret/auth/session/cookie 的头）将自动加密写入本地凭据库并绑定当前端点 URL；修改 URL 后旧凭据自动失效，需重新输入并保存。",
+    ),
+    (
+        "settings.mcp_client_secret_scope_mismatch",
+        "Endpoint URL changed: previously bound auth token, sensitive headers, or URL credentials were unbound and disabled until you re-enter and save them for the new endpoint.",
+        "端点 URL 已变更：旧鉴权令牌、敏感请求头或 URL 凭据已自动解绑并停用，请为新端点重新输入并保存后再连接。",
+    ),
+    (
+        "settings.mcp_client_saved_secret_headers",
+        "Vault-bound sensitive headers",
+        "已入库加密请求头",
+    ),
+    (
+        "mcp.approval_read_title",
+        "MCP / AI Read Content Authorization",
+        "MCP/AI 正文读取授权确认",
+    ),
+    ("mcp.approval_approve_once", "Allow Once", "仅本次允许"),
+    (
+        "mcp.approval_sftp_target_endpoint",
+        "Actual Remote Endpoint",
+        "实际连接目标地址",
+    ),
+    (
+        "mcp.approval_sftp_immutable_hint",
+        "This approval is bound to the exact host address, port, user, jump host, identity, and allowed roots shown above. Modifying the host configuration invalidates this ticket.",
+        "本次审批已锁定上方展示的主机地址、端口、用户名、跳板机、认证身份与允许根目录；修改主机配置将立即作废此票据。",
+    ),
+    (
+        "mcp.approval_read_scope_hint",
+        "Grants one-time content read access strictly for this caller and target item. Does not expand global permissions.",
+        "仅授予当前调用方对本次目标对象的一次性正文读取权限，不会放宽全局策略。",
+    ),
+    (
+        "mcp.reject_host_config_changed",
+        "Target host endpoint, credentials, or allowed roots changed after approval; SFTP action aborted.",
+        "审批后目标主机的连接地址、认证配置或允许根目录已变更，已中止 SFTP 操作并要求重新审批。",
+    ),
+    (
+        "mcp.reject_session_revoked",
+        "External MCP session closed, token rotated, or server stopped; approval ticket revoked.",
+        "外部 MCP 会话已关闭、令牌已轮换或服务已停止，审批票据已撤销。",
+    ),
 ];
 
 pub fn try_tr(lang: Lang, key: &str) -> Option<&'static str> {
@@ -2605,6 +2716,7 @@ pub fn audit_action_label<'a>(lang: Lang, action: &'a str) -> Cow<'a, str> {
         "mcp.client_tool_revoke" => "撤销外部 MCP 授权",
         "cmd_assist.nl_convert" => "命令描述转换",
         "cmd_assist.egress_confirm" => "确认命令辅助外发",
+        "cmd_assist.egress_revoke" => "撤销命令辅助外发授权",
         "cmd_assist.history_clear" => "清空命令历史",
         _ => return Cow::Borrowed(action),
     };
@@ -2846,6 +2958,10 @@ mod tests {
             audit_action_label(Lang::Zh, "cmd_assist.nl_convert"),
             "命令描述转换"
         );
+        assert_eq!(
+            audit_action_label(Lang::Zh, "cmd_assist.egress_revoke"),
+            "撤销命令辅助外发授权"
+        );
         assert_eq!(audit_outcome_label(Lang::Zh, "completed"), "已完成");
         assert_eq!(audit_outcome_label(Lang::Zh, "granted"), "已授权");
         assert_eq!(audit_outcome_label(Lang::Zh, "revoked"), "已撤销");
@@ -2950,8 +3066,25 @@ mod tests {
             "cmd_assist.restore_original",
             "cmd_assist.send_as_is",
             "cmd_assist.egress_confirm_title",
+            "cmd_assist.egress_prefix_confirm_title",
+            "cmd_assist.egress_prefix_confirm_desc",
+            "cmd_assist.egress_scope_expanded_notice",
+            "cmd_assist.egress_purpose_nl",
+            "cmd_assist.egress_purpose_prefix",
             "cmd_assist.blocked_sensitive",
             "cmd_assist.blocked_broadcast",
+            "settings.command_assist_authorize_prefix",
+            "settings.command_assist_authorize_nl",
+            "settings.command_assist_revoke_egress",
+            "settings.mcp_client_headers_hint",
+            "settings.mcp_client_secret_scope_mismatch",
+            "mcp.approval_read_title",
+            "mcp.approval_approve_once",
+            "mcp.approval_sftp_target_endpoint",
+            "mcp.approval_sftp_immutable_hint",
+            "mcp.approval_read_scope_hint",
+            "mcp.reject_host_config_changed",
+            "mcp.reject_session_revoked",
         ] {
             assert!(
                 try_tr(Lang::En, required).is_some(),

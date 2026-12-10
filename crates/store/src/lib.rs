@@ -1,14 +1,24 @@
 use anyhow::{Context, Result, bail, ensure};
-use core_model::{AuditEvent, Host, HostProtocol, Preferences, Snippet, WorkspaceData};
+use core_model::{
+    AuditEvent, CredentialEndpointScope, Host, HostProtocol, McpClientServerConfig,
+    McpClientTransport, Preferences, Snippet, WorkspaceData,
+};
+use nebulaterm_ai::mcp::protocol::{
+    VAULT_SECRET_PLACEHOLDER, collect_mcp_client_secret_keys, is_sensitive_header_entry,
+    mcp_arg_secret_key, mcp_auth_token_secret_key, mcp_client_secret_key_prefix,
+    mcp_env_secret_key, mcp_header_secret_key, mcp_url_secret_key,
+    url_has_plaintext_sensitive_material,
+};
 use rusqlite::{Connection, TransactionBehavior, params};
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use zeroize::Zeroizing;
 
 mod import;
 mod ssh_config;
@@ -138,6 +148,16 @@ pub struct CommandHistoryEntry {
     pub command: String,
     pub use_count: i64,
     pub last_used_at: i64,
+}
+
+/// 从加密凭据库按目标绑定范围统一加载的外部 MCP Server 全部密文凭据（Drop 自动清零）。
+#[derive(Debug, Default)]
+pub struct LoadedMcpClientSecrets {
+    pub secret_env: BTreeMap<String, Zeroizing<String>>,
+    pub secret_args: BTreeMap<usize, Zeroizing<String>>,
+    pub auth_token: Option<Zeroizing<String>>,
+    pub secret_headers: BTreeMap<String, Zeroizing<String>>,
+    pub secret_url_params: BTreeMap<String, Zeroizing<String>>,
 }
 
 /// 将可选主机 ID 规范化为非空 `command_history.scope_key`（`local` 或 `host:<id>`）。
@@ -360,6 +380,7 @@ impl Store {
             "Wallpaper opacity must be finite"
         );
         vault::validate_credential_action(&action)?;
+        validate_workspace_no_plaintext_mcp_secrets(workspace)?;
         // The core workspace contains key paths, not passwords or private key contents.
         let data = serde_json::to_string(workspace).context("Serialize workspace")?;
         let transaction = self
@@ -700,10 +721,253 @@ impl Store {
         }
     }
 
+    /// 按统一目标绑定规则从凭据库加载外部 MCP Server 的全部关联密文（含 `env`、`auth_token`、`header`、`:arg:` 与 `:url:`）。
+    pub fn load_mcp_client_secrets(
+        &self,
+        config: &McpClientServerConfig,
+    ) -> Result<LoadedMcpClientSecrets> {
+        let mut loaded = LoadedMcpClientSecrets::default();
+        match config.transport {
+            McpClientTransport::Stdio => {
+                for env_key in &config.env_secret_keys {
+                    let key = mcp_env_secret_key(&config.id, env_key);
+                    let Some(val) = self.load_scoped_secret(&key, None)? else {
+                        bail!(
+                            "Missing vault secret env '{env_key}' for external MCP server '{}'",
+                            config.name
+                        );
+                    };
+                    loaded.secret_env.insert(env_key.clone(), val);
+                }
+                for arg_ref in &config.arg_secret_refs {
+                    let key = mcp_arg_secret_key(&config.id, arg_ref.index);
+                    let Some(val) = self.load_scoped_secret(&key, None)? else {
+                        bail!(
+                            "Missing vault secret arg[{}] for external MCP server '{}'",
+                            arg_ref.index,
+                            config.name
+                        );
+                    };
+                    loaded.secret_args.insert(arg_ref.index, val);
+                }
+            }
+            McpClientTransport::StreamableHttp => {
+                let scope = CredentialEndpointScope::from_url(&config.url)
+                    .map_err(|err| anyhow::anyhow!("Invalid HTTP MCP endpoint URL: {err}"))?;
+                let has_plain_sensitive_header = config
+                    .headers
+                    .iter()
+                    .any(|(k, v)| is_sensitive_header_entry(k, v));
+                let has_creds = config.has_saved_auth_token
+                    || !config.header_secret_keys.is_empty()
+                    || !config.url_secret_params.is_empty()
+                    || has_plain_sensitive_header
+                    || url_has_plaintext_sensitive_material(&config.url);
+                if has_creds
+                    && config
+                        .auth_bound_scope
+                        .as_ref()
+                        .is_none_or(|bound| !bound.matches(&scope))
+                {
+                    return Err(VaultError::ScopeMismatch {
+                        secret_key: mcp_client_secret_key_prefix(&config.id),
+                        expected: format!(
+                            "{}://{}:{}{}",
+                            scope.scheme, scope.host, scope.port, scope.path_prefix
+                        ),
+                        actual: config.auth_bound_scope.as_ref().map(|b| {
+                            format!("{}://{}:{}{}", b.scheme, b.host, b.port, b.path_prefix)
+                        }),
+                    }
+                    .into());
+                }
+
+                if config.has_saved_auth_token {
+                    let key = mcp_auth_token_secret_key(&config.id);
+                    let Some(tok) = self.load_scoped_secret(&key, Some(&scope))? else {
+                        bail!(
+                            "Saved HTTP auth token missing for external MCP server '{}'",
+                            config.name
+                        );
+                    };
+                    loaded.auth_token = Some(tok);
+                }
+                for hdr in &config.header_secret_keys {
+                    let key = mcp_header_secret_key(&config.id, hdr);
+                    let Some(val) = self.load_scoped_secret(&key, Some(&scope))? else {
+                        bail!(
+                            "Missing vault HTTP header '{hdr}' for external MCP server '{}'",
+                            config.name
+                        );
+                    };
+                    loaded.secret_headers.insert(hdr.clone(), val);
+                }
+                for param in &config.url_secret_params {
+                    let key = mcp_url_secret_key(&config.id, param);
+                    let Some(val) = self.load_scoped_secret(&key, Some(&scope))? else {
+                        bail!(
+                            "Missing vault URL secret '{param}' for external MCP server '{}'",
+                            config.name
+                        );
+                    };
+                    loaded.secret_url_params.insert(param.clone(), val);
+                }
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// 按前缀批量删除 `secret_entries` 中的通用凭据（严格转义 SQLite `LIKE` 通配符）。
+    pub fn delete_scoped_secrets_by_prefix(&self, prefix: &str) -> Result<usize> {
+        ensure!(
+            !prefix.trim().is_empty() && !prefix.chars().any(char::is_control),
+            "Secret key prefix is required and cannot contain control characters"
+        );
+        let mut escaped = String::with_capacity(prefix.len() + 4);
+        for ch in prefix.chars() {
+            match ch {
+                '\\' | '%' | '_' => {
+                    escaped.push('\\');
+                    escaped.push(ch);
+                }
+                _ => escaped.push(ch),
+            }
+        }
+        escaped.push('%');
+        self.connection
+            .execute(
+                "DELETE FROM secret_entries WHERE secret_key LIKE ?1 ESCAPE '\\'",
+                [escaped],
+            )
+            .context("Delete scoped secrets by prefix")
+    }
+
+    /// 清理单个外部 MCP Server 关联的全部凭据（覆盖 `auth_token`、`env`、`header`、`:arg:`、`:url:` 及历史残留键）。
+    pub fn delete_mcp_client_secrets(&self, config: &McpClientServerConfig) -> Result<usize> {
+        let mut deleted = 0usize;
+        for key in collect_mcp_client_secret_keys(config) {
+            deleted += self
+                .connection
+                .execute("DELETE FROM secret_entries WHERE secret_key = ?1", [key])
+                .context("Delete MCP client secret entry")?;
+        }
+        if !config.id.trim().is_empty() {
+            deleted +=
+                self.delete_scoped_secrets_by_prefix(&mcp_client_secret_key_prefix(&config.id))?;
+        }
+        Ok(deleted)
+    }
+
+    /// 按外部 MCP Server ID 一次性清理 `mcp_client:{server_id}:` 前缀下的全部密文凭据。
+    pub fn delete_mcp_client_secrets_by_id(&self, server_id: &str) -> Result<usize> {
+        let trimmed = server_id.trim();
+        ensure!(
+            !trimmed.is_empty() && !trimmed.chars().any(char::is_control),
+            "MCP server ID is required and cannot contain control characters"
+        );
+        self.delete_scoped_secrets_by_prefix(&mcp_client_secret_key_prefix(trimmed))
+    }
+
+    /// 将旧版工作区中残留在 `mcp_clients[*].headers` 里的明文敏感头迁移至加密凭据库并从明文配置剥离。
+    ///
+    /// 安全语义：若旧配置原本未绑定端点范围（`auth_bound_scope == None`），迁移入库时保持 `bound_scope = None`，
+    /// 确保旧版未绑定 Cookie 在更换 URL 后仍无法跳过绑定校验发送，必须由用户重新确认绑定。
+    pub fn migrate_legacy_plaintext_mcp_headers(
+        &mut self,
+        workspace: &mut WorkspaceData,
+    ) -> Result<usize> {
+        let mut migrated = 0usize;
+        for client in &mut workspace.preferences.mcp_clients {
+            if client.transport != McpClientTransport::StreamableHttp || client.headers.is_empty() {
+                continue;
+            }
+            let sensitive_keys: Vec<String> = client
+                .headers
+                .iter()
+                .filter(|(k, v)| is_sensitive_header_entry(k, v))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key_name in sensitive_keys {
+                let Some(raw_val) = client.headers.remove(&key_name) else {
+                    continue;
+                };
+                if raw_val.trim() == VAULT_SECRET_PLACEHOLDER {
+                    if key_name.eq_ignore_ascii_case("authorization") {
+                        client.has_saved_auth_token = true;
+                    } else if !client
+                        .header_secret_keys
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(&key_name))
+                    {
+                        client.header_secret_keys.push(key_name);
+                    }
+                    migrated += 1;
+                    continue;
+                }
+                let bound = client.auth_bound_scope.as_ref();
+                let trimmed_val = raw_val.trim();
+                let is_bearer_auth = key_name.eq_ignore_ascii_case("authorization")
+                    && (trimmed_val
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+                        || !trimmed_val.chars().any(char::is_whitespace));
+                if is_bearer_auth {
+                    let token = if trimmed_val
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+                    {
+                        trimmed_val[7..].trim()
+                    } else {
+                        trimmed_val
+                    };
+                    self.save_scoped_secret(&mcp_auth_token_secret_key(&client.id), bound, token)?;
+                    client.has_saved_auth_token = true;
+                } else {
+                    self.save_scoped_secret(
+                        &mcp_header_secret_key(&client.id, &key_name),
+                        bound,
+                        trimmed_val,
+                    )?;
+                    if !client
+                        .header_secret_keys
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(&key_name))
+                    {
+                        client.header_secret_keys.push(key_name);
+                    }
+                }
+                migrated += 1;
+            }
+        }
+        Ok(migrated)
+    }
+
     /// 使用 SQLite 原生 `VACUUM INTO` 导出一致的独立数据库快照（不覆盖已存在的目标文件）。
     pub fn backup_to(&self, dest_path: impl AsRef<Path>) -> Result<()> {
         vacuum_into_snapshot(&self.connection, dest_path.as_ref())
     }
+}
+
+fn validate_workspace_no_plaintext_mcp_secrets(workspace: &WorkspaceData) -> Result<()> {
+    for client in &workspace.preferences.mcp_clients {
+        for (header_name, header_val) in &client.headers {
+            if is_sensitive_header_entry(header_name, header_val) {
+                bail!(
+                    "Refusing to persist plaintext sensitive HTTP header '{header_name}' in MCP client '{}'; store it in the encrypted vault instead",
+                    client.name
+                );
+            }
+        }
+        if client.transport == McpClientTransport::StreamableHttp
+            && url_has_plaintext_sensitive_material(&client.url)
+        {
+            bail!(
+                "Refusing to persist plaintext sensitive URL credentials in MCP client '{}'; store them in the encrypted vault instead",
+                client.name
+            );
+        }
+    }
+    Ok(())
 }
 
 fn path_exists(path: &Path) -> bool {

@@ -35,7 +35,7 @@ use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::Poll;
 use std::time::Duration;
@@ -134,9 +134,17 @@ pub trait McpServerHandler: Send + Sync {
 
     fn read_resource(&self, session_id: &str, uri: &str) -> Result<Vec<McpResourceContents>>;
 
+    fn on_session_opened(&self, session_id: &str, is_bridge: bool) {
+        let _ = (session_id, is_bridge);
+    }
+
     fn on_session_closed(&self, session_id: &str) {
         let _ = session_id;
     }
+
+    fn on_bearer_token_rotated(&self) {}
+
+    fn on_server_stopping(&self) {}
 }
 
 /// 启动本地 Streamable HTTP MCP Server 的配置参数。
@@ -174,8 +182,18 @@ impl fmt::Debug for McpServerConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionCredentialSource {
-    BearerToken,
+    BearerToken(u64),
     BridgeToken,
+}
+
+impl SessionCredentialSource {
+    fn is_bearer(self) -> bool {
+        matches!(self, Self::BearerToken(_))
+    }
+
+    fn is_bridge(self) -> bool {
+        matches!(self, Self::BridgeToken)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -186,11 +204,32 @@ struct McpSessionEntry {
 struct ServerSharedState {
     port: u16,
     bearer_token: RwLock<Option<Zeroizing<String>>>,
+    bearer_generation: AtomicU64,
     bridge_token: Zeroizing<String>,
     sessions: Mutex<HashMap<String, McpSessionEntry>>,
+    /// 串行化会话打开/关闭、令牌轮换与服务停止通知，杜绝回调乱序。
+    lifecycle_lock: Mutex<()>,
+    stopped: AtomicBool,
     draining: AtomicBool,
     in_flight: AtomicUsize,
     handler: Arc<dyn McpServerHandler>,
+}
+
+impl ServerSharedState {
+    fn is_session_active(&self, session_id: &str, cred_source: SessionCredentialSource) -> bool {
+        if self.stopped.load(Ordering::SeqCst) {
+            return false;
+        }
+        if let SessionCredentialSource::BearerToken(auth_gen) = cred_source
+            && auth_gen != self.bearer_generation.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let sessions = self.sessions.lock().expect("sessions lock poisoned");
+        sessions
+            .get(session_id)
+            .is_some_and(|entry| entry.cred_source == cred_source)
+    }
 }
 
 /// 正在运行的本地 Streamable HTTP MCP Server 句柄。
@@ -256,8 +295,11 @@ impl McpServerHandle {
         let state = Arc::new(ServerSharedState {
             port: actual_port,
             bearer_token: RwLock::new(validated_bearer),
+            bearer_generation: AtomicU64::new(1),
             bridge_token,
             sessions: Mutex::new(HashMap::new()),
+            lifecycle_lock: Mutex::new(()),
+            stopped: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
             handler,
@@ -301,6 +343,11 @@ impl McpServerHandle {
     /// 轮换长效 Bearer Token，并立即吊销旧 Token 与全部旧 Bearer 会话（`bridge_token` 会话不受影响）。
     pub fn rotate_bearer_token(&self, new_token: impl AsRef<str>) -> Result<()> {
         let validated = Zeroizing::new(validate_auth_token(new_token.as_ref(), "bearer_token")?);
+        let _lifecycle = self
+            .state
+            .lifecycle_lock
+            .lock()
+            .expect("lifecycle lock poisoned");
         {
             let mut guard = self
                 .state
@@ -308,13 +355,19 @@ impl McpServerHandle {
                 .write()
                 .expect("bearer_token lock poisoned");
             *guard = Some(validated);
+            self.state.bearer_generation.fetch_add(1, Ordering::SeqCst);
         }
-        self.revoke_sessions_by_source(SessionCredentialSource::BearerToken);
+        self.revoke_bearer_sessions_locked();
         Ok(())
     }
 
     /// 清除长效 Bearer Token 并吊销所有 Bearer 会话（仅保留进程级短期桥接凭据）。
     pub fn revoke_bearer_token(&self) {
+        let _lifecycle = self
+            .state
+            .lifecycle_lock
+            .lock()
+            .expect("lifecycle lock poisoned");
         {
             let mut guard = self
                 .state
@@ -322,16 +375,17 @@ impl McpServerHandle {
                 .write()
                 .expect("bearer_token lock poisoned");
             *guard = None;
+            self.state.bearer_generation.fetch_add(1, Ordering::SeqCst);
         }
-        self.revoke_sessions_by_source(SessionCredentialSource::BearerToken);
+        self.revoke_bearer_sessions_locked();
     }
 
-    fn revoke_sessions_by_source(&self, source: SessionCredentialSource) {
+    fn revoke_bearer_sessions_locked(&self) {
         let revoked_ids: Vec<String> = {
             let mut sessions = self.state.sessions.lock().expect("sessions lock poisoned");
             let to_remove: Vec<String> = sessions
                 .iter()
-                .filter_map(|(sid, entry)| (entry.cred_source == source).then_some(sid.clone()))
+                .filter_map(|(sid, entry)| entry.cred_source.is_bearer().then_some(sid.clone()))
                 .collect();
             for sid in &to_remove {
                 sessions.remove(sid);
@@ -341,6 +395,7 @@ impl McpServerHandle {
         for sid in revoked_ids {
             self.state.handler.on_session_closed(&sid);
         }
+        self.state.handler.on_bearer_token_rotated();
     }
 
     /// 控制排空状态：开启后拒绝全部新请求并返回 `503 Service Unavailable`。
@@ -367,18 +422,29 @@ impl McpServerHandle {
 
     /// 主动停止服务、清理会话回调并释放运行文件租约（幂等）。
     pub fn shutdown(&mut self) {
+        let first_stop = !self.state.stopped.swap(true, Ordering::SeqCst);
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
         if let Some(task) = self.accept_task.take() {
             task.abort();
         }
-        let remaining_ids: Vec<String> = {
-            let mut sessions = self.state.sessions.lock().expect("sessions lock poisoned");
-            sessions.drain().map(|(sid, _)| sid).collect()
-        };
-        for sid in remaining_ids {
-            self.state.handler.on_session_closed(&sid);
+        {
+            let _lifecycle = self
+                .state
+                .lifecycle_lock
+                .lock()
+                .expect("lifecycle lock poisoned");
+            let remaining_ids: Vec<String> = {
+                let mut sessions = self.state.sessions.lock().expect("sessions lock poisoned");
+                sessions.drain().map(|(sid, _)| sid).collect()
+            };
+            for sid in remaining_ids {
+                self.state.handler.on_session_closed(&sid);
+            }
+            if first_stop {
+                self.state.handler.on_server_stopping();
+            }
         }
         if let Some(mut lease) = self.runtime_lease.take() {
             lease.release();
@@ -1054,13 +1120,14 @@ fn authenticate_bearer(
         .bearer_token
         .read()
         .expect("bearer_token lock poisoned");
+    let bearer_gen = state.bearer_generation.load(Ordering::SeqCst);
     let bearer_match = bearer_guard
         .as_ref()
         .is_some_and(|expected| constant_time_eq(candidate.as_bytes(), expected.as_bytes()));
     let bridge_match = constant_time_eq(candidate.as_bytes(), state.bridge_token.as_bytes());
 
     if bearer_match {
-        Ok(SessionCredentialSource::BearerToken)
+        Ok(SessionCredentialSource::BearerToken(bearer_gen))
     } else if bridge_match {
         Ok(SessionCredentialSource::BridgeToken)
     } else {
@@ -1140,11 +1207,7 @@ fn validate_active_session(
         }
     };
 
-    let sessions = state.sessions.lock().expect("sessions lock poisoned");
-    let valid = sessions
-        .get(&sid)
-        .is_some_and(|entry| entry.cred_source == cred_source);
-    if !valid {
+    if !state.is_session_active(&sid, cred_source) {
         let resp = JsonRpcResponse::err(
             req_id,
             SESSION_EXPIRED,
@@ -1170,6 +1233,10 @@ fn handle_delete_mcp(
         Err(reply) => return reply,
     };
 
+    let _lifecycle = state
+        .lifecycle_lock
+        .lock()
+        .expect("lifecycle lock poisoned");
     let removed = {
         let mut sessions = state.sessions.lock().expect("sessions lock poisoned");
         let matched = sessions
@@ -1249,8 +1316,15 @@ async fn handle_post_mcp(
                     Err(reply) => return reply,
                 };
 
-            let resp =
-                dispatch_session_rpc_request(&sid, req.id, &req.method, req.params, state).await;
+            let resp = dispatch_session_rpc_request(
+                &sid,
+                cred_source,
+                req.id,
+                &req.method,
+                req.params,
+                state,
+            )
+            .await;
             HttpReply::json_rpc(200, "OK", &resp, false).with_header(HEADER_MCP_SESSION_ID, sid)
         }
     }
@@ -1290,8 +1364,25 @@ fn handle_initialize(
 
     let session_id = uuid::Uuid::new_v4().to_string();
     {
+        let _lifecycle = state
+            .lifecycle_lock
+            .lock()
+            .expect("lifecycle lock poisoned");
+        if state.stopped.load(Ordering::SeqCst) {
+            return HttpReply::empty(503, "Service Unavailable", true);
+        }
+        if let SessionCredentialSource::BearerToken(auth_gen) = cred_source
+            && auth_gen != state.bearer_generation.load(Ordering::SeqCst)
+        {
+            return HttpReply::empty(401, "Unauthorized", true)
+                .with_header("WWW-Authenticate", "Bearer realm=\"nebulaterm-mcp\"");
+        }
         let mut sessions = state.sessions.lock().expect("sessions lock poisoned");
         sessions.insert(session_id.clone(), McpSessionEntry { cred_source });
+        drop(sessions);
+        state
+            .handler
+            .on_session_opened(&session_id, cred_source.is_bridge());
     }
 
     let result = InitializeResult {
@@ -1334,6 +1425,7 @@ fn default_empty_object() -> serde_json::Value {
 
 async fn dispatch_session_rpc_request(
     session_id: &str,
+    cred_source: SessionCredentialSource,
     req_id: JsonRpcId,
     method: &str,
     params: Option<serde_json::Value>,
@@ -1342,9 +1434,20 @@ async fn dispatch_session_rpc_request(
     match method {
         "ping" => JsonRpcResponse::ok(req_id, serde_json::json!({})),
         "tools/list" => {
-            let handler = Arc::clone(&state.handler);
+            let state_bg = Arc::clone(state);
             let sid = session_id.to_string();
-            match tokio::task::spawn_blocking(move || handler.list_tools(&sid)).await {
+            match tokio::task::spawn_blocking(move || {
+                if !state_bg.is_session_active(&sid, cred_source) {
+                    return Err(McpRpcError::new(
+                        SESSION_EXPIRED,
+                        "Unknown, expired, or revoked MCP session",
+                    )
+                    .into());
+                }
+                state_bg.handler.list_tools(&sid)
+            })
+            .await
+            {
                 Ok(Ok(tools)) => serialize_ok_response(
                     req_id,
                     ListToolsResult {
@@ -1402,11 +1505,18 @@ async fn dispatch_session_rpc_request(
                 );
             };
 
-            let handler = Arc::clone(&state.handler);
+            let state_bg = Arc::clone(state);
             let sid = session_id.to_string();
             let tool_name = parsed.name;
             match tokio::task::spawn_blocking(move || {
-                handler.call_tool(&sid, &tool_name, arguments)
+                if !state_bg.is_session_active(&sid, cred_source) {
+                    return Err(McpRpcError::new(
+                        SESSION_EXPIRED,
+                        "Unknown, expired, or revoked MCP session",
+                    )
+                    .into());
+                }
+                state_bg.handler.call_tool(&sid, &tool_name, arguments)
             })
             .await
             {
@@ -1421,9 +1531,20 @@ async fn dispatch_session_rpc_request(
             }
         }
         "resources/list" => {
-            let handler = Arc::clone(&state.handler);
+            let state_bg = Arc::clone(state);
             let sid = session_id.to_string();
-            match tokio::task::spawn_blocking(move || handler.list_resources(&sid)).await {
+            match tokio::task::spawn_blocking(move || {
+                if !state_bg.is_session_active(&sid, cred_source) {
+                    return Err(McpRpcError::new(
+                        SESSION_EXPIRED,
+                        "Unknown, expired, or revoked MCP session",
+                    )
+                    .into());
+                }
+                state_bg.handler.list_resources(&sid)
+            })
+            .await
+            {
                 Ok(Ok(resources)) => serialize_ok_response(
                     req_id,
                     ListResourcesResult {
@@ -1469,10 +1590,21 @@ async fn dispatch_session_rpc_request(
                 );
             }
 
-            let handler = Arc::clone(&state.handler);
+            let state_bg = Arc::clone(state);
             let sid = session_id.to_string();
             let uri = parsed.uri;
-            match tokio::task::spawn_blocking(move || handler.read_resource(&sid, &uri)).await {
+            match tokio::task::spawn_blocking(move || {
+                if !state_bg.is_session_active(&sid, cred_source) {
+                    return Err(McpRpcError::new(
+                        SESSION_EXPIRED,
+                        "Unknown, expired, or revoked MCP session",
+                    )
+                    .into());
+                }
+                state_bg.handler.read_resource(&sid, &uri)
+            })
+            .await
+            {
                 Ok(Ok(contents)) => serialize_ok_response(req_id, ReadResourceResult { contents }),
                 Ok(Err(err)) => map_anyhow_error_to_rpc(req_id, err),
                 Err(_) => JsonRpcResponse::err(
@@ -2142,5 +2274,110 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":12,"method":"ping"}"#,
         );
         assert_eq!(resumed.status, StatusCode::OK);
+    }
+
+    #[test]
+    fn lifecycle_hooks_fire_on_open_rotate_and_shutdown_idempotently() {
+        struct LifecycleRecorder {
+            opened: Mutex<Vec<(String, bool)>>,
+            closed: Mutex<Vec<String>>,
+            rotations: AtomicUsize,
+            stops: AtomicUsize,
+        }
+
+        impl McpServerHandler for LifecycleRecorder {
+            fn server_info(&self) -> ImplementationInfo {
+                ImplementationInfo {
+                    name: "lifecycle-test".into(),
+                    version: "0.1.0".into(),
+                }
+            }
+            fn list_tools(&self, _session_id: &str) -> Result<Vec<McpToolDefinition>> {
+                Ok(Vec::new())
+            }
+            fn call_tool(
+                &self,
+                _session_id: &str,
+                _name: &str,
+                _arguments: serde_json::Value,
+            ) -> Result<McpCallToolResult> {
+                Ok(McpCallToolResult::text("ok"))
+            }
+            fn list_resources(&self, _session_id: &str) -> Result<Vec<McpResourceDefinition>> {
+                Ok(Vec::new())
+            }
+            fn read_resource(
+                &self,
+                _session_id: &str,
+                _uri: &str,
+            ) -> Result<Vec<McpResourceContents>> {
+                Ok(Vec::new())
+            }
+            fn on_session_opened(&self, session_id: &str, is_bridge: bool) {
+                self.opened
+                    .lock()
+                    .unwrap()
+                    .push((session_id.to_string(), is_bridge));
+            }
+            fn on_session_closed(&self, session_id: &str) {
+                self.closed.lock().unwrap().push(session_id.to_string());
+            }
+            fn on_bearer_token_rotated(&self) {
+                self.rotations.fetch_add(1, Ordering::SeqCst);
+            }
+            fn on_server_stopping(&self) {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let rec = Arc::new(LifecycleRecorder {
+            opened: Mutex::new(Vec::new()),
+            closed: Mutex::new(Vec::new()),
+            rotations: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+        });
+        let mut handle = McpServerHandle::start(
+            McpServerConfig {
+                port: 0,
+                bearer_token: Some(Zeroizing::new("tok-v1".into())),
+                ..McpServerConfig::default()
+            },
+            Arc::clone(&rec) as Arc<dyn McpServerHandler>,
+        )
+        .unwrap();
+        let bridge_tok = handle.bridge_token().to_string();
+
+        let r_bearer = post_json(handle.url(), "tok-v1", None, None, init_payload());
+        let bearer_sid = r_bearer
+            .headers
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let r_bridge = post_json(handle.url(), &bridge_tok, None, None, init_payload());
+        let bridge_sid = r_bridge
+            .headers
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        {
+            let opened = rec.opened.lock().unwrap();
+            assert!(opened.contains(&(bearer_sid.clone(), false)));
+            assert!(opened.contains(&(bridge_sid.clone(), true)));
+        }
+
+        handle.rotate_bearer_token("tok-v2").unwrap();
+        assert_eq!(rec.rotations.load(Ordering::SeqCst), 1);
+        assert!(rec.closed.lock().unwrap().contains(&bearer_sid));
+        assert!(!rec.closed.lock().unwrap().contains(&bridge_sid));
+
+        handle.shutdown();
+        handle.shutdown();
+        assert_eq!(rec.stops.load(Ordering::SeqCst), 1);
+        assert!(rec.closed.lock().unwrap().contains(&bridge_sid));
     }
 }

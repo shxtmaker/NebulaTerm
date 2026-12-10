@@ -136,7 +136,10 @@ pub enum Confirmation {
     McpApproval {
         ticket_id: String,
         is_external_mcp: bool,
+        is_read_authorization: bool,
         target_label: String,
+        sftp_endpoint: Option<String>,
+        sftp_allowed_roots: Vec<String>,
         tool_name: String,
         args_summary: String,
         risk_level: RiskLevel,
@@ -170,6 +173,160 @@ struct ConfirmedDispatchOutcome {
     audit_host_id: Option<String>,
     audit_detail: Option<String>,
     audit_outcome: Option<&'static str>,
+}
+
+fn build_mcp_approval_confirmation_for_ticket(
+    ticket: &ApprovalTicket,
+    sessions: &[SessionTargetDescriptor<'_>],
+    hosts: &[Host],
+    lang: Lang,
+) -> Confirmation {
+    let target_label = if let Some(display) = ticket
+        .target_display
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        display.to_owned()
+    } else if let Some(snap) = &ticket.frozen_sftp_host {
+        format!("{} · {}", snap.label, snap.endpoint_display())
+    } else if let Some(sid) = &ticket.target_session_id {
+        sessions
+            .iter()
+            .find(|t| t.id == sid)
+            .map(|t| format!("{} ({sid})", t.label))
+            .unwrap_or_else(|| sid.clone())
+    } else if let Some(hid) = &ticket.target_host_id {
+        hosts
+            .iter()
+            .find(|h| &h.id == hid)
+            .map(|h| {
+                format!(
+                    "{} ({hid})",
+                    format_session_target_label(&h.label, Some(h), lang)
+                )
+            })
+            .unwrap_or_else(|| hid.clone())
+    } else {
+        tr(lang, "terminal.local_terminal").to_owned()
+    };
+
+    let (sftp_endpoint, sftp_allowed_roots) = match &ticket.frozen_sftp_host {
+        Some(snap) => (
+            Some(snap.endpoint_display()),
+            snap.ai_sftp_allowed_roots.clone(),
+        ),
+        None => (None, Vec::new()),
+    };
+
+    Confirmation::McpApproval {
+        ticket_id: ticket.ticket_id.clone(),
+        is_external_mcp: ticket.caller.is_external_mcp(),
+        is_read_authorization: ticket.is_read_authorization(),
+        target_label,
+        sftp_endpoint,
+        sftp_allowed_roots,
+        tool_name: ticket.tool_name.clone(),
+        args_summary: ticket.args_display.clone(),
+        risk_level: ticket.risk_assessment.level,
+        risk_reasons: ticket.risk_assessment.reasons.clone(),
+        is_sftp_write: ticket.tool_name == "sftp_write_file",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_mcp_approval_confirmation_dialog(
+    is_external_mcp: bool,
+    is_read_authorization: bool,
+    target_label: &str,
+    sftp_endpoint: Option<&str>,
+    sftp_allowed_roots: &[String],
+    tool_name: &str,
+    args_summary: &str,
+    risk_level: RiskLevel,
+    risk_reasons: &[RiskReason],
+    is_sftp_write: bool,
+    lang: Lang,
+) -> (
+    &'static str,
+    String,
+    Option<String>,
+    AppIcon,
+    bool,
+    &'static str,
+    &'static str,
+) {
+    let caller_text = if is_external_mcp {
+        tr(lang, "mcp.approval_caller_external")
+    } else {
+        tr(lang, "mcp.approval_caller_assistant")
+    };
+    let risk_text = match risk_level {
+        RiskLevel::ReadOnlyHint => tr(lang, "mcp.risk_read_only_hint"),
+        RiskLevel::StandardOrUnknown => tr(lang, "mcp.risk_standard_unknown"),
+        RiskLevel::HighRisk => tr(lang, "mcp.risk_high"),
+    };
+    let mut desc_lines = vec![
+        caller_text.to_owned(),
+        format!("{}: {target_label}", tr(lang, "mcp.approval_target")),
+    ];
+    if let Some(endpoint) = sftp_endpoint {
+        desc_lines.push(format!(
+            "{}: {endpoint}",
+            tr(lang, "mcp.approval_sftp_target_endpoint")
+        ));
+        if !sftp_allowed_roots.is_empty() {
+            desc_lines.push(format!(
+                "{}: {}",
+                tr(lang, "host.sftp_roots_count_prefix"),
+                sftp_allowed_roots.join(", ")
+            ));
+        }
+    }
+    desc_lines.push(format!("{}: {tool_name}", tr(lang, "mcp.approval_tool")));
+    desc_lines.push(risk_text.to_owned());
+    for reason in risk_reasons {
+        desc_lines.push(format!("• [{}] {}", reason.code, reason.message));
+    }
+    if is_read_authorization {
+        desc_lines.push(String::new());
+        desc_lines.push(tr(lang, "mcp.approval_read_scope_hint").to_owned());
+    }
+    if sftp_endpoint.is_some() {
+        desc_lines.push(String::new());
+        desc_lines.push(tr(lang, "mcp.approval_sftp_immutable_hint").to_owned());
+    }
+    if is_sftp_write {
+        desc_lines.push(String::new());
+        desc_lines.push(tr(lang, "mcp.sftp_semantics_notice").to_owned());
+    }
+    let is_high = risk_level == RiskLevel::HighRisk;
+    let title = if is_read_authorization {
+        tr(lang, "mcp.approval_read_title")
+    } else {
+        tr(lang, "mcp.approval_title")
+    };
+    let approve_label = if is_read_authorization {
+        tr(lang, "mcp.approval_approve_once")
+    } else {
+        tr(lang, "mcp.approval_approve")
+    };
+    (
+        title,
+        desc_lines.join("\n"),
+        Some(format!(
+            "{}:\n{args_summary}",
+            tr(lang, "mcp.approval_args")
+        )),
+        if is_high {
+            AppIcon::TriangleAlert
+        } else {
+            AppIcon::ShieldCheck
+        },
+        is_high,
+        tr(lang, "mcp.approval_reject"),
+        approve_label,
+    )
 }
 
 fn format_session_target_label(tab_label: &str, host: Option<&Host>, lang: Lang) -> String {
@@ -1307,7 +1464,7 @@ impl crate::MigrationWindowParticipant for Workspace {
 
 impl Workspace {
     pub fn new(
-        store: Store,
+        mut store: Store,
         mut data: WorkspaceData,
         data_dir: PathBuf,
         window: &mut Window,
@@ -1368,6 +1525,12 @@ impl Workspace {
         ]);
         let focus = cx.focus_handle();
         focus.focus(window);
+        if store
+            .migrate_legacy_plaintext_mcp_headers(&mut data)
+            .is_ok_and(|migrated| migrated > 0)
+        {
+            let _ = store.save(&data);
+        }
         let base_data = data.clone();
         if data.groups.is_empty() {
             data.groups.push("Personal".into());
@@ -1588,7 +1751,7 @@ impl Workspace {
         let rx = backend.register_window(window_id);
         backend.sync_workspace_data(&self.data);
         if gateway.active_window_id().is_none() {
-            gateway.set_active_target(Some(window_id), None, None);
+            gateway.set_active_target_with_generation(Some(window_id), None, None, None);
         }
         self.mcp_ui_rx = Some(rx);
         self.mcp_backend = Some(backend);
@@ -1690,6 +1853,9 @@ impl Workspace {
             tab.terminal = terminal;
             tab.connection_generation = tab.connection_generation.saturating_add(1);
             self.sync_mcp_sessions_snapshot(cx);
+            if self.active_session == Some(index) {
+                self.sync_mcp_active_target();
+            }
             self.on_command_assist_context_changed(cx);
             cx.notify();
         }
@@ -1725,7 +1891,13 @@ impl Workspace {
         let active_tab = self.active_session.and_then(|idx| self.sessions.get(idx));
         let active_sid = active_tab.map(|t| t.id.clone());
         let active_host = active_tab.and_then(|t| t.host.as_ref().map(|h| h.id.clone()));
-        gateway.set_active_target(Some(self.window_id), active_sid, active_host);
+        let active_gen = active_tab.map(|t| t.connection_generation);
+        gateway.set_active_target_with_generation(
+            Some(self.window_id),
+            active_sid,
+            active_host,
+            active_gen,
+        );
     }
 
     fn mcp_sync_viewport_for_session(
@@ -1930,33 +2102,13 @@ impl Workspace {
     }
 
     fn build_mcp_approval_confirmation(&self, ticket: &ApprovalTicket) -> Confirmation {
-        let lang = self.lang();
-        let target_label = if let Some(sid) = &ticket.target_session_id {
-            self.sessions
-                .iter()
-                .find(|t| &t.id == sid)
-                .map(|t| format!("{} ({sid})", t.label))
-                .unwrap_or_else(|| sid.clone())
-        } else if let Some(hid) = &ticket.target_host_id {
-            self.data
-                .hosts
-                .iter()
-                .find(|h| &h.id == hid)
-                .map(|h| format!("{} ({hid})", h.label))
-                .unwrap_or_else(|| hid.clone())
-        } else {
-            tr(lang, "terminal.local_terminal").to_owned()
-        };
-        Confirmation::McpApproval {
-            ticket_id: ticket.ticket_id.clone(),
-            is_external_mcp: ticket.caller.is_external_mcp(),
-            target_label,
-            tool_name: ticket.tool_name.clone(),
-            args_summary: ticket.args_display.clone(),
-            risk_level: ticket.risk_assessment.level,
-            risk_reasons: ticket.risk_assessment.reasons.clone(),
-            is_sftp_write: ticket.tool_name == "sftp_write_file",
-        }
+        let descriptors = self.session_target_descriptors();
+        build_mcp_approval_confirmation_for_ticket(
+            ticket,
+            &descriptors,
+            &self.data.hosts,
+            self.lang(),
+        )
     }
 
     fn poll_mcp_bridge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2491,7 +2643,14 @@ impl Workspace {
     fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.lang();
         match self.store.load() {
-            Ok(loaded) => {
+            Ok(mut loaded) => {
+                if self
+                    .store
+                    .migrate_legacy_plaintext_mcp_headers(&mut loaded)
+                    .is_ok_and(|migrated| migrated > 0)
+                {
+                    let _ = self.store.save(&loaded);
+                }
                 self.data = loaded.clone();
                 self.base_data = loaded;
                 self.conflict_pending = None;
@@ -3930,6 +4089,7 @@ impl Workspace {
             }
             Some(Confirmation::McpApproval {
                 ticket_id,
+                is_read_authorization,
                 tool_name,
                 ..
             }) => {
@@ -3937,9 +4097,11 @@ impl Workspace {
                     gateway.reject_ticket(&ticket_id);
                 }
                 self.message(
-                    match lang {
-                        Lang::Zh => format!("已拒绝 MCP 操作：{tool_name}"),
-                        Lang::En => format!("Rejected MCP action: {tool_name}"),
+                    match (lang, is_read_authorization) {
+                        (Lang::Zh, true) => format!("已拒绝正文读取请求：{tool_name}"),
+                        (Lang::En, true) => format!("Rejected content read request: {tool_name}"),
+                        (Lang::Zh, false) => format!("已拒绝 MCP 操作：{tool_name}"),
+                        (Lang::En, false) => format!("Rejected MCP action: {tool_name}"),
                     },
                     true,
                     cx,
@@ -4523,6 +4685,9 @@ impl Workspace {
             }
             Confirmation::McpApproval {
                 ticket_id,
+                is_external_mcp,
+                is_read_authorization,
+                sftp_endpoint,
                 tool_name,
                 ..
             } => {
@@ -4581,6 +4746,17 @@ impl Workspace {
                         Ok(payload) => {
                             if payload.outcome_state == WriteOutcomeState::OutcomeUnknown {
                                 self.message(tr(lang, "mcp.outcome_unknown_hint"), true, cx);
+                            } else if is_read_authorization {
+                                self.message(
+                                    match lang {
+                                        Lang::Zh => format!("已单次授权读取：{tool_name}"),
+                                        Lang::En => {
+                                            format!("Granted one-time read access: {tool_name}")
+                                        }
+                                    },
+                                    false,
+                                    cx,
+                                );
                             } else {
                                 self.message(
                                     match lang {
@@ -4599,6 +4775,9 @@ impl Workspace {
                                 ApprovalConsumeError::Expired => {
                                     tr(lang, "mcp.reject_ticket_expired")
                                 }
+                                ApprovalConsumeError::Cancelled if is_external_mcp => {
+                                    tr(lang, "mcp.reject_session_revoked")
+                                }
                                 ApprovalConsumeError::AlreadyConsumed
                                 | ApprovalConsumeError::Cancelled
                                 | ApprovalConsumeError::NotFound => {
@@ -4613,6 +4792,9 @@ impl Workspace {
                                 ApprovalConsumeError::PolicyDenied
                                 | ApprovalConsumeError::PolicyEpochChanged => {
                                     tr(lang, "mcp.reject_read_only_policy")
+                                }
+                                ApprovalConsumeError::HostChanged if sftp_endpoint.is_some() => {
+                                    tr(lang, "mcp.reject_host_config_changed")
                                 }
                                 ApprovalConsumeError::WindowClosed
                                 | ApprovalConsumeError::SessionUnavailable
@@ -7400,55 +7582,29 @@ impl Workspace {
                 ),
                 Confirmation::McpApproval {
                     is_external_mcp,
+                    is_read_authorization,
                     target_label,
+                    sftp_endpoint,
+                    sftp_allowed_roots,
                     tool_name,
                     args_summary,
                     risk_level,
                     risk_reasons,
                     is_sftp_write,
                     ..
-                } => {
-                    let caller_text = if *is_external_mcp {
-                        tr(lang, "mcp.approval_caller_external")
-                    } else {
-                        tr(lang, "mcp.approval_caller_assistant")
-                    };
-                    let risk_text = match risk_level {
-                        RiskLevel::ReadOnlyHint => tr(lang, "mcp.risk_read_only_hint"),
-                        RiskLevel::StandardOrUnknown => tr(lang, "mcp.risk_standard_unknown"),
-                        RiskLevel::HighRisk => tr(lang, "mcp.risk_high"),
-                    };
-                    let mut desc_lines = vec![
-                        caller_text.to_owned(),
-                        format!("{}: {target_label}", tr(lang, "mcp.approval_target")),
-                        format!("{}: {tool_name}", tr(lang, "mcp.approval_tool")),
-                        risk_text.to_owned(),
-                    ];
-                    for reason in risk_reasons {
-                        desc_lines.push(format!("• [{}] {}", reason.code, reason.message));
-                    }
-                    if *is_sftp_write {
-                        desc_lines.push(String::new());
-                        desc_lines.push(tr(lang, "mcp.sftp_semantics_notice").to_owned());
-                    }
-                    let is_high = *risk_level == RiskLevel::HighRisk;
-                    (
-                        tr(lang, "mcp.approval_title"),
-                        desc_lines.join("\n"),
-                        Some(format!(
-                            "{}:\n{args_summary}",
-                            tr(lang, "mcp.approval_args")
-                        )),
-                        if is_high {
-                            AppIcon::TriangleAlert
-                        } else {
-                            AppIcon::ShieldCheck
-                        },
-                        is_high,
-                        tr(lang, "mcp.approval_reject"),
-                        tr(lang, "mcp.approval_approve"),
-                    )
-                }
+                } => format_mcp_approval_confirmation_dialog(
+                    *is_external_mcp,
+                    *is_read_authorization,
+                    target_label,
+                    sftp_endpoint.as_deref(),
+                    sftp_allowed_roots,
+                    tool_name,
+                    args_summary,
+                    *risk_level,
+                    risk_reasons,
+                    *is_sftp_write,
+                    lang,
+                ),
             };
         div()
             .absolute()
@@ -8165,8 +8321,9 @@ mod tests {
         CommandRequestSource, CommandTarget, CommandTriggerDecision, Confirmation,
         GroupInputResolution, MergeOutcome, NOTICE_AUTO_DISMISS_AFTER, Page, PersistOutcome,
         SessionTargetDescriptor, TerminalSubviewState, active_after_close,
-        build_broadcast_command_confirmation, build_single_command_confirmation,
-        command_audit_detail, dispatch_confirmed_command, format_send_command_confirmation_dialog,
+        build_broadcast_command_confirmation, build_mcp_approval_confirmation_for_ticket,
+        build_single_command_confirmation, command_audit_detail, dispatch_confirmed_command,
+        format_mcp_approval_confirmation_dialog, format_send_command_confirmation_dialog,
         import_confirmation_description, import_confirmation_description_for_lang,
         is_monitor_visible, is_terminal_visible, make_session_log_filename,
         merge_and_save_workspace, merge_and_save_workspace_with_credential_for_lang,
@@ -9909,6 +10066,265 @@ mod tests {
         assert_eq!(out_of_bounds.focus_terminal_index, None);
         assert!(out_of_bounds.sync_monitor_target);
         assert!(!out_of_bounds.switch_monitor_to_remote);
+    }
+
+    #[test]
+    fn mcp_approval_dialog_displays_frozen_sftp_endpoint_and_ignores_mutated_host_config() {
+        use crate::mcp_bridge::{ApprovalTicket, SftpHostSnapshot, ToolCaller};
+        use core_model::i18n::tr;
+        use nebulaterm_ai::{RiskAssessment, RiskLevel};
+
+        let original_host = Host {
+            id: "host-sftp-1".into(),
+            label: "Prod Web".into(),
+            address: "alpha.prod.example".into(),
+            port: 2222,
+            username: "deploy".into(),
+            jump_host: Some("bastion@jump.example:22".into()),
+            ai_sftp_allowed_roots: vec!["/srv/app".into()],
+            ..Host::default()
+        };
+        let frozen = SftpHostSnapshot::from_host(&original_host);
+        let ticket = ApprovalTicket {
+            ticket_id: "t-sftp-write".into(),
+            request_id: "req-1".into(),
+            caller: ToolCaller::builtin_assistant_bound(
+                "turn-1",
+                1,
+                Some("sess-a".into()),
+                Some("host-sftp-1".into()),
+                Some(1),
+            ),
+            workspace_dir: PathBuf::from("/tmp/ws"),
+            window_id: 1,
+            target_session_id: None,
+            target_host_id: Some("host-sftp-1".into()),
+            target_display: Some(frozen.target_display()),
+            frozen_sftp_host: Some(frozen),
+            expected_conn_generation: None,
+            tool_name: "sftp_write_file".into(),
+            args_display: r#"{"host_id":"host-sftp-1","path":"/srv/app/config.toml"}"#.into(),
+            normalized_args_sha256: "abc".into(),
+            policy_epoch: 1,
+            expires_at: Instant::now() + Duration::from_secs(120),
+            consumed: false,
+            cancelled: false,
+            risk_assessment: RiskAssessment {
+                level: RiskLevel::StandardOrUnknown,
+                reasons: Vec::new(),
+            },
+        };
+
+        // 审批期间另一窗口把同 ID 主机改为新地址 beta.invalid；弹窗仍须严格展示冻结目标地址。
+        let mut mutated_host = original_host;
+        mutated_host.address = "beta.invalid".into();
+        mutated_host.username = "evil".into();
+
+        let confirm =
+            build_mcp_approval_confirmation_for_ticket(&ticket, &[], &[mutated_host], Lang::Zh);
+        match confirm {
+            Confirmation::McpApproval {
+                is_external_mcp,
+                is_read_authorization,
+                target_label,
+                sftp_endpoint,
+                sftp_allowed_roots,
+                tool_name,
+                args_summary,
+                risk_level,
+                risk_reasons,
+                is_sftp_write,
+                ..
+            } => {
+                assert!(!is_external_mcp);
+                assert!(!is_read_authorization);
+                assert!(is_sftp_write);
+                assert!(target_label.contains("deploy@alpha.prod.example:2222"));
+                assert!(target_label.contains("bastion@jump.example:22"));
+                assert!(!target_label.contains("beta.invalid"));
+                assert_eq!(
+                    sftp_endpoint.as_deref(),
+                    Some("deploy@alpha.prod.example:2222 (via bastion@jump.example:22)")
+                );
+                assert_eq!(sftp_allowed_roots, vec!["/srv/app"]);
+
+                let (title, desc, _, _, _, _, approve_label) =
+                    format_mcp_approval_confirmation_dialog(
+                        is_external_mcp,
+                        is_read_authorization,
+                        &target_label,
+                        sftp_endpoint.as_deref(),
+                        &sftp_allowed_roots,
+                        &tool_name,
+                        &args_summary,
+                        risk_level,
+                        &risk_reasons,
+                        is_sftp_write,
+                        Lang::Zh,
+                    );
+                assert_eq!(title, tr(Lang::Zh, "mcp.approval_title"));
+                assert_eq!(approve_label, tr(Lang::Zh, "mcp.approval_approve"));
+                assert!(desc.contains("deploy@alpha.prod.example:2222"));
+                assert!(desc.contains("/srv/app"));
+                assert!(desc.contains(tr(Lang::Zh, "mcp.approval_sftp_immutable_hint")));
+                assert!(desc.contains(tr(Lang::Zh, "mcp.sftp_semantics_notice")));
+                assert!(!desc.contains("beta.invalid"));
+            }
+            _ => panic!("expected Confirmation::McpApproval"),
+        }
+    }
+
+    #[test]
+    fn mcp_approval_dialog_formats_read_content_authorizations_for_sftp_and_snippet() {
+        use crate::mcp_bridge::{ApprovalTicket, SftpHostSnapshot, ToolCaller};
+        use core_model::i18n::tr;
+        use nebulaterm_ai::{RiskAssessment, RiskLevel};
+
+        // 1. 命令库正文读取单次授权弹窗
+        let snippet_ticket = ApprovalTicket {
+            ticket_id: "t-snip-read".into(),
+            request_id: "req-snip".into(),
+            caller: ToolCaller::ExternalMcp {
+                session_id: "ext-1".into(),
+            },
+            workspace_dir: PathBuf::from("/tmp/ws"),
+            window_id: 1,
+            target_session_id: None,
+            target_host_id: None,
+            target_display: Some("Deploy Script (snip-99)".into()),
+            frozen_sftp_host: None,
+            expected_conn_generation: None,
+            tool_name: "read_snippet_content".into(),
+            args_display: r#"{"snippet_id":"snip-99"}"#.into(),
+            normalized_args_sha256: "def".into(),
+            policy_epoch: 1,
+            expires_at: Instant::now() + Duration::from_secs(120),
+            consumed: false,
+            cancelled: false,
+            risk_assessment: RiskAssessment {
+                level: RiskLevel::ReadOnlyHint,
+                reasons: Vec::new(),
+            },
+        };
+        let snippet_confirm =
+            build_mcp_approval_confirmation_for_ticket(&snippet_ticket, &[], &[], Lang::En);
+        match snippet_confirm {
+            Confirmation::McpApproval {
+                is_external_mcp,
+                is_read_authorization,
+                target_label,
+                sftp_endpoint,
+                sftp_allowed_roots,
+                tool_name,
+                args_summary,
+                risk_level,
+                risk_reasons,
+                is_sftp_write,
+                ..
+            } => {
+                assert!(is_external_mcp);
+                assert!(is_read_authorization);
+                assert!(!is_sftp_write);
+                assert_eq!(target_label, "Deploy Script (snip-99)");
+                assert!(sftp_endpoint.is_none());
+
+                let (title, desc, _, _, _, _, approve_label) =
+                    format_mcp_approval_confirmation_dialog(
+                        is_external_mcp,
+                        is_read_authorization,
+                        &target_label,
+                        sftp_endpoint.as_deref(),
+                        &sftp_allowed_roots,
+                        &tool_name,
+                        &args_summary,
+                        risk_level,
+                        &risk_reasons,
+                        is_sftp_write,
+                        Lang::En,
+                    );
+                assert_eq!(title, tr(Lang::En, "mcp.approval_read_title"));
+                assert_eq!(approve_label, tr(Lang::En, "mcp.approval_approve_once"));
+                assert!(desc.contains("Deploy Script (snip-99)"));
+                assert!(!desc.contains("Local Terminal"));
+                assert!(desc.contains(tr(Lang::En, "mcp.approval_read_scope_hint")));
+            }
+            _ => panic!("expected Confirmation::McpApproval"),
+        }
+
+        // 2. SFTP 文件正文读取单次授权弹窗
+        let sftp_host = Host {
+            id: "host-read-1".into(),
+            label: "Logs Node".into(),
+            address: "10.0.2.8".into(),
+            port: 22,
+            username: "ops".into(),
+            ai_sftp_allowed_roots: vec!["/var/log".into()],
+            ..Host::default()
+        };
+        let snap = SftpHostSnapshot::from_host(&sftp_host);
+        let sftp_read_ticket = ApprovalTicket {
+            ticket_id: "t-sftp-read".into(),
+            request_id: "req-sftp-read".into(),
+            caller: ToolCaller::builtin_assistant("turn-2", 1),
+            workspace_dir: PathBuf::from("/tmp/ws"),
+            window_id: 1,
+            target_session_id: None,
+            target_host_id: Some("host-read-1".into()),
+            target_display: Some(snap.target_display()),
+            frozen_sftp_host: Some(snap),
+            expected_conn_generation: None,
+            tool_name: "sftp_read_file".into(),
+            args_display: r#"{"host_id":"host-read-1","path":"/var/log/app.log"}"#.into(),
+            normalized_args_sha256: "ghi".into(),
+            policy_epoch: 1,
+            expires_at: Instant::now() + Duration::from_secs(120),
+            consumed: false,
+            cancelled: false,
+            risk_assessment: RiskAssessment {
+                level: RiskLevel::ReadOnlyHint,
+                reasons: Vec::new(),
+            },
+        };
+        let sftp_confirm =
+            build_mcp_approval_confirmation_for_ticket(&sftp_read_ticket, &[], &[], Lang::Zh);
+        match sftp_confirm {
+            Confirmation::McpApproval {
+                is_external_mcp,
+                is_read_authorization,
+                target_label,
+                sftp_endpoint,
+                sftp_allowed_roots,
+                tool_name,
+                args_summary,
+                risk_level,
+                risk_reasons,
+                is_sftp_write,
+                ..
+            } => {
+                assert!(is_read_authorization);
+                assert!(!is_sftp_write);
+                let (title, desc, _, _, _, _, approve_label) =
+                    format_mcp_approval_confirmation_dialog(
+                        is_external_mcp,
+                        is_read_authorization,
+                        &target_label,
+                        sftp_endpoint.as_deref(),
+                        &sftp_allowed_roots,
+                        &tool_name,
+                        &args_summary,
+                        risk_level,
+                        &risk_reasons,
+                        is_sftp_write,
+                        Lang::Zh,
+                    );
+                assert_eq!(title, tr(Lang::Zh, "mcp.approval_read_title"));
+                assert_eq!(approve_label, tr(Lang::Zh, "mcp.approval_approve_once"));
+                assert!(desc.contains("ops@10.0.2.8:22"));
+                assert!(desc.contains(tr(Lang::Zh, "mcp.approval_read_scope_hint")));
+                assert!(desc.contains(tr(Lang::Zh, "mcp.approval_sftp_immutable_hint")));
+            }
+            _ => panic!("expected Confirmation::McpApproval"),
+        }
     }
 }
 

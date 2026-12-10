@@ -2,6 +2,11 @@
 
 use crate::{
     AppShellController,
+    assistant::{notify_external_mcp_config_changed, notify_external_tool_grants_revoked},
+    command_assist::{
+        PreRequestPurpose, build_command_assist_egress_grant, command_assist_egress_authorized,
+        command_assist_scope_expanded, resolve_assist_model,
+    },
     icons::{AppIcon, icon},
     shell::Workspace,
     theme,
@@ -22,18 +27,22 @@ use nebulaterm_ai::{
             build_stdio_launch_preview, validate_stdio_env, verify_stdio_launch_confirmed,
         },
         protocol::{
-            McpConfigJsonFormat, McpImportItem, export_mcp_configs_json, finalize_import_item,
-            parse_mcp_import_json,
+            McpConfigJsonFormat, McpImportItem, VAULT_SECRET_PLACEHOLDER,
+            collect_mcp_client_secret_keys, export_mcp_configs_json, finalize_import_item,
+            mcp_arg_secret_key, mcp_auth_token_secret_key, mcp_env_secret_key,
+            mcp_header_secret_key, mcp_url_secret_key, parse_mcp_import_json,
+            sanitize_http_mcp_config_inputs, sanitize_stdio_mcp_config_inputs,
         },
     },
 };
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver},
 };
+use std::time::{Duration, Instant};
 use workspace_store::Store;
 use zeroize::Zeroizing;
 
@@ -58,6 +67,19 @@ struct PendingStdioLaunchConfirm {
     server_id: String,
     preview: StdioLaunchConfirmationPreview,
     follow_up: StdioLaunchFollowUp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingCommandAssistConfirm {
+    purpose: PreRequestPurpose,
+    endpoint_scope: CredentialEndpointScope,
+    endpoint_display: String,
+    model_display: String,
+    include_terminal_context: bool,
+    terminal_context_lines: usize,
+    scope_expanded: bool,
+    insecure_http_warning: bool,
+    next_settings: CommandAssistSettings,
 }
 
 struct McpClientEditorState {
@@ -109,10 +131,11 @@ pub(crate) struct SettingsMcpState {
     client_test_rx: Option<Receiver<(String, anyhow::Result<usize>)>>,
     client_test_status: HashMap<String, (bool, String)>,
 
-    // 4. 命令预测与描述转换数值输入框
+    // 4. 命令预测与描述转换数值输入框与外发授权确认状态
     cmd_debounce_ms: Entity<InputState>,
     cmd_context_lines: Entity<InputState>,
     cmd_max_history: Entity<InputState>,
+    pending_cmd_assist_confirm: Option<PendingCommandAssistConfirm>,
 }
 
 fn masked_input(placeholder: &str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
@@ -307,6 +330,42 @@ pub(crate) fn apply_mcp_server_numeric_save(
     Ok(updated)
 }
 
+fn build_pending_cmd_assist_confirm(
+    next_settings: &CommandAssistSettings,
+    llm_cfg: &LlmConfig,
+    purpose: PreRequestPurpose,
+) -> Option<PendingCommandAssistConfirm> {
+    if !llm_cfg.is_configured() {
+        return None;
+    }
+    let scope = llm_cfg.endpoint_scope().ok().flatten()?;
+    let model = resolve_assist_model(llm_cfg).to_owned();
+    if model.is_empty() {
+        return None;
+    }
+    let (include_terminal_context, terminal_context_lines) = match purpose {
+        PreRequestPurpose::PrefixPrediction => (false, 0),
+        PreRequestPurpose::NlConversion => {
+            if next_settings.nl_include_terminal_context {
+                (true, next_settings.nl_terminal_context_lines)
+            } else {
+                (false, 0)
+            }
+        }
+    };
+    Some(PendingCommandAssistConfirm {
+        purpose,
+        endpoint_scope: scope,
+        endpoint_display: llm_cfg.base_url.trim().to_owned(),
+        model_display: model,
+        include_terminal_context,
+        terminal_context_lines,
+        scope_expanded: command_assist_scope_expanded(next_settings, llm_cfg, purpose),
+        insecure_http_warning: is_non_loopback_plaintext_http(&llm_cfg.base_url),
+        next_settings: next_settings.clone(),
+    })
+}
+
 /// 校验并构建更新后的命令辅助数值配置。
 pub(crate) fn apply_command_assist_numeric_save(
     prev: &CommandAssistSettings,
@@ -424,19 +483,227 @@ fn parse_header_lines(raw: &str) -> anyhow::Result<BTreeMap<String, String>> {
     Ok(map)
 }
 
-fn format_env_lines(env: &BTreeMap<String, String>) -> String {
-    env.iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+#[derive(Debug, Clone)]
+pub(crate) struct McpClientSaveOutcome {
+    pub updated: McpClientServerConfig,
+    pub scope_mismatch_unbound: bool,
+    pub revoked_grants: bool,
+    pub removed_secret_keys: Vec<String>,
 }
 
-fn format_header_lines(headers: &BTreeMap<String, String>) -> String {
-    headers
-        .iter()
-        .map(|(k, v)| format!("{k}: {v}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+/// 统一的手填/编辑外部 MCP Client 保存流程（与 JSON 导入共用同一敏感字段识别、脱敏、加密入库与端点绑定路径）：
+/// - HTTP 敏感请求头（含 `Cookie`、`Authorization`、含 token/key/secret/auth/session/cookie 的头）与 URL 敏感查询参数
+///   写入加密凭据库并绑定当前端点 `CredentialEndpointScope`，绝不落明文普通配置；
+/// - 修改 HTTP 端点 URL 时，未针对新端点重填的旧凭据自动解绑（`auth_bound_scope = None`）并触发重确认提示；
+/// - Stdio 敏感参数与环境变量同样统一转存加密凭据库，且任何变更均递增 `config_version`。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_mcp_client_editor_save(
+    store: &Store,
+    existing: Option<&McpClientServerConfig>,
+    name: &str,
+    transport: McpClientTransport,
+    command: &str,
+    args_raw: &str,
+    cwd_raw: &str,
+    env_raw: &str,
+    url: &str,
+    headers_raw: &str,
+    auth_token: &str,
+    lang: Lang,
+) -> anyhow::Result<McpClientSaveOutcome> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        anyhow::bail!(match lang {
+            Lang::Zh => "请填写外部 MCP 服务名称。",
+            Lang::En => "Server name is required.",
+        });
+    }
+
+    let mut cfg = existing.cloned().unwrap_or_else(|| McpClientServerConfig {
+        id: core_model::new_id(),
+        enabled: false,
+        ..McpClientServerConfig::default()
+    });
+    cfg.name = trimmed_name.to_owned();
+    cfg.transport = transport;
+
+    let mut removed_secret_keys = Vec::new();
+    let mut freshly_stored_keys = BTreeSet::new();
+    let mut revoked_grants = false;
+    let mut scope_mismatch_unbound = false;
+
+    match transport {
+        McpClientTransport::Stdio => {
+            let trimmed_cmd = command.trim();
+            if trimmed_cmd.is_empty() {
+                anyhow::bail!(match lang {
+                    Lang::Zh => "Stdio 服务必须填写可执行命令路径。",
+                    Lang::En => "Stdio server requires an executable command.",
+                });
+            }
+            let raw_args = parse_args_input(args_raw)?;
+            let raw_env = parse_env_lines(env_raw)?;
+            let sanitized = sanitize_stdio_mcp_config_inputs(
+                &cfg.id,
+                &raw_args,
+                &raw_env,
+                existing.filter(|prev| prev.transport == McpClientTransport::Stdio),
+            )?;
+            validate_stdio_env(&sanitized.plain_env, &sanitized.env_secret_keys)?;
+
+            let trimmed_cwd = cwd_raw.trim();
+            let cwd = (!trimmed_cwd.is_empty()).then(|| PathBuf::from(trimmed_cwd));
+            if let Some(ref dir) = cwd
+                && !dir.is_absolute()
+            {
+                anyhow::bail!(match lang {
+                    Lang::Zh => "工作目录必须为绝对路径。",
+                    Lang::En => "Working directory must be an absolute path.",
+                });
+            }
+
+            let launch_changed = existing.is_none_or(|prev| {
+                prev.transport != McpClientTransport::Stdio
+                    || prev.command != trimmed_cmd
+                    || prev.args != sanitized.sanitized_args
+                    || prev.arg_secret_refs != sanitized.arg_secret_refs
+                    || prev.cwd != cwd
+                    || prev.env != sanitized.plain_env
+                    || prev.env_secret_keys != sanitized.env_secret_keys
+                    || !sanitized.secrets_to_store.is_empty()
+            });
+
+            for (secret_key, secret) in &sanitized.secrets_to_store {
+                store.save_scoped_secret(secret_key, None, secret.as_str())?;
+                freshly_stored_keys.insert(secret_key.clone());
+            }
+
+            if let Some(prev) = existing
+                && prev.transport != McpClientTransport::Stdio
+            {
+                removed_secret_keys.extend(collect_mcp_client_secret_keys(prev));
+            }
+            removed_secret_keys.extend(sanitized.removed_secret_keys);
+
+            cfg.command = trimmed_cmd.to_owned();
+            cfg.args = sanitized.sanitized_args;
+            cfg.arg_secret_refs = sanitized.arg_secret_refs;
+            cfg.cwd = cwd;
+            cfg.env = sanitized.plain_env;
+            cfg.env_secret_keys = sanitized.env_secret_keys;
+            cfg.url.clear();
+            cfg.url_secret_params.clear();
+            cfg.headers.clear();
+            cfg.header_secret_keys.clear();
+            cfg.has_saved_auth_token = false;
+            cfg.auth_bound_scope = None;
+
+            if launch_changed {
+                // 修改命令/参数/cwd/env 后强制撤销旧启动指纹与旧工具授权，并暂停启用。
+                cfg.launch_confirmed_fingerprint = None;
+                cfg.approved_tools.clear();
+                cfg.enabled = false;
+                revoked_grants = true;
+            }
+        }
+        McpClientTransport::StreamableHttp => {
+            let raw_headers = parse_header_lines(headers_raw)?;
+            let trimmed_token = auth_token.trim();
+            let sanitized = sanitize_http_mcp_config_inputs(
+                &cfg.id,
+                url,
+                &raw_headers,
+                (!trimmed_token.is_empty()).then_some(trimmed_token),
+                existing.filter(|prev| prev.transport == McpClientTransport::StreamableHttp),
+            )?;
+
+            for (secret_key, bound_scope, secret) in &sanitized.secrets_to_store {
+                store.save_scoped_secret(secret_key, Some(bound_scope), secret.as_str())?;
+                freshly_stored_keys.insert(secret_key.clone());
+            }
+
+            if let Some(prev) = existing
+                && prev.transport != McpClientTransport::StreamableHttp
+            {
+                removed_secret_keys.extend(collect_mcp_client_secret_keys(prev));
+            }
+            removed_secret_keys.extend(sanitized.removed_secret_keys);
+
+            cfg.url = sanitized.sanitized_url;
+            cfg.url_secret_params = sanitized.url_secret_params;
+            cfg.headers = sanitized.plain_headers;
+            cfg.header_secret_keys = sanitized.header_secret_keys;
+            cfg.has_saved_auth_token = sanitized.has_saved_auth_token;
+            cfg.auth_bound_scope = sanitized.should_bind_scope;
+            cfg.command.clear();
+            cfg.args.clear();
+            cfg.arg_secret_refs.clear();
+            cfg.cwd = None;
+            cfg.env.clear();
+            cfg.env_secret_keys.clear();
+            cfg.launch_confirmed_fingerprint = None;
+
+            if sanitized.scope_changed {
+                cfg.approved_tools.clear();
+                revoked_grants = true;
+            }
+            scope_mismatch_unbound = !sanitized.stale_secret_keys.is_empty();
+        }
+    }
+
+    // 剔除更新后配置仍活跃引用的凭据键与本次刚写入的凭据键并去重，防止替换传输方式时误删新凭据。
+    let mut active_secret_keys = freshly_stored_keys;
+    if cfg.has_saved_auth_token {
+        active_secret_keys.insert(mcp_auth_token_secret_key(&cfg.id));
+    }
+    for env_key in &cfg.env_secret_keys {
+        active_secret_keys.insert(mcp_env_secret_key(&cfg.id, env_key));
+    }
+    for hdr in &cfg.header_secret_keys {
+        active_secret_keys.insert(mcp_header_secret_key(&cfg.id, hdr));
+    }
+    for arg_ref in &cfg.arg_secret_refs {
+        active_secret_keys.insert(mcp_arg_secret_key(&cfg.id, arg_ref.index));
+    }
+    for param in &cfg.url_secret_params {
+        active_secret_keys.insert(mcp_url_secret_key(&cfg.id, param));
+    }
+    let mut seen_removed = BTreeSet::new();
+    let removed_secret_keys: Vec<String> = removed_secret_keys
+        .into_iter()
+        .filter(|key| !active_secret_keys.contains(key) && seen_removed.insert(key.clone()))
+        .collect();
+
+    cfg.config_version = cfg.config_version.saturating_add(1);
+    Ok(McpClientSaveOutcome {
+        updated: cfg,
+        scope_mismatch_unbound,
+        revoked_grants,
+        removed_secret_keys,
+    })
+}
+
+fn format_env_lines_with_secrets(env: &BTreeMap<String, String>, secret_keys: &[String]) -> String {
+    let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    for key in secret_keys {
+        if !env.contains_key(key) {
+            lines.push(format!("{key}={VAULT_SECRET_PLACEHOLDER}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_header_lines_with_secrets(
+    headers: &BTreeMap<String, String>,
+    secret_keys: &[String],
+) -> String {
+    let mut lines: Vec<String> = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+    for key in secret_keys {
+        if !headers.keys().any(|k| k.eq_ignore_ascii_case(key)) {
+            lines.push(format!("{key}: {VAULT_SECRET_PLACEHOLDER}"));
+        }
+    }
+    lines.join("\n")
 }
 
 impl SettingsMcpState {
@@ -518,6 +785,7 @@ impl SettingsMcpState {
             ),
             cmd_context_lines: input(&cmd.nl_terminal_context_lines.to_string(), "20", window, cx),
             cmd_max_history: input(&cmd.max_history_entries.to_string(), "2000", window, cx),
+            pending_cmd_assist_confirm: None,
         }
     }
 
@@ -554,6 +822,7 @@ impl SettingsMcpState {
         self.client_editor = None;
         self.pending_import_items.clear();
         self.pending_stdio_launch = None;
+        self.pending_cmd_assist_confirm = None;
         self.import_error.clear();
         self.llm_probe_status = None;
         self.client_test_status.clear();
@@ -804,10 +1073,8 @@ impl Workspace {
         let previous = self.data.preferences.clone();
         self.data.preferences.llm = outcome.updated_llm;
         if outcome.clear_command_assist_egress {
-            self.data
-                .preferences
-                .command_assist
-                .online_egress_confirmed_scope = None;
+            self.data.preferences.command_assist.clear_egress_grants();
+            self.command_assist.reset_prefix_confirm_dismissal();
         }
         if self.persist(cx) {
             let has_saved = self.data.preferences.llm.has_saved_api_key;
@@ -1110,10 +1377,15 @@ impl Workspace {
                 window,
                 cx,
             ),
-            env: multiline_input(&format_env_lines(&cfg.env), "KEY=VALUE", window, cx),
+            env: multiline_input(
+                &format_env_lines_with_secrets(&cfg.env, &cfg.env_secret_keys),
+                "KEY=VALUE",
+                window,
+                cx,
+            ),
             url: input(&cfg.url, "https://mcp.example.com/mcp", window, cx),
             headers: multiline_input(
-                &format_header_lines(&cfg.headers),
+                &format_header_lines_with_secrets(&cfg.headers, &cfg.header_secret_keys),
                 "X-Custom-Header: value",
                 window,
                 cx,
@@ -1140,17 +1412,6 @@ impl Workspace {
         let headers_raw = ed.headers.read(cx).value().to_string();
         let auth_token = ed.auth_token.read(cx).value().trim().to_owned();
 
-        if name.is_empty() {
-            if let Some(ed) = &mut self.settings_mcp.client_editor {
-                ed.error = match lang {
-                    Lang::Zh => "请填写外部 MCP 服务名称。".into(),
-                    Lang::En => "Server name is required.".into(),
-                };
-            }
-            cx.notify();
-            return;
-        }
-
         let existing = editing_id
             .as_deref()
             .and_then(|id| {
@@ -1161,161 +1422,63 @@ impl Workspace {
                     .find(|c| c.id == id)
             })
             .cloned();
-        let mut cfg = existing.clone().unwrap_or_else(|| McpClientServerConfig {
-            id: core_model::new_id(),
-            enabled: false,
-            ..McpClientServerConfig::default()
-        });
-        cfg.name = name;
-        cfg.transport = transport;
 
-        let mut token_to_save: Option<(String, CredentialEndpointScope, String)> = None;
-        match transport {
-            McpClientTransport::Stdio => {
-                if command.is_empty() {
-                    if let Some(ed) = &mut self.settings_mcp.client_editor {
-                        ed.error = match lang {
-                            Lang::Zh => "Stdio 服务必须填写可执行命令路径。".into(),
-                            Lang::En => "Stdio server requires an executable command.".into(),
-                        };
-                    }
-                    cx.notify();
-                    return;
+        let outcome = match apply_mcp_client_editor_save(
+            &self.store,
+            existing.as_ref(),
+            &name,
+            transport,
+            &command,
+            &args_raw,
+            &cwd_raw,
+            &env_raw,
+            &url,
+            &headers_raw,
+            &auth_token,
+            lang,
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if let Some(ed) = &mut self.settings_mcp.client_editor {
+                    ed.error = format!("{err:#}");
                 }
-                let args = match parse_args_input(&args_raw) {
-                    Ok(a) => a,
-                    Err(err) => {
-                        if let Some(ed) = &mut self.settings_mcp.client_editor {
-                            ed.error = format!("{err:#}");
-                        }
-                        cx.notify();
-                        return;
-                    }
-                };
-                let env = match parse_env_lines(&env_raw) {
-                    Ok(e) => e,
-                    Err(err) => {
-                        if let Some(ed) = &mut self.settings_mcp.client_editor {
-                            ed.error = format!("{err:#}");
-                        }
-                        cx.notify();
-                        return;
-                    }
-                };
-                if let Err(err) = validate_stdio_env(&env, &cfg.env_secret_keys) {
-                    if let Some(ed) = &mut self.settings_mcp.client_editor {
-                        ed.error = format!("{err:#}");
-                    }
-                    cx.notify();
-                    return;
-                }
-                let cwd = (!cwd_raw.is_empty()).then(|| PathBuf::from(&cwd_raw));
-                if let Some(ref dir) = cwd
-                    && !dir.is_absolute()
-                {
-                    if let Some(ed) = &mut self.settings_mcp.client_editor {
-                        ed.error = match lang {
-                            Lang::Zh => "工作目录必须为绝对路径。".into(),
-                            Lang::En => "Working directory must be an absolute path.".into(),
-                        };
-                    }
-                    cx.notify();
-                    return;
-                }
-                let launch_changed = existing.as_ref().is_none_or(|prev| {
-                    prev.transport != McpClientTransport::Stdio
-                        || prev.command != command
-                        || prev.args != args
-                        || prev.cwd != cwd
-                        || prev.env != env
-                });
-                cfg.command = command;
-                cfg.args = args;
-                cfg.cwd = cwd;
-                cfg.env = env;
-                cfg.url.clear();
-                cfg.headers.clear();
-                if launch_changed {
-                    // 修改命令/参数/cwd/env 后强制撤销旧启动指纹与旧工具授权，并暂停启用。
-                    cfg.launch_confirmed_fingerprint = None;
-                    cfg.approved_tools.clear();
-                    cfg.enabled = false;
-                }
+                cx.notify();
+                return;
             }
-            McpClientTransport::StreamableHttp => {
-                let scope = match CredentialEndpointScope::from_url(&url) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        if let Some(ed) = &mut self.settings_mcp.client_editor {
-                            ed.error = format!("{err}");
-                        }
-                        cx.notify();
-                        return;
-                    }
-                };
-                let headers = match parse_header_lines(&headers_raw) {
-                    Ok(h) => h,
-                    Err(err) => {
-                        if let Some(ed) = &mut self.settings_mcp.client_editor {
-                            ed.error = format!("{err:#}");
-                        }
-                        cx.notify();
-                        return;
-                    }
-                };
-                let scope_changed = existing.as_ref().is_none_or(|prev| {
-                    prev.transport != McpClientTransport::StreamableHttp
-                        || prev.auth_bound_scope.as_ref() != Some(&scope)
-                });
-                cfg.url = url;
-                cfg.headers = headers;
-                cfg.command.clear();
-                cfg.args.clear();
-                cfg.cwd = None;
-                cfg.env.clear();
-                cfg.launch_confirmed_fingerprint = None;
-                if !auth_token.is_empty() {
-                    cfg.has_saved_auth_token = true;
-                    cfg.auth_bound_scope = Some(scope.clone());
-                    token_to_save = Some((
-                        format!("mcp_client:{}:auth_token", cfg.id),
-                        scope,
-                        auth_token,
-                    ));
-                } else if scope_changed {
-                    cfg.auth_bound_scope = None;
-                    cfg.approved_tools.clear();
-                }
-            }
-        }
+        };
 
-        if let Some((secret_key, scope, secret)) = token_to_save
-            && let Err(err) = self
-                .store
-                .save_scoped_secret(&secret_key, Some(&scope), &secret)
-        {
-            if let Some(ed) = &mut self.settings_mcp.client_editor {
-                ed.error = format!("{err:#}");
-            }
-            cx.notify();
-            return;
-        }
-
+        let server_id = outcome.updated.id.clone();
         let previous = self.data.preferences.clone();
         if let Some(pos) = self
             .data
             .preferences
             .mcp_clients
             .iter()
-            .position(|c| c.id == cfg.id)
+            .position(|c| c.id == server_id)
         {
-            self.data.preferences.mcp_clients[pos] = cfg;
+            self.data.preferences.mcp_clients[pos] = outcome.updated;
         } else {
-            self.data.preferences.mcp_clients.push(cfg);
+            self.data.preferences.mcp_clients.push(outcome.updated);
         }
         if self.persist(cx) {
+            for old_key in &outcome.removed_secret_keys {
+                let _ = self.store.delete_scoped_secret(old_key);
+            }
+            // 保存令牌/请求头/URL/参数后通知所有窗口淘汰旧连接，杜绝同端点复用旧凭据连接。
+            notify_external_mcp_config_changed(&server_id);
+            if outcome.revoked_grants {
+                notify_external_tool_grants_revoked(&server_id);
+            }
             self.settings_mcp.client_editor = None;
-            self.message(tr(lang, "settings.saved_notice"), false, cx);
+            if outcome.scope_mismatch_unbound {
+                self.message(
+                    tr(lang, "settings.mcp_client_secret_scope_mismatch"),
+                    true,
+                    cx,
+                );
+            } else {
+                self.message(tr(lang, "settings.saved_notice"), false, cx);
+            }
             cx.notify();
         } else {
             self.data.preferences = previous;
@@ -1463,10 +1626,12 @@ impl Workspace {
 
         let previous = self.data.preferences.clone();
         let name = finalized.config.name.clone();
+        let imported_id = finalized.config.id.clone();
         let mut cfg = finalized.config;
         cfg.enabled = false;
         self.data.preferences.mcp_clients.push(cfg);
         if self.persist(cx) {
+            notify_external_mcp_config_changed(&imported_id);
             self.record(
                 None,
                 "mcp.client_import",
@@ -1487,6 +1652,7 @@ impl Workspace {
                 cx,
             );
         } else {
+            let _ = self.store.delete_mcp_client_secrets_by_id(&imported_id);
             self.data.preferences = previous;
         }
         cx.notify();
@@ -1516,14 +1682,23 @@ impl Workspace {
         };
         if cfg.enabled {
             let sid = server_id.to_owned();
-            self.mutate_mcp_preferences(
-                |prefs| {
-                    if let Some(c) = prefs.mcp_clients.iter_mut().find(|c| c.id == sid) {
-                        c.enabled = false;
-                    }
-                },
-                cx,
-            );
+            let sid_notify = sid.clone();
+            let previous = self.data.preferences.clone();
+            if let Some(c) = self
+                .data
+                .preferences
+                .mcp_clients
+                .iter_mut()
+                .find(|c| c.id == sid)
+            {
+                c.enabled = false;
+            }
+            if self.persist(cx) {
+                notify_external_mcp_config_changed(&sid_notify);
+                cx.notify();
+            } else {
+                self.data.preferences = previous;
+            }
             return;
         }
         if cfg.transport == McpClientTransport::Stdio
@@ -1648,59 +1823,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let lang = self.lang();
-        let mut secret_env = BTreeMap::new();
-        let mut auth_token = None;
-        let mut secret_headers = BTreeMap::new();
-
-        match cfg.transport {
-            McpClientTransport::Stdio => {
-                for key in &cfg.env_secret_keys {
-                    let secret_key = format!("mcp_client:{}:env:{key}", cfg.id);
-                    match self.store.load_scoped_secret(&secret_key, None) {
-                        Ok(Some(val)) => {
-                            secret_env.insert(key.clone(), val);
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            self.message(format!("{err:#}"), true, cx);
-                            return;
-                        }
-                    }
-                }
+        // 统一校验目标接收端绑定并恢复含 :arg: 与 :url: 在内的全部关联密文。
+        let loaded = match self.store.load_mcp_client_secrets(&cfg) {
+            Ok(secrets) => secrets,
+            Err(err) => {
+                self.message(format!("{err:#}"), true, cx);
+                return;
             }
-            McpClientTransport::StreamableHttp => {
-                let scope = match CredentialEndpointScope::from_url(&cfg.url) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        self.message(format!("{err}"), true, cx);
-                        return;
-                    }
-                };
-                if cfg.has_saved_auth_token {
-                    let key = format!("mcp_client:{}:auth_token", cfg.id);
-                    match self.store.load_scoped_secret(&key, Some(&scope)) {
-                        Ok(val) => auth_token = val,
-                        Err(err) => {
-                            self.message(format!("{err:#}"), true, cx);
-                            return;
-                        }
-                    }
-                }
-                for hdr in &cfg.header_secret_keys {
-                    let key = format!("mcp_client:{}:header:{hdr}", cfg.id);
-                    match self.store.load_scoped_secret(&key, Some(&scope)) {
-                        Ok(Some(val)) => {
-                            secret_headers.insert(hdr.clone(), val);
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            self.message(format!("{err:#}"), true, cx);
-                            return;
-                        }
-                    }
-                }
-            }
-        }
+        };
 
         let server_id = cfg.id.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1715,24 +1845,35 @@ impl Workspace {
         );
 
         std::thread::spawn(move || {
+            let deadline = Some(Instant::now() + Duration::from_secs(30));
             let outcome = match cfg.transport {
-                McpClientTransport::Stdio => StdioMcpClient::connect(&cfg, &secret_env, &cancel_bg)
-                    .and_then(|mut client| {
-                        let tools = client.list_tools(&cancel_bg);
-                        let _ = client.close();
-                        tools.map(|list| list.len())
-                    }),
-                McpClientTransport::StreamableHttp => StreamableHttpMcpClient::connect(
+                McpClientTransport::Stdio => StdioMcpClient::connect_with_secrets(
                     &cfg,
-                    auth_token.as_ref(),
-                    &secret_headers,
+                    &loaded.secret_env,
+                    &loaded.secret_args,
                     &cancel_bg,
+                    deadline,
                 )
                 .and_then(|mut client| {
-                    let tools = client.list_tools(&cancel_bg);
-                    client.close(&cancel_bg);
+                    let tools = client.list_tools_with_deadline(&cancel_bg, deadline);
+                    let _ = client.close();
                     tools.map(|list| list.len())
                 }),
+                McpClientTransport::StreamableHttp => {
+                    StreamableHttpMcpClient::connect_with_secrets(
+                        &cfg,
+                        loaded.auth_token.as_ref(),
+                        &loaded.secret_headers,
+                        &loaded.secret_url_params,
+                        &cancel_bg,
+                        deadline,
+                    )
+                    .and_then(|mut client| {
+                        let tools = client.list_tools_with_deadline(&cancel_bg, deadline);
+                        client.close(&cancel_bg);
+                        tools.map(|list| list.len())
+                    })
+                }
             };
             let _ = tx.send((server_id, outcome));
         });
@@ -1756,6 +1897,7 @@ impl Workspace {
             cfg.approved_tools.clear();
         }
         if self.persist(cx) {
+            notify_external_tool_grants_revoked(&sid);
             self.record(
                 None,
                 "mcp.client_tool_revoke",
@@ -1780,21 +1922,12 @@ impl Workspace {
             .cloned();
         self.data.preferences.mcp_clients.retain(|c| c.id != sid);
         if self.persist(cx) {
+            notify_external_tool_grants_revoked(&sid);
+            notify_external_mcp_config_changed(&sid);
             if let Some(cfg) = removed {
-                let _ = self
-                    .store
-                    .delete_scoped_secret(&format!("mcp_client:{}:auth_token", cfg.id));
-                for k in &cfg.env_secret_keys {
-                    let _ = self
-                        .store
-                        .delete_scoped_secret(&format!("mcp_client:{}:env:{k}", cfg.id));
-                }
-                for h in &cfg.header_secret_keys {
-                    let _ = self
-                        .store
-                        .delete_scoped_secret(&format!("mcp_client:{}:header:{h}", cfg.id));
-                }
+                let _ = self.store.delete_mcp_client_secrets(&cfg);
             }
+            let _ = self.store.delete_mcp_client_secrets_by_id(&sid);
             if self
                 .settings_mcp
                 .client_editor
@@ -1842,10 +1975,242 @@ impl Workspace {
                 return;
             }
         };
+        let llm_cfg = self.data.preferences.llm.clone();
+        if updated.nl_online_convert_enabled
+            && updated.nl_include_terminal_context
+            && !command_assist_egress_authorized(
+                &updated,
+                &llm_cfg,
+                PreRequestPurpose::NlConversion,
+            )
+            && let Some(pending) = build_pending_cmd_assist_confirm(
+                &updated,
+                &llm_cfg,
+                PreRequestPurpose::NlConversion,
+            )
+        {
+            self.settings_mcp.pending_cmd_assist_confirm = Some(pending);
+            cx.notify();
+            return;
+        }
         let previous = self.data.preferences.clone();
         self.data.preferences.command_assist = updated;
         if self.persist(cx) {
             self.message(tr(lang, "settings.saved_notice"), false, cx);
+            cx.notify();
+        } else {
+            self.data.preferences = previous;
+        }
+    }
+
+    fn request_toggle_cmd_assist_prefix_egress(&mut self, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        if self
+            .data
+            .preferences
+            .command_assist
+            .llm_prediction_prefix_egress_enabled
+        {
+            self.mutate_mcp_preferences(
+                |p| {
+                    p.command_assist.llm_prediction_prefix_egress_enabled = false;
+                },
+                cx,
+            );
+            return;
+        }
+
+        let mut next_settings = self.data.preferences.command_assist.clone();
+        next_settings.llm_prediction_prefix_egress_enabled = true;
+        let llm_cfg = self.data.preferences.llm.clone();
+        if command_assist_egress_authorized(
+            &next_settings,
+            &llm_cfg,
+            PreRequestPurpose::PrefixPrediction,
+        ) {
+            self.mutate_mcp_preferences(
+                |p| {
+                    p.command_assist.llm_prediction_prefix_egress_enabled = true;
+                },
+                cx,
+            );
+            self.command_assist.reset_prefix_confirm_dismissal();
+            return;
+        }
+
+        if let Some(pending) = build_pending_cmd_assist_confirm(
+            &next_settings,
+            &llm_cfg,
+            PreRequestPurpose::PrefixPrediction,
+        ) {
+            self.settings_mcp.pending_cmd_assist_confirm = Some(pending);
+            cx.notify();
+        } else {
+            self.message(tr(lang, "ai.not_configured"), true, cx);
+        }
+    }
+
+    fn request_toggle_cmd_assist_include_context(&mut self, cx: &mut Context<Self>) {
+        if self
+            .data
+            .preferences
+            .command_assist
+            .nl_include_terminal_context
+        {
+            self.mutate_mcp_preferences(
+                |p| {
+                    p.command_assist.nl_include_terminal_context = false;
+                },
+                cx,
+            );
+            return;
+        }
+
+        let mut next_settings = self.data.preferences.command_assist.clone();
+        next_settings.nl_include_terminal_context = true;
+        if let Ok(lines) = self
+            .settings_mcp
+            .cmd_context_lines
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            && (5..=60).contains(&lines)
+        {
+            next_settings.nl_terminal_context_lines = lines;
+        }
+        let llm_cfg = self.data.preferences.llm.clone();
+        if !command_assist_egress_authorized(
+            &next_settings,
+            &llm_cfg,
+            PreRequestPurpose::NlConversion,
+        ) && let Some(pending) = build_pending_cmd_assist_confirm(
+            &next_settings,
+            &llm_cfg,
+            PreRequestPurpose::NlConversion,
+        ) {
+            self.settings_mcp.pending_cmd_assist_confirm = Some(pending);
+            cx.notify();
+            return;
+        }
+
+        self.mutate_mcp_preferences(
+            |p| {
+                p.command_assist.nl_include_terminal_context = true;
+                p.command_assist.nl_terminal_context_lines =
+                    next_settings.nl_terminal_context_lines;
+            },
+            cx,
+        );
+    }
+
+    fn request_authorize_cmd_assist_purpose(
+        &mut self,
+        purpose: PreRequestPurpose,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        let next_settings = self.data.preferences.command_assist.clone();
+        let llm_cfg = self.data.preferences.llm.clone();
+        if let Some(pending) = build_pending_cmd_assist_confirm(&next_settings, &llm_cfg, purpose) {
+            self.settings_mcp.pending_cmd_assist_confirm = Some(pending);
+            cx.notify();
+        } else {
+            self.message(tr(lang, "ai.not_configured"), true, cx);
+        }
+    }
+
+    fn confirm_pending_cmd_assist_egress(&mut self, approved: bool, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        let Some(pending) = self.settings_mcp.pending_cmd_assist_confirm.take() else {
+            return;
+        };
+        if !approved {
+            cx.notify();
+            return;
+        }
+
+        let llm_cfg = self.data.preferences.llm.clone();
+        let Ok(Some(current_scope)) = llm_cfg.endpoint_scope() else {
+            self.message(tr(lang, "ai.not_configured"), true, cx);
+            cx.notify();
+            return;
+        };
+        if !llm_cfg.is_configured()
+            || !current_scope.matches(&pending.endpoint_scope)
+            || resolve_assist_model(&llm_cfg) != pending.model_display
+        {
+            self.message(
+                tr(lang, "cmd_assist.egress_scope_expanded_notice"),
+                true,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
+        let mut next_settings = pending.next_settings.clone();
+        let grant =
+            match build_command_assist_egress_grant(&next_settings, &llm_cfg, pending.purpose) {
+                Ok(g) => g,
+                Err(err) => {
+                    self.message(format!("{err:#}"), true, cx);
+                    cx.notify();
+                    return;
+                }
+            };
+        match pending.purpose {
+            PreRequestPurpose::PrefixPrediction => {
+                next_settings.prefix_egress_grant = Some(grant);
+            }
+            PreRequestPurpose::NlConversion => {
+                next_settings.nl_egress_grant = Some(grant);
+            }
+        }
+        next_settings.online_egress_confirmed_scope = Some(current_scope);
+
+        let previous = self.data.preferences.clone();
+        self.data.preferences.command_assist = next_settings;
+        if self.persist(cx) {
+            self.command_assist.reset_prefix_confirm_dismissal();
+            let purpose_label = match pending.purpose {
+                PreRequestPurpose::PrefixPrediction => "prefix_prediction",
+                PreRequestPurpose::NlConversion => "nl_conversion",
+            };
+            let detail = format!(
+                "purpose={purpose_label} endpoint={} model={} include_context={} lines={}",
+                pending.endpoint_display,
+                pending.model_display,
+                pending.include_terminal_context,
+                pending.terminal_context_lines
+            );
+            self.record(None, "cmd_assist.egress_confirm", &detail, "granted");
+            self.message(tr(lang, "settings.saved_notice"), false, cx);
+            cx.notify();
+        } else {
+            self.data.preferences = previous;
+            self.settings_mcp.pending_cmd_assist_confirm = Some(pending);
+            cx.notify();
+        }
+    }
+
+    fn revoke_cmd_assist_egress_grants_action(&mut self, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        let previous = self.data.preferences.clone();
+        self.data.preferences.command_assist.clear_egress_grants();
+        if self.persist(cx) {
+            self.command_assist.reset_prefix_confirm_dismissal();
+            self.record(
+                None,
+                "cmd_assist.egress_revoke",
+                "Revoked command assistance online egress grants",
+                "revoked",
+            );
+            self.message(
+                tr(lang, "settings.command_assist_egress_revoked"),
+                false,
+                cx,
+            );
             cx.notify();
         } else {
             self.data.preferences = previous;
@@ -2760,7 +3125,8 @@ impl Workspace {
                             tr(lang, "settings.mcp_client_headers"),
                             &ed.headers,
                             68.,
-                        ));
+                        ))
+                        .child(settings_hint(tr(lang, "settings.mcp_client_headers_hint")));
                 }
             }
             if !ed.error.is_empty() {
@@ -2820,6 +3186,16 @@ impl Workspace {
                 let is_testing =
                     self.settings_mcp.client_test_running.as_deref() == Some(cfg.id.as_str());
 
+                let has_http_secrets = cfg.transport == McpClientTransport::StreamableHttp
+                    && (cfg.has_saved_auth_token
+                        || !cfg.header_secret_keys.is_empty()
+                        || !cfg.url_secret_params.is_empty());
+                let http_secret_scope_mismatch = has_http_secrets
+                    && CredentialEndpointScope::from_url(&cfg.url)
+                        .ok()
+                        .is_none_or(|scope| cfg.auth_bound_scope.as_ref() != Some(&scope));
+                let saved_secret_headers_count = cfg.header_secret_keys.len();
+
                 let id_toggle = server_id.clone();
                 let id_test = server_id.clone();
                 let id_edit = server_id.clone();
@@ -2878,7 +3254,20 @@ impl Workspace {
                                                 cfg.approved_tools.len()
                                             ),
                                             theme::muted(),
-                                        )),
+                                        ))
+                                        .when(saved_secret_headers_count > 0, |row| {
+                                            row.child(badge(
+                                                format!(
+                                                    "{}: {}",
+                                                    tr(
+                                                        lang,
+                                                        "settings.mcp_client_saved_secret_headers"
+                                                    ),
+                                                    saved_secret_headers_count
+                                                ),
+                                                theme::blue(),
+                                            ))
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -2943,18 +3332,26 @@ impl Workspace {
                                                 }),
                                             ),
                                         )
-                                        .when(!cfg.approved_tools.is_empty(), |row| {
-                                            row.child(
-                                                compact_icon_button(
-                                                    ("mcp-client-revoke", idx),
-                                                    AppIcon::ShieldCheck,
-                                                    tr(lang, "settings.mcp_client_revoke_grants"),
+                                        .when(
+                                            !cfg.approved_tools.is_empty() || cfg.enabled,
+                                            |row| {
+                                                row.child(
+                                                    compact_icon_button(
+                                                        ("mcp-client-revoke", idx),
+                                                        AppIcon::ShieldCheck,
+                                                        tr(
+                                                            lang,
+                                                            "settings.mcp_client_revoke_grants",
+                                                        ),
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.revoke_mcp_client_grants(
+                                                            &id_revoke, cx,
+                                                        );
+                                                    })),
                                                 )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.revoke_mcp_client_grants(&id_revoke, cx);
-                                                })),
-                                            )
-                                        })
+                                            },
+                                        )
                                         .child(
                                             compact_danger_button(
                                                 ("mcp-client-del", idx),
@@ -2970,6 +3367,27 @@ impl Workspace {
                                 ),
                         )
                         .child(settings_hint(target_preview))
+                        .when(http_secret_scope_mismatch, |item| {
+                            item.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(theme::amber_soft())
+                                    .border_1()
+                                    .border_color(theme::amber().opacity(0.4))
+                                    .text_xs()
+                                    .text_color(theme::amber())
+                                    .child(icon(AppIcon::TriangleAlert, 13.))
+                                    .child(
+                                        tr(lang, "settings.mcp_client_secret_scope_mismatch")
+                                            .to_owned(),
+                                    ),
+                            )
+                        })
                         .when_some(test_status, |item, (is_err, text)| {
                             item.child(
                                 div()
@@ -2989,8 +3407,16 @@ impl Workspace {
     fn render_command_assist_settings_card(&self, cx: &mut Context<Self>) -> Div {
         let lang = self.lang();
         let cmd = &self.data.preferences.command_assist;
+        let llm = &self.data.preferences.llm;
+        let nl_authorized =
+            command_assist_egress_authorized(cmd, llm, PreRequestPurpose::NlConversion);
+        let prefix_authorized =
+            command_assist_egress_authorized(cmd, llm, PreRequestPurpose::PrefixPrediction);
+        let has_any_grant = cmd.nl_egress_grant.is_some()
+            || cmd.prefix_egress_grant.is_some()
+            || cmd.online_egress_confirmed_scope.is_some();
 
-        settings_card()
+        let mut card = settings_card()
             .child(card_header(
                 AppIcon::Sparkles,
                 tr(lang, "settings.section_command_assist").to_owned(),
@@ -3090,13 +3516,7 @@ impl Workspace {
                             cmd.llm_prediction_prefix_egress_enabled,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.mutate_mcp_preferences(
-                                |p| {
-                                    p.command_assist.llm_prediction_prefix_egress_enabled =
-                                        !p.command_assist.llm_prediction_prefix_egress_enabled;
-                                },
-                                cx,
-                            );
+                            this.request_toggle_cmd_assist_prefix_egress(cx);
                         })),
                     )
                     .child(
@@ -3106,63 +3526,179 @@ impl Workspace {
                             cmd.nl_include_terminal_context,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.mutate_mcp_preferences(
-                                |p| {
-                                    p.command_assist.nl_include_terminal_context =
-                                        !p.command_assist.nl_include_terminal_context;
-                                },
-                                cx,
-                            );
+                            this.request_toggle_cmd_assist_include_context(cx);
                         })),
                     ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .grid()
-                    .grid_cols(3)
-                    .gap_3()
-                    .child(field(
-                        tr(lang, "settings.command_assist_debounce_ms"),
-                        &self.settings_mcp.cmd_debounce_ms,
-                    ))
-                    .child(field(
-                        tr(lang, "settings.command_assist_context_lines"),
-                        &self.settings_mcp.cmd_context_lines,
-                    ))
-                    .child(field(
-                        tr(lang, "settings.command_assist_max_history"),
-                        &self.settings_mcp.cmd_max_history,
-                    )),
-            )
-            .child(
+            );
+
+        let mut grant_badges = div().w_full().flex().flex_wrap().items_center().gap_2();
+        if nl_authorized {
+            let nl_label = if let Some(grant) = &cmd.nl_egress_grant
+                && grant.include_terminal_context
+            {
+                format!(
+                    "{} ({} · <= {} lines)",
+                    tr(lang, "settings.command_assist_grant_active_nl"),
+                    grant.model,
+                    grant.max_terminal_context_lines
+                )
+            } else {
+                tr(lang, "settings.command_assist_grant_active_nl").to_owned()
+            };
+            grant_badges = grant_badges.child(badge(nl_label, theme::green()));
+        }
+        if prefix_authorized {
+            grant_badges = grant_badges.child(badge(
+                tr(lang, "settings.command_assist_grant_active_prefix").to_owned(),
+                theme::green(),
+            ));
+        }
+        if cmd.llm_prediction_prefix_egress_enabled && !prefix_authorized {
+            card = card.child(
                 div()
                     .w_full()
                     .flex()
                     .flex_wrap()
                     .items_center()
+                    .justify_between()
                     .gap_2()
+                    .p_2p5()
+                    .rounded_md()
+                    .bg(theme::amber_soft())
+                    .border_1()
+                    .border_color(theme::amber().opacity(0.4))
                     .child(
-                        primary_icon_button(
-                            "save-cmd-assist-numeric",
-                            AppIcon::Save,
-                            tr(lang, "common.save"),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.save_command_assist_numeric_settings(cx);
-                        })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(theme::amber())
+                            .child(icon(AppIcon::TriangleAlert, 13.))
+                            .child(
+                                tr(lang, "settings.command_assist_prefix_pending_confirm")
+                                    .to_owned(),
+                            ),
                     )
                     .child(
-                        danger_icon_button(
-                            "clear-cmd-assist-history",
-                            AppIcon::Trash2,
-                            tr(lang, "settings.command_assist_clear_history"),
+                        compact_icon_button(
+                            "authorize-cmd-assist-prefix",
+                            AppIcon::ShieldCheck,
+                            tr(lang, "settings.command_assist_authorize_prefix"),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.clear_all_command_history_action(cx);
+                            this.request_authorize_cmd_assist_purpose(
+                                PreRequestPurpose::PrefixPrediction,
+                                cx,
+                            );
                         })),
                     ),
+            );
+        }
+        if cmd.nl_online_convert_enabled && !nl_authorized {
+            card = card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .p_2p5()
+                    .rounded_md()
+                    .bg(theme::amber_soft())
+                    .border_1()
+                    .border_color(theme::amber().opacity(0.4))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(theme::amber())
+                            .child(icon(AppIcon::TriangleAlert, 13.))
+                            .child(
+                                tr(lang, "settings.command_assist_nl_pending_confirm").to_owned(),
+                            ),
+                    )
+                    .child(
+                        compact_icon_button(
+                            "authorize-cmd-assist-nl",
+                            AppIcon::ShieldCheck,
+                            tr(lang, "settings.command_assist_authorize_nl"),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request_authorize_cmd_assist_purpose(
+                                PreRequestPurpose::NlConversion,
+                                cx,
+                            );
+                        })),
+                    ),
+            );
+        }
+        if nl_authorized || prefix_authorized {
+            card = card.child(grant_badges);
+        }
+
+        let mut action_row = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                primary_icon_button(
+                    "save-cmd-assist-numeric",
+                    AppIcon::Save,
+                    tr(lang, "common.save"),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.save_command_assist_numeric_settings(cx);
+                })),
+            );
+        if has_any_grant {
+            action_row = action_row.child(
+                icon_button(
+                    "revoke-cmd-assist-egress",
+                    AppIcon::ShieldCheck,
+                    tr(lang, "settings.command_assist_revoke_egress"),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.revoke_cmd_assist_egress_grants_action(cx);
+                })),
+            );
+        }
+        action_row = action_row.child(
+            danger_icon_button(
+                "clear-cmd-assist-history",
+                AppIcon::Trash2,
+                tr(lang, "settings.command_assist_clear_history"),
             )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.clear_all_command_history_action(cx);
+            })),
+        );
+
+        card.child(
+            div()
+                .w_full()
+                .grid()
+                .grid_cols(3)
+                .gap_3()
+                .child(field(
+                    tr(lang, "settings.command_assist_debounce_ms"),
+                    &self.settings_mcp.cmd_debounce_ms,
+                ))
+                .child(field(
+                    tr(lang, "settings.command_assist_context_lines"),
+                    &self.settings_mcp.cmd_context_lines,
+                ))
+                .child(field(
+                    tr(lang, "settings.command_assist_max_history"),
+                    &self.settings_mcp.cmd_max_history,
+                )),
+        )
+        .child(action_row)
     }
 
     /// 渲染外部 MCP Client 独立 Stdio 启动确认窗与 JSON 敏感凭据导入确认窗。
@@ -3359,6 +3895,151 @@ impl Workspace {
                                     ),
                             ),
                     ),
+            );
+        }
+
+        if let Some(pending) = &self.settings_mcp.pending_cmd_assist_confirm {
+            let (title_key, desc_key, purpose_key) = match pending.purpose {
+                PreRequestPurpose::PrefixPrediction => (
+                    "cmd_assist.egress_prefix_confirm_title",
+                    "cmd_assist.egress_prefix_confirm_desc",
+                    "cmd_assist.egress_purpose_prefix",
+                ),
+                PreRequestPurpose::NlConversion => (
+                    "cmd_assist.egress_confirm_title",
+                    "cmd_assist.egress_confirm_desc",
+                    "cmd_assist.egress_purpose_nl",
+                ),
+            };
+            let ctx_text = if pending.include_terminal_context {
+                format!(
+                    "{} ({})",
+                    tr(lang, "cmd_assist.egress_confirm_context_on"),
+                    pending.terminal_context_lines
+                )
+            } else {
+                tr(lang, "cmd_assist.egress_confirm_context_off").to_owned()
+            };
+            let detail = format!(
+                "{}\nEndpoint: {}\nModel: {}\n{}",
+                tr(lang, purpose_key),
+                pending.endpoint_display,
+                pending.model_display,
+                ctx_text
+            );
+            let mut modal = div()
+                .w(px(580.))
+                .max_h(px(640.))
+                .p_6()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .bg(theme::panel())
+                .border_1()
+                .border_color(theme::border())
+                .rounded_xl()
+                .child(card_header(
+                    AppIcon::ShieldCheck,
+                    tr(lang, title_key).to_owned(),
+                ))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::muted())
+                        .child(tr(lang, desc_key).to_owned()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(theme::background())
+                        .border_1()
+                        .border_color(theme::subtle_border())
+                        .font_family("Consolas")
+                        .text_xs()
+                        .text_color(theme::text())
+                        .child(detail),
+                );
+            if pending.scope_expanded {
+                modal = modal.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(theme::amber_soft())
+                        .border_1()
+                        .border_color(theme::amber().opacity(0.4))
+                        .text_xs()
+                        .text_color(theme::amber())
+                        .child(icon(AppIcon::TriangleAlert, 13.))
+                        .child(tr(lang, "cmd_assist.egress_scope_expanded_notice").to_owned()),
+                );
+            }
+            if pending.insecure_http_warning {
+                modal = modal.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(theme::red_soft())
+                        .border_1()
+                        .border_color(theme::red().opacity(0.4))
+                        .text_xs()
+                        .text_color(theme::red())
+                        .child(icon(AppIcon::TriangleAlert, 13.))
+                        .child(tr(lang, "settings.llm_plaintext_http_warning").to_owned()),
+                );
+            }
+            modal = modal
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .child(tr(lang, "ai.egress_heuristic_warning").to_owned()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            icon_button(
+                                "cancel-cmd-assist-egress-modal",
+                                AppIcon::Close,
+                                tr(lang, "common.cancel"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_pending_cmd_assist_egress(false, cx);
+                            })),
+                        )
+                        .child(
+                            primary_icon_button(
+                                "approve-cmd-assist-egress-modal",
+                                AppIcon::Check,
+                                tr(lang, "cmd_assist.egress_confirm_approve"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_pending_cmd_assist_egress(true, cx);
+                            })),
+                        ),
+                );
+            return Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x000000a0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(modal),
             );
         }
 
@@ -3622,5 +4303,306 @@ mod tests {
         let vscode_snip = build_vscode_mcp_server_snippet(38420, "tok-demo");
         assert!(vscode_snip.contains("\"servers\""));
         assert!(vscode_snip.contains("\"type\": \"http\""));
+    }
+
+    #[test]
+    fn manual_http_cookie_header_is_stored_in_vault_bound_to_url_and_invalidated_on_url_change() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = open_test_store(dir.path().join("workspace.db"));
+
+        // 1. 手填 Cookie 与普通请求头保存：Cookie 必须加密入库并绑定原端点，绝不落入明文 headers。
+        let first = apply_mcp_client_editor_save(
+            &store,
+            None,
+            "Cookie MCP",
+            McpClientTransport::StreamableHttp,
+            "",
+            "",
+            "",
+            "",
+            "https://mcp-a.example.test/v1/mcp",
+            "Cookie: sid=demo_cookie_secret\nX-Trace: ok",
+            "",
+            Lang::Zh,
+        )
+        .unwrap();
+        assert!(!first.scope_mismatch_unbound);
+        assert_eq!(first.updated.config_version, 1);
+        assert_eq!(
+            first.updated.headers.get("X-Trace").map(String::as_str),
+            Some("ok")
+        );
+        assert!(!first.updated.headers.contains_key("Cookie"));
+        assert!(
+            first
+                .updated
+                .header_secret_keys
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case("Cookie"))
+        );
+        let scope_a =
+            CredentialEndpointScope::from_url("https://mcp-a.example.test/v1/mcp").unwrap();
+        assert_eq!(first.updated.auth_bound_scope, Some(scope_a));
+
+        // 序列化后的配置 JSON 中严禁包含明文 Cookie。
+        let serialized = serde_json::to_string(&first.updated).unwrap();
+        assert!(!serialized.contains("demo_cookie_secret"));
+
+        // 通过统一加载接口可为原端点恢复 Cookie。
+        let loaded_a = store.load_mcp_client_secrets(&first.updated).unwrap();
+        assert_eq!(
+            loaded_a.secret_headers.get("Cookie").map(|v| v.as_str()),
+            Some("sid=demo_cookie_secret")
+        );
+
+        // 2. 在编辑器中回显占位符并修改端点 URL（未重新填写 Cookie）：旧绑定立即失效，拒绝向新端点加载。
+        let editor_headers = format_header_lines_with_secrets(
+            &first.updated.headers,
+            &first.updated.header_secret_keys,
+        );
+        assert!(editor_headers.contains(&format!("Cookie: {VAULT_SECRET_PLACEHOLDER}")));
+        let second = apply_mcp_client_editor_save(
+            &store,
+            Some(&first.updated),
+            "Cookie MCP",
+            McpClientTransport::StreamableHttp,
+            "",
+            "",
+            "",
+            "",
+            "http://127.0.0.1:19999/mcp",
+            &editor_headers,
+            "",
+            Lang::Zh,
+        )
+        .unwrap();
+        assert!(second.scope_mismatch_unbound);
+        assert!(second.revoked_grants);
+        assert_eq!(second.updated.auth_bound_scope, None);
+        assert_eq!(second.updated.config_version, 2);
+        assert!(
+            store.load_mcp_client_secrets(&second.updated).is_err(),
+            "changing endpoint URL must block loading old bound Cookie secret"
+        );
+
+        // 3. 为新端点显式重新输入 Cookie 后才重新绑定到新端点。
+        let third = apply_mcp_client_editor_save(
+            &store,
+            Some(&second.updated),
+            "Cookie MCP",
+            McpClientTransport::StreamableHttp,
+            "",
+            "",
+            "",
+            "",
+            "http://127.0.0.1:19999/mcp",
+            "Cookie: sid=fresh_cookie_for_b\nX-Trace: ok",
+            "",
+            Lang::Zh,
+        )
+        .unwrap();
+        assert!(!third.scope_mismatch_unbound);
+        let scope_b = CredentialEndpointScope::from_url("http://127.0.0.1:19999/mcp").unwrap();
+        assert_eq!(third.updated.auth_bound_scope, Some(scope_b));
+        let loaded_b = store.load_mcp_client_secrets(&third.updated).unwrap();
+        assert_eq!(
+            loaded_b.secret_headers.get("Cookie").map(|v| v.as_str()),
+            Some("sid=fresh_cookie_for_b")
+        );
+    }
+
+    #[test]
+    fn mcp_client_save_restores_and_cleans_arg_and_url_secrets_on_replace_and_delete() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = open_test_store(dir.path().join("workspace.db"));
+
+        // 1. 手填 Stdio 服务含拆分短参数凭据与敏感环境变量：转存 :arg: / :env: 并可恢复。
+        let stdio_saved = apply_mcp_client_editor_save(
+            &store,
+            None,
+            "Dual Transport MCP",
+            McpClientTransport::Stdio,
+            "npx",
+            "-y\n@demo/server\n-u\nalice:DemoPass",
+            "",
+            "API_SECRET=env-secret-1\nLOG_LEVEL=info",
+            "",
+            "",
+            "",
+            Lang::En,
+        )
+        .unwrap();
+        assert!(!stdio_saved.updated.arg_secret_refs.is_empty());
+        assert!(
+            stdio_saved
+                .updated
+                .args
+                .iter()
+                .all(|a| !a.contains("DemoPass"))
+        );
+        assert!(!stdio_saved.updated.env.contains_key("API_SECRET"));
+        let loaded_stdio = store.load_mcp_client_secrets(&stdio_saved.updated).unwrap();
+        assert_eq!(
+            loaded_stdio
+                .secret_env
+                .get("API_SECRET")
+                .map(|v| v.as_str()),
+            Some("env-secret-1")
+        );
+        assert!(
+            loaded_stdio
+                .secret_args
+                .values()
+                .any(|v| v.as_str() == "alice:DemoPass")
+        );
+
+        // 2. 替换为 Streamable HTTP 并包含敏感 URL 查询参数：旧 :arg:/:env: 列入清理清单，新 :url: 入库并可恢复。
+        let http_replaced = apply_mcp_client_editor_save(
+            &store,
+            Some(&stdio_saved.updated),
+            "Dual Transport MCP",
+            McpClientTransport::StreamableHttp,
+            "",
+            "",
+            "",
+            "",
+            "https://mcp.example.test/mcp?api_key=url-secret-99&mode=fast",
+            "X-Client: test",
+            "bearer-tok-77",
+            Lang::En,
+        )
+        .unwrap();
+        assert!(
+            http_replaced
+                .removed_secret_keys
+                .iter()
+                .any(|k| k.contains(":arg:"))
+        );
+        assert!(
+            http_replaced
+                .removed_secret_keys
+                .iter()
+                .any(|k| k.contains(":env:API_SECRET"))
+        );
+        assert!(
+            http_replaced
+                .removed_secret_keys
+                .iter()
+                .all(|k| !k.ends_with(":auth_token") && !k.contains(":url:api_key")),
+            "removed_secret_keys must never include newly active HTTP secrets: {:?}",
+            http_replaced.removed_secret_keys
+        );
+        for key in &http_replaced.removed_secret_keys {
+            let _ = store.delete_scoped_secret(key);
+        }
+        assert!(!http_replaced.updated.url.contains("url-secret-99"));
+        assert!(
+            http_replaced
+                .updated
+                .url_secret_params
+                .iter()
+                .any(|p| p == "api_key")
+        );
+
+        let loaded_http = store
+            .load_mcp_client_secrets(&http_replaced.updated)
+            .unwrap();
+        assert_eq!(
+            loaded_http
+                .secret_url_params
+                .get("api_key")
+                .map(|v| v.as_str()),
+            Some("url-secret-99")
+        );
+        assert_eq!(
+            loaded_http.auth_token.as_ref().map(|v| v.as_str()),
+            Some("bearer-tok-77")
+        );
+
+        // 3. 删除配置时同步清理 :url: / :auth_token 等全部关联密文，不得残留。
+        let deleted = store
+            .delete_mcp_client_secrets_by_id(&http_replaced.updated.id)
+            .unwrap();
+        assert!(deleted >= 2);
+        let scope = CredentialEndpointScope::from_url(&http_replaced.updated.url).unwrap();
+        assert!(
+            store
+                .load_scoped_secret(
+                    &format!("mcp_client:{}:url:api_key", http_replaced.updated.id),
+                    Some(&scope)
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .load_scoped_secret(
+                    &format!("mcp_client:{}:auth_token", http_replaced.updated.id),
+                    Some(&scope)
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn command_assist_settings_confirmation_tracks_purpose_model_and_context_expansion() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = open_test_store(dir.path().join("workspace.db"));
+
+        let llm = LlmConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o".into(),
+            fast_model: "gpt-4o-mini".into(),
+            ..LlmConfig::default()
+        };
+        let mut settings = CommandAssistSettings {
+            nl_online_convert_enabled: true,
+            llm_prediction_prefix_egress_enabled: true,
+            nl_include_terminal_context: false,
+            nl_terminal_context_lines: 20,
+            ..CommandAssistSettings::default()
+        };
+
+        // 仅开前缀预测的首次确认不含终端上下文。
+        let prefix_pending =
+            build_pending_cmd_assist_confirm(&settings, &llm, PreRequestPurpose::PrefixPrediction)
+                .expect("prefix confirm payload");
+        assert_eq!(prefix_pending.purpose, PreRequestPurpose::PrefixPrediction);
+        assert!(!prefix_pending.include_terminal_context);
+        assert_eq!(prefix_pending.terminal_context_lines, 0);
+        assert!(!prefix_pending.scope_expanded);
+
+        // 批准不带上下文的 NL 转换后，开启终端上下文与增大行数均标记为 scope_expanded。
+        settings.nl_egress_grant = Some(
+            build_command_assist_egress_grant(&settings, &llm, PreRequestPurpose::NlConversion)
+                .unwrap(),
+        );
+        settings.nl_include_terminal_context = true;
+        settings.nl_terminal_context_lines = 35;
+        let expanded_pending =
+            build_pending_cmd_assist_confirm(&settings, &llm, PreRequestPurpose::NlConversion)
+                .expect("expanded nl confirm payload");
+        assert!(expanded_pending.include_terminal_context);
+        assert_eq!(expanded_pending.terminal_context_lines, 35);
+        assert!(expanded_pending.scope_expanded);
+
+        // 修改 fast_model 时 apply_llm_settings_save 必须触发 clear_command_assist_egress。
+        let llm_save = apply_llm_settings_save(
+            &store,
+            &llm,
+            "https://api.openai.com/v1",
+            "gpt-4o",
+            "gpt-4.1-mini",
+            "",
+            "60",
+            "8",
+            "4",
+            "16",
+            "65536",
+            "180",
+        )
+        .unwrap();
+        assert!(llm_save.clear_command_assist_egress);
     }
 }

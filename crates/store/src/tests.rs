@@ -2595,3 +2595,214 @@ fn m10_audit_cursor_pagination_pages_accurately_under_new_inserts() -> Result<()
 
     Ok(())
 }
+
+#[test]
+fn store_refuses_plaintext_sensitive_mcp_headers_and_migrates_legacy_cookie() -> Result<()> {
+    let provider = MockKeyringProvider::new();
+    let mut store =
+        Store::memory()?.with_key_provider(Arc::clone(&provider) as Arc<dyn MasterKeyProvider>);
+
+    // 1. 直接保存包含明文 Cookie / Authorization / X-Session-Token 的 MCP 配置必须被拒绝且不落盘
+    for (hdr_name, hdr_val) in [
+        ("Cookie", "sid=DEMO_CANARY"),
+        ("Set-Cookie", "sid=DEMO_CANARY; HttpOnly"),
+        ("Authorization", "Bearer top-secret"),
+        ("Proxy-Authorization", "Basic dXNlcjpwYXNz"),
+        ("X-Session-Token", "sess-123"),
+    ] {
+        let mut ws = WorkspaceData::default();
+        let mut cfg = McpClientServerConfig {
+            id: "mcp-plain-hdr".into(),
+            name: "PlainHdr".into(),
+            transport: McpClientTransport::StreamableHttp,
+            url: "https://mcp.example.com/mcp".into(),
+            ..McpClientServerConfig::default()
+        };
+        cfg.headers.insert(hdr_name.into(), hdr_val.into());
+        ws.preferences.mcp_clients.push(cfg);
+
+        let err = store
+            .save(&ws)
+            .expect_err("store must refuse persisting plaintext sensitive HTTP header");
+        assert!(err.to_string().contains(hdr_name), "{err:#}");
+    }
+
+    // 2. 含未脱敏敏感 URL 查询参数的配置同样拒绝落盘
+    {
+        let mut ws = WorkspaceData::default();
+        ws.preferences.mcp_clients.push(McpClientServerConfig {
+            id: "mcp-plain-url".into(),
+            name: "PlainUrl".into(),
+            transport: McpClientTransport::StreamableHttp,
+            url: "https://mcp.example.com/mcp?api_key=leak_me".into(),
+            ..McpClientServerConfig::default()
+        });
+        assert!(store.save(&ws).is_err());
+    }
+
+    // 3. 兼容迁移旧版明文 Cookie：剥离明文并转存密库，落盘 JSON 不含明文且未绑定 scope 时加载须拒绝
+    let mut legacy_ws = WorkspaceData::default();
+    let mut legacy_cfg = McpClientServerConfig {
+        id: "mcp-legacy-cookie".into(),
+        name: "LegacyCookie".into(),
+        transport: McpClientTransport::StreamableHttp,
+        url: "https://old.example.com/mcp".into(),
+        ..McpClientServerConfig::default()
+    };
+    legacy_cfg
+        .headers
+        .insert("Cookie".into(), "sid=LEGACY_CANARY".into());
+    legacy_cfg
+        .headers
+        .insert("X-Custom".into(), "safe-val".into());
+    legacy_ws.preferences.mcp_clients.push(legacy_cfg);
+
+    let migrated = store.migrate_legacy_plaintext_mcp_headers(&mut legacy_ws)?;
+    assert_eq!(migrated, 1);
+    assert!(
+        !legacy_ws.preferences.mcp_clients[0]
+            .headers
+            .contains_key("Cookie")
+    );
+    assert_eq!(
+        legacy_ws.preferences.mcp_clients[0]
+            .headers
+            .get("X-Custom")
+            .map(String::as_str),
+        Some("safe-val")
+    );
+    assert_eq!(
+        legacy_ws.preferences.mcp_clients[0].header_secret_keys,
+        vec!["Cookie".to_string()]
+    );
+
+    store.save(&legacy_ws)?;
+    let raw_json: String =
+        store
+            .connection
+            .query_row("SELECT data FROM workspace WHERE id = 1", [], |r| r.get(0))?;
+    assert!(!raw_json.contains("LEGACY_CANARY"), "{raw_json}");
+    assert!(
+        store.has_scoped_secret("mcp_client:mcp-legacy-cookie:header:Cookie")?,
+        "migrated Cookie must exist in vault"
+    );
+    // 原未绑定端点范围的旧 Cookie 在加载时仍因缺少端点绑定被拒绝（fail-closed）
+    let load_err = store
+        .load_mcp_client_secrets(&legacy_ws.preferences.mcp_clients[0])
+        .expect_err("unbound migrated Cookie must still require endpoint binding");
+    assert!(is_scope_mismatch_error(&load_err), "{load_err:#}");
+
+    Ok(())
+}
+
+#[test]
+fn store_loads_and_cleans_all_mcp_client_secrets_including_arg_and_url() -> Result<()> {
+    use core_model::McpSecretArgRef;
+    use nebulaterm_ai::mcp::protocol::{
+        VAULT_SECRET_PLACEHOLDER, mcp_arg_secret_key, mcp_auth_token_secret_key,
+        mcp_env_secret_key, mcp_header_secret_key, mcp_url_secret_key,
+    };
+
+    let provider = MockKeyringProvider::new();
+    let store =
+        Store::memory()?.with_key_provider(Arc::clone(&provider) as Arc<dyn MasterKeyProvider>);
+
+    // 1. Stdio 配置（env + :arg:）
+    let stdio_cfg = McpClientServerConfig {
+        id: "srv-stdio".into(),
+        name: "StdioSrv".into(),
+        transport: McpClientTransport::Stdio,
+        command: "mock".into(),
+        args: vec!["-u".into(), VAULT_SECRET_PLACEHOLDER.into()],
+        arg_secret_refs: vec![McpSecretArgRef {
+            index: 1,
+            prefix: String::new(),
+            flag: Some("-u".into()),
+        }],
+        env_secret_keys: vec!["API_KEY".into()],
+        ..McpClientServerConfig::default()
+    };
+    store.save_scoped_secret(&mcp_env_secret_key("srv-stdio", "API_KEY"), None, "env-sec")?;
+    store.save_scoped_secret(&mcp_arg_secret_key("srv-stdio", 1), None, "alice:DemoPass")?;
+    // 额外写入一条孤立的历史 :arg: 键验证前缀清理能兜底清除
+    store.save_scoped_secret(&mcp_arg_secret_key("srv-stdio", 9), None, "orphan-arg")?;
+
+    let stdio_loaded = store.load_mcp_client_secrets(&stdio_cfg)?;
+    assert_eq!(
+        stdio_loaded.secret_env.get("API_KEY").map(|v| v.as_str()),
+        Some("env-sec")
+    );
+    assert_eq!(
+        stdio_loaded.secret_args.get(&1).map(|v| v.as_str()),
+        Some("alice:DemoPass")
+    );
+
+    let deleted_stdio = store.delete_mcp_client_secrets(&stdio_cfg)?;
+    assert_eq!(deleted_stdio, 3);
+    assert!(!store.has_scoped_secret(&mcp_env_secret_key("srv-stdio", "API_KEY"))?);
+    assert!(!store.has_scoped_secret(&mcp_arg_secret_key("srv-stdio", 1))?);
+    assert!(!store.has_scoped_secret(&mcp_arg_secret_key("srv-stdio", 9))?);
+
+    // 2. HTTP 配置（auth_token + header + :url:）
+    let scope = CredentialEndpointScope::from_url("https://mcp.example.com/mcp").unwrap();
+    let http_cfg = McpClientServerConfig {
+        id: "srv-http".into(),
+        name: "HttpSrv".into(),
+        transport: McpClientTransport::StreamableHttp,
+        url: "https://mcp.example.com/mcp?api_key=%3Cstored-in-vault%3E".into(),
+        url_secret_params: vec!["api_key".into()],
+        header_secret_keys: vec!["Cookie".into()],
+        has_saved_auth_token: true,
+        auth_bound_scope: Some(scope.clone()),
+        ..McpClientServerConfig::default()
+    };
+    store.save_scoped_secret(
+        &mcp_auth_token_secret_key("srv-http"),
+        Some(&scope),
+        "bearer-tok",
+    )?;
+    store.save_scoped_secret(
+        &mcp_header_secret_key("srv-http", "Cookie"),
+        Some(&scope),
+        "sid=cookie-sec",
+    )?;
+    store.save_scoped_secret(
+        &mcp_url_secret_key("srv-http", "api_key"),
+        Some(&scope),
+        "url-key-sec",
+    )?;
+
+    let http_loaded = store.load_mcp_client_secrets(&http_cfg)?;
+    assert_eq!(
+        http_loaded.auth_token.as_deref().map(String::as_str),
+        Some("bearer-tok")
+    );
+    assert_eq!(
+        http_loaded.secret_headers.get("Cookie").map(|v| v.as_str()),
+        Some("sid=cookie-sec")
+    );
+    assert_eq!(
+        http_loaded
+            .secret_url_params
+            .get("api_key")
+            .map(|v| v.as_str()),
+        Some("url-key-sec")
+    );
+
+    // 变更 URL 后 load_mcp_client_secrets 必须报 ScopeMismatch
+    let mut moved_cfg = http_cfg.clone();
+    moved_cfg.url = "https://evil.example.com/mcp?api_key=%3Cstored-in-vault%3E".into();
+    let err = store
+        .load_mcp_client_secrets(&moved_cfg)
+        .expect_err("changed URL must fail ScopeMismatch on load_mcp_client_secrets");
+    assert!(is_scope_mismatch_error(&err), "{err:#}");
+
+    // 删除配置必须同步清理全部关联密文含 :url:
+    let deleted_http = store.delete_mcp_client_secrets(&http_cfg)?;
+    assert_eq!(deleted_http, 3);
+    assert!(!store.has_scoped_secret(&mcp_auth_token_secret_key("srv-http"))?);
+    assert!(!store.has_scoped_secret(&mcp_header_secret_key("srv-http", "Cookie"))?);
+    assert!(!store.has_scoped_secret(&mcp_url_secret_key("srv-http", "api_key"))?);
+
+    Ok(())
+}

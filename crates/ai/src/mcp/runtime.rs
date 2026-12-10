@@ -5,6 +5,8 @@
 //!   严格核验目录权限为 `0700`（`mode & 0o077 == 0`）、文件权限为 `0600`、属主为当前 `geteuid()`
 //!   且非符号链接；任何宽权限、跨属主或符号链接情况均 **fail-closed 直接拒绝**；
 //! - Windows 使用 `%LOCALAPPDATA%\NebulaTerm\run`，拒绝网络共享 UNC 路径与符号链接/重解析点；
+//!   通过 Win32 安全 API 核验属主为当前用户且 DACL 不含非当前用户/非受信任系统主体的读/写允许 ACE，
+//!   并在创建目录与 `mcp-runtime.json` 时显式设置受保护的私有 DACL（阻断不安全继承），无法确认时 fail-closed 拒绝；
 //! - 启动时检测已存在 `mcp-runtime.json` 的 PID 存活状态：若为其他仍存活进程则拒绝抢占覆盖，
 //!   若为已退出进程的崩溃残留则安全清理后以私密权限原子写入；
 //! - 仅校验并允许环回监听地址，`McpRuntimeInfo` 的 `Debug` 输出对 `bridge_token` 严格脱敏。
@@ -406,18 +408,18 @@ fn create_private_dir_recursive(dir: &Path) -> Result<()> {
         Ok(())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        std::fs::create_dir_all(dir).with_context(|| {
-            format!(
-                "Failed creating private runtime directory '{}'",
-                dir.display()
-            )
-        })
+        win_security::create_private_dir_recursive_windows(dir)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        bail!("Unsupported platform for creating private MCP runtime directory")
     }
 }
 
-/// 核验已存在的私有运行目录（非符号链接/重解析点、属主匹配、Unix 权限不宽于 `0700`）。
+/// 核验已存在的私有运行目录（非符号链接/重解析点、属主匹配、Unix 权限不宽于 `0700`、Windows 私有 DACL）。
 pub fn verify_private_runtime_dir(dir: &Path) -> Result<()> {
     reject_unsafe_path_prefix(dir)?;
 
@@ -457,6 +459,16 @@ pub fn verify_private_runtime_dir(dir: &Path) -> Result<()> {
                 mode
             );
         }
+    }
+
+    #[cfg(windows)]
+    {
+        win_security::verify_windows_private_path_acl(dir, true)?;
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        bail!("Unsupported platform for verifying private MCP runtime directory");
     }
 
     Ok(())
@@ -503,6 +515,11 @@ fn handle_existing_runtime_file(file_path: &Path) -> Result<()> {
                 mode
             );
         }
+    }
+
+    #[cfg(windows)]
+    {
+        win_security::verify_windows_private_path_acl(file_path, false)?;
     }
 
     let existing_raw = read_bounded_nofollow(file_path, &meta);
@@ -574,6 +591,11 @@ fn read_and_verify_runtime_file_strict(file_path: &Path) -> Result<McpRuntimeInf
         }
     }
 
+    #[cfg(windows)]
+    {
+        win_security::verify_windows_private_path_acl(file_path, false)?;
+    }
+
     let bytes = read_bounded_nofollow(file_path, &meta)?;
     serde_json::from_slice::<McpRuntimeInfo>(&bytes).with_context(|| {
         format!(
@@ -590,6 +612,12 @@ fn read_bounded_nofollow(file_path: &Path, expected_meta: &std::fs::Metadata) ->
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts
         .open(file_path)
@@ -625,7 +653,13 @@ fn read_bounded_nofollow(file_path: &Path, expected_meta: &std::fs::Metadata) ->
             );
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let _ = expected_meta;
+        win_security::verify_windows_private_handle_acl(file.as_raw_handle(), file_path, false)?;
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = expected_meta;
 
     let mut buf = Vec::new();
@@ -648,19 +682,25 @@ fn write_private_runtime_file(dir: &Path, file_path: &Path, info: &McpRuntimeInf
     let tmp_path = dir.join(format!("{RUNTIME_FILE_NAME}.tmp.{}.{nonce}", info.pid));
 
     let write_res = (|| -> Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file: File = opts.open(&tmp_path).with_context(|| {
-            format!(
-                "Failed creating temporary MCP runtime file '{}'",
-                tmp_path.display()
-            )
-        })?;
+        #[cfg(windows)]
+        let mut file: File = win_security::create_private_file_new_windows(&tmp_path)?;
+
+        #[cfg(not(windows))]
+        let mut file: File = {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            opts.open(&tmp_path).with_context(|| {
+                format!(
+                    "Failed creating temporary MCP runtime file '{}'",
+                    tmp_path.display()
+                )
+            })?
+        };
         file.write_all(&payload)?;
         file.flush()?;
         file.sync_all()?;
@@ -676,6 +716,15 @@ fn write_private_runtime_file(dir: &Path, file_path: &Path, info: &McpRuntimeInf
                     )
                 })?;
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            win_security::verify_windows_private_handle_acl(
+                file.as_raw_handle(),
+                &tmp_path,
+                false,
+            )?;
+        }
         drop(file);
 
         // 防止并发竞态下覆盖后发实例文件：先校验目标仍不存在或由自己刚清理完再原子替换。
@@ -685,6 +734,10 @@ fn write_private_runtime_file(dir: &Path, file_path: &Path, info: &McpRuntimeInf
                 file_path.display()
             )
         })?;
+        #[cfg(windows)]
+        {
+            win_security::verify_windows_private_path_acl(file_path, false)?;
+        }
         Ok(())
     })();
 
@@ -747,6 +800,715 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
 fn current_euid() -> libc::uid_t {
     // SAFETY: `geteuid()` 无副作用且始终返回有效调用线程有效用户 ID。
     unsafe { libc::geteuid() }
+}
+
+#[cfg(windows)]
+mod win_security {
+    use super::is_symlink_or_reparse;
+    use anyhow::{Context, Result, bail};
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::path::Path;
+    use std::ptr::{addr_of, null_mut};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_ALL, GENERIC_EXECUTE,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
+        AclSizeInformation, AddAccessAllowedAceEx, CONTAINER_INHERIT_ACE, CreateWellKnownSid,
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid,
+        GetSecurityDescriptorControl, GetTokenInformation, INHERIT_ONLY_ACE, InitializeAcl,
+        InitializeSecurityDescriptor, IsValidSid, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PRESENT, SE_DACL_PROTECTED,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
+        SetSecurityDescriptorDacl, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
+        WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE,
+        FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DELETE_CHILD, FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_WRITE, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+        GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    };
+    use windows_sys::Win32::System::SystemServices::{
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE,
+        ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE, MAXIMUM_ALLOWED,
+        SECURITY_DESCRIPTOR_REVISION,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+    /// 非当前用户且非受信任系统主体不得被授予的任何读、列举、遍历、写、删或改权权限掩码。
+    const UNTRUSTED_DISALLOWED_MASK: u32 = GENERIC_ALL
+        | GENERIC_READ
+        | GENERIC_WRITE
+        | GENERIC_EXECUTE
+        | FILE_READ_DATA
+        | FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_READ_EA
+        | FILE_WRITE_EA
+        | FILE_EXECUTE
+        | FILE_DELETE_CHILD
+        | FILE_WRITE_ATTRIBUTES
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER
+        | MAXIMUM_ALLOWED;
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: 本守卫独占该 Win32 句柄生命周期。
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalAllocGuard(*mut c_void);
+    impl Drop for LocalAllocGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: 指针由 Win32 LocalAlloc 系列 API 返回，释放一次。
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    /// 4 字节对齐的 SID 拥有缓冲区，确保传给 Win32 `PSID` 时始终满足对齐要求。
+    struct OwnedSid {
+        words: Vec<u32>,
+    }
+
+    impl OwnedSid {
+        fn as_psid(&self) -> PSID {
+            self.words.as_ptr() as PSID
+        }
+
+        fn from_psid(src: PSID) -> Result<Self> {
+            // SAFETY: 先通过 `IsValidSid` 校验后再读取长度并拷贝。
+            if src.is_null() || unsafe { IsValidSid(src) } == 0 {
+                bail!("Invalid Windows SID");
+            }
+            let len = unsafe { GetLengthSid(src) } as usize;
+            if len == 0 || len > 1024 {
+                bail!("Unexpected Windows SID length: {len}");
+            }
+            let mut words = vec![0u32; len.div_ceil(size_of::<u32>())];
+            // SAFETY: 目标缓冲区按 4 字节对齐且字节容量 >= `len`。
+            unsafe {
+                std::ptr::copy_nonoverlapping(src as *const u8, words.as_mut_ptr() as *mut u8, len);
+            }
+            Ok(Self { words })
+        }
+
+        fn well_known(kind: WELL_KNOWN_SID_TYPE) -> Result<Self> {
+            let mut size = 68u32;
+            let mut words = vec![0u32; (size as usize).div_ceil(size_of::<u32>())];
+            // SAFETY: 提供足够容量缓冲区由系统填入标准内置 SID。
+            let ok = unsafe {
+                CreateWellKnownSid(kind, null_mut(), words.as_mut_ptr() as PSID, &mut size)
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("CreateWellKnownSid({kind}) failed"));
+            }
+            if unsafe { IsValidSid(words.as_ptr() as PSID) } == 0 {
+                bail!("CreateWellKnownSid({kind}) produced invalid SID");
+            }
+            Ok(Self { words })
+        }
+
+        fn byte_len(&self) -> usize {
+            // SAFETY: `self` 构造时已校验 `IsValidSid`。
+            unsafe { GetLengthSid(self.as_psid()) as usize }
+        }
+    }
+
+    struct CurrentProcessIdentity {
+        user: OwnedSid,
+        owner: OwnedSid,
+    }
+
+    fn current_process_identity() -> Result<CurrentProcessIdentity> {
+        let mut token: HANDLE = null_mut();
+        // SAFETY: 打开当前进程访问令牌仅用于只读查询用户与默认属主 SID。
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("OpenProcessToken failed while verifying Windows runtime ACL");
+        }
+        let _token_guard = HandleGuard(token);
+
+        let user_buf = query_token_info(token, TokenUser)?;
+        if user_buf.len() * size_of::<u64>() < size_of::<TOKEN_USER>() {
+            bail!("TokenUser buffer too small");
+        }
+        // SAFETY: `user_buf` 仍持有 `GetTokenInformation` 写入的原始堆缓冲区（8 字节对齐），内部自引用 SID 指针有效。
+        let user_sid = unsafe { (*(user_buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+        let user = OwnedSid::from_psid(user_sid)?;
+
+        let owner_buf = query_token_info(token, TokenOwner)?;
+        if owner_buf.len() * size_of::<u64>() < size_of::<TOKEN_OWNER>() {
+            bail!("TokenOwner buffer too small");
+        }
+        // SAFETY: `owner_buf` 仍持有 `GetTokenInformation` 写入的原始堆缓冲区（8 字节对齐），内部自引用 SID 指针有效。
+        let owner_sid = unsafe { (*(owner_buf.as_ptr() as *const TOKEN_OWNER)).Owner };
+        let owner = OwnedSid::from_psid(owner_sid)?;
+
+        Ok(CurrentProcessIdentity { user, owner })
+    }
+
+    fn query_token_info(token: HANDLE, info_class: i32) -> Result<Vec<u64>> {
+        let mut needed = 0u32;
+        // SAFETY: 首次传空缓冲区仅查询所需字节数。
+        let _ = unsafe { GetTokenInformation(token, info_class, null_mut(), 0, &mut needed) };
+        if needed == 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("GetTokenInformation({info_class}) size query failed"));
+        }
+        // 直接返回 8 字节对齐的原始堆缓冲区，绝不二次拷贝，保证 `TOKEN_USER`/`TOKEN_OWNER` 内部 SID 指针不悬空。
+        let mut words = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
+        let mut returned = 0u32;
+        // SAFETY: `words` 缓冲区容量 >= `needed` 且 8 字节对齐。
+        if unsafe {
+            GetTokenInformation(
+                token,
+                info_class,
+                words.as_mut_ptr() as *mut c_void,
+                needed,
+                &mut returned,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("GetTokenInformation({info_class}) failed"));
+        }
+        if returned == 0 {
+            bail!("GetTokenInformation({info_class}) returned 0 bytes");
+        }
+        Ok(words)
+    }
+
+    struct PrivateSecurityDescriptor {
+        _acl_buf: Vec<u32>,
+        sd: SECURITY_DESCRIPTOR,
+    }
+
+    impl PrivateSecurityDescriptor {
+        fn build(for_dir: bool) -> Result<Self> {
+            let identity = current_process_identity()?;
+            let system_sid = OwnedSid::well_known(WinLocalSystemSid)?;
+            let admins_sid = OwnedSid::well_known(WinBuiltinAdministratorsSid)?;
+
+            let mut sids: Vec<OwnedSid> = Vec::with_capacity(3);
+            sids.push(identity.user);
+            if unsafe { EqualSid(sids[0].as_psid(), system_sid.as_psid()) } == 0 {
+                sids.push(system_sid);
+            }
+            if sids
+                .iter()
+                .all(|existing| unsafe { EqualSid(existing.as_psid(), admins_sid.as_psid()) } == 0)
+            {
+                sids.push(admins_sid);
+            }
+
+            let mut acl_bytes = size_of::<ACL>();
+            for sid in &sids {
+                acl_bytes += size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + sid.byte_len();
+            }
+            // 按 DWORD 对齐上取整。
+            let acl_words = acl_bytes.div_ceil(size_of::<u32>());
+            let aligned_acl_bytes =
+                u32::try_from(acl_words * size_of::<u32>()).context("Private ACL size overflow")?;
+            let mut acl_buf = vec![0u32; acl_words];
+            let acl_ptr = acl_buf.as_mut_ptr() as *mut ACL;
+
+            // SAFETY: `acl_buf` 按 4 字节对齐且字节长度等于 `aligned_acl_bytes`。
+            if unsafe { InitializeAcl(acl_ptr, aligned_acl_bytes, ACL_REVISION) } == 0 {
+                return Err(std::io::Error::last_os_error()).context("InitializeAcl failed");
+            }
+
+            let ace_flags = if for_dir {
+                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+            } else {
+                0
+            };
+            for sid in &sids {
+                // SAFETY: `acl_ptr` 已初始化且有足够空间写入全部 ACE。
+                if unsafe {
+                    AddAccessAllowedAceEx(
+                        acl_ptr,
+                        ACL_REVISION,
+                        ace_flags,
+                        FILE_ALL_ACCESS,
+                        sid.as_psid(),
+                    )
+                } == 0
+                {
+                    return Err(std::io::Error::last_os_error())
+                        .context("AddAccessAllowedAceEx failed");
+                }
+            }
+
+            let mut sd: SECURITY_DESCRIPTOR = unsafe { zeroed() };
+            // SAFETY: 初始化栈/结构体中的 `SECURITY_DESCRIPTOR`。
+            if unsafe {
+                InitializeSecurityDescriptor(
+                    &mut sd as *mut SECURITY_DESCRIPTOR as *mut c_void,
+                    SECURITY_DESCRIPTOR_REVISION,
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error())
+                    .context("InitializeSecurityDescriptor failed");
+            }
+            // SAFETY: `acl_ptr` 由 `self._acl_buf` 拥有且生命周期不短于 `sd`。
+            if unsafe {
+                SetSecurityDescriptorDacl(
+                    &mut sd as *mut SECURITY_DESCRIPTOR as *mut c_void,
+                    1,
+                    acl_ptr,
+                    0,
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error())
+                    .context("SetSecurityDescriptorDacl failed");
+            }
+            // 显式置位 `SE_DACL_PROTECTED`，阻断父目录的宽权限继承。
+            if unsafe {
+                SetSecurityDescriptorControl(
+                    &mut sd as *mut SECURITY_DESCRIPTOR as *mut c_void,
+                    SE_DACL_PROTECTED,
+                    SE_DACL_PROTECTED,
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error())
+                    .context("SetSecurityDescriptorControl(SE_DACL_PROTECTED) failed");
+            }
+
+            Ok(Self {
+                _acl_buf: acl_buf,
+                sd,
+            })
+        }
+
+        fn security_attributes(&mut self) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: &mut self.sd as *mut SECURITY_DESCRIPTOR as *mut c_void,
+                bInheritHandle: 0,
+            }
+        }
+
+        fn acl_ptr(&self) -> *const ACL {
+            self._acl_buf.as_ptr() as *const ACL
+        }
+    }
+
+    fn to_wide_null(path: &Path) -> Vec<u16> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        wide
+    }
+
+    fn format_sid_for_diag(sid: PSID) -> String {
+        let mut raw_str = null_mut();
+        // SAFETY: `sid` 已通过 `IsValidSid` 校验，成功时由 `LocalAllocGuard` 释放。
+        if unsafe { ConvertSidToStringSidW(sid, &mut raw_str) } == 0 || raw_str.is_null() {
+            return "<unknown-sid>".to_string();
+        }
+        let _guard = LocalAllocGuard(raw_str as *mut c_void);
+        let mut len = 0usize;
+        // SAFETY: `ConvertSidToStringSidW` 返回以 NUL 结尾的 UTF-16 字符串。
+        unsafe {
+            while *raw_str.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(raw_str, len))
+        }
+    }
+
+    pub(super) fn create_private_dir_recursive_windows(dir: &Path) -> Result<()> {
+        let mut missing = Vec::new();
+        let mut cursor = Some(dir);
+        while let Some(cur) = cursor {
+            match std::fs::symlink_metadata(cur) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) {
+                        bail!(
+                            "Refusing to traverse symbolic link or reparse point ancestor '{}' while creating runtime directory",
+                            cur.display()
+                        );
+                    }
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    missing.push(cur.to_path_buf());
+                    cursor = cur.parent();
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("Failed inspecting ancestor directory '{}'", cur.display())
+                    });
+                }
+            }
+        }
+
+        let mut private_sd = PrivateSecurityDescriptor::build(true)?;
+        let sa = private_sd.security_attributes();
+
+        for to_create in missing.into_iter().rev() {
+            let wide = to_wide_null(&to_create);
+            // SAFETY: 传入以 NUL 结尾的 UTF-16 路径与持有有效私有 DACL 的 `SECURITY_ATTRIBUTES`。
+            let ok = unsafe { CreateDirectoryW(wide.as_ptr(), &sa) };
+            if ok != 0 {
+                // 再次通过句柄显式强制 `PROTECTED_DACL_SECURITY_INFORMATION`，确保无任何父级继承残留。
+                enforce_protected_dacl_on_dir(&to_create, private_sd.acl_ptr())?;
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Failed creating private runtime directory '{}'",
+                            to_create.display()
+                        )
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn enforce_protected_dacl_on_dir(dir: &Path, acl_ptr: *const ACL) -> Result<()> {
+        let wide = to_wide_null(dir);
+        // SAFETY: 以 `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` 打开新建目录句柄施加受保护 DACL。
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "Failed opening newly created directory '{}' to enforce protected DACL",
+                    dir.display()
+                )
+            });
+        }
+        let _guard = HandleGuard(handle);
+
+        let mut file_info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        if unsafe { GetFileInformationByHandle(handle, &mut file_info) } == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("GetFileInformationByHandle failed after directory creation");
+        }
+        if (file_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            bail!(
+                "Directory '{}' became a reparse point during creation",
+                dir.display()
+            );
+        }
+
+        let status = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                acl_ptr,
+                null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            bail!(
+                "SetSecurityInfo failed enforcing protected DACL on '{}' (win32 error {status})",
+                dir.display()
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn create_private_file_new_windows(path: &Path) -> Result<File> {
+        let mut private_sd = PrivateSecurityDescriptor::build(false)?;
+        let sa = private_sd.security_attributes();
+        let wide = to_wide_null(path);
+        // SAFETY: `CREATE_NEW` + `FILE_FLAG_OPEN_REPARSE_POINT` + 受保护私有 DACL 原子创建凭据文件，独占不共享。
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_WRITE | READ_CONTROL | WRITE_DAC | DELETE,
+                0,
+                &sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "Failed creating private temporary MCP runtime file '{}'",
+                    path.display()
+                )
+            });
+        }
+        // 显式置位受保护 DACL，防止父目录继承策略绕过 `SECURITY_ATTRIBUTES`。
+        let status = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                private_sd.acl_ptr(),
+                null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            unsafe {
+                CloseHandle(handle);
+            }
+            bail!(
+                "SetSecurityInfo failed enforcing protected DACL on '{}' (win32 error {status})",
+                path.display()
+            );
+        }
+        // SAFETY: `handle` 为刚创建且有效的独占文件句柄，所有权移交给 `std::fs::File`。
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    pub(super) fn verify_windows_private_path_acl(path: &Path, expect_dir: bool) -> Result<()> {
+        let wide = to_wide_null(path);
+        let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+        if expect_dir {
+            flags |= FILE_FLAG_BACKUP_SEMANTICS;
+        }
+        // SAFETY: 仅请求 `READ_CONTROL` 读取属主与 DACL，且使用 `FILE_FLAG_OPEN_REPARSE_POINT` 禁止跟随重解析点。
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null_mut(),
+                OPEN_EXISTING,
+                flags,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "Failed opening '{}' to verify Windows owner and DACL (fail-closed)",
+                    path.display()
+                )
+            });
+        }
+        let _guard = HandleGuard(handle);
+        verify_windows_private_handle_acl(handle, path, expect_dir)
+    }
+
+    pub(super) fn verify_windows_private_handle_acl(
+        handle: HANDLE,
+        path: &Path,
+        expect_dir: bool,
+    ) -> Result<()> {
+        let mut file_info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        // SAFETY: `handle` 有效，`file_info` 为栈上有效结构体。
+        if unsafe { GetFileInformationByHandle(handle, &mut file_info) } == 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "Failed reading handle attributes for '{}' (fail-closed)",
+                    path.display()
+                )
+            });
+        }
+        if (file_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            bail!(
+                "MCP runtime path '{}' must not be a symbolic link or reparse point",
+                path.display()
+            );
+        }
+        let is_dir = (file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if expect_dir && !is_dir {
+            bail!("MCP runtime path '{}' is not a directory", path.display());
+        }
+        if !expect_dir && is_dir {
+            bail!(
+                "MCP runtime path '{}' is not a regular file",
+                path.display()
+            );
+        }
+
+        let identity = current_process_identity()?;
+        let system_sid = OwnedSid::well_known(WinLocalSystemSid)?;
+        let admins_sid = OwnedSid::well_known(WinBuiltinAdministratorsSid)?;
+        let creator_owner_sid = OwnedSid::well_known(WinCreatorOwnerSid)?;
+
+        let mut owner_sid: PSID = null_mut();
+        let mut dacl: *mut ACL = null_mut();
+        let mut sd: *mut c_void = null_mut();
+        // SAFETY: 基于已打开句柄查询属主与 DACL，避免路径 TOCTOU 竞态。
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner_sid,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if status != ERROR_SUCCESS || sd.is_null() {
+            bail!(
+                "Failed querying Windows security descriptor for '{}' (win32 error {status}); failing closed",
+                path.display()
+            );
+        }
+        let _sd_guard = LocalAllocGuard(sd);
+
+        // 1. 严格核验属主 SID：必须匹配当前用户（或提权管理员令牌默认属主，仅当进程令牌本身以管理员为默认属主时）。
+        if owner_sid.is_null() || unsafe { IsValidSid(owner_sid) } == 0 {
+            bail!(
+                "MCP runtime path '{}' has missing or invalid Windows owner SID",
+                path.display()
+            );
+        }
+        let owner_matches_user = unsafe { EqualSid(owner_sid, identity.user.as_psid()) } != 0;
+        let owner_matches_elevated_token_owner =
+            unsafe { EqualSid(identity.owner.as_psid(), admins_sid.as_psid()) } != 0
+                && unsafe { EqualSid(owner_sid, identity.owner.as_psid()) } != 0;
+        if !owner_matches_user && !owner_matches_elevated_token_owner {
+            bail!(
+                "MCP runtime path '{}' is owned by untrusted Windows SID '{}' instead of current user '{}'",
+                path.display(),
+                format_sid_for_diag(owner_sid),
+                format_sid_for_diag(identity.user.as_psid())
+            );
+        }
+
+        // 2. 核验存在非空 DACL（缺失 DACL 或 NULL DACL 等同于向 Everyone 开放全部权限，必须拒绝）。
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } == 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "GetSecurityDescriptorControl failed for '{}' (fail-closed)",
+                    path.display()
+                )
+            });
+        }
+        if (control & SE_DACL_PRESENT) == 0 || dacl.is_null() {
+            bail!(
+                "MCP runtime path '{}' has missing or NULL Windows DACL (world-accessible)",
+                path.display()
+            );
+        }
+
+        // 3. 逐条审计 DACL 中的 ACE：禁止向任何非当前用户且非受信任系统主体授予读/写/修改权限，未知类型一律 fail-closed。
+        let mut acl_info: ACL_SIZE_INFORMATION = unsafe { zeroed() };
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                &mut acl_info as *mut ACL_SIZE_INFORMATION as *mut c_void,
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "GetAclInformation failed for '{}' (fail-closed)",
+                    path.display()
+                )
+            });
+        }
+
+        for idx in 0..acl_info.AceCount {
+            let mut ace_ptr: *mut c_void = null_mut();
+            if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                bail!(
+                    "GetAce({idx}) failed for '{}' (fail-closed)",
+                    path.display()
+                );
+            }
+            // SAFETY: `GetAce` 返回指向当前 ACE 的有效指针，首字段为 `ACE_HEADER`。
+            let header = unsafe { std::ptr::read_unaligned(ace_ptr as *const ACE_HEADER) };
+            let ace_type = u32::from(header.AceType);
+            match ace_type {
+                ACCESS_DENIED_ACE_TYPE
+                | ACCESS_DENIED_OBJECT_ACE_TYPE
+                | ACCESS_DENIED_CALLBACK_ACE_TYPE
+                | ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => continue,
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    if usize::from(header.AceSize) < size_of::<ACCESS_ALLOWED_ACE>() {
+                        bail!(
+                            "Malformed ACCESS_ALLOWED_ACE at index {idx} on '{}' (fail-closed)",
+                            path.display()
+                        );
+                    }
+                    // SAFETY: `ace_type == ACCESS_ALLOWED_ACE_TYPE` 且长度 >= `ACCESS_ALLOWED_ACE`。
+                    let ace = ace_ptr as *const ACCESS_ALLOWED_ACE;
+                    let mask = unsafe { std::ptr::read_unaligned(addr_of!((*ace).Mask)) };
+                    let sid = unsafe { addr_of!((*ace).SidStart) as PSID };
+                    if unsafe { IsValidSid(sid) } == 0 {
+                        bail!(
+                            "Invalid SID in ACCESS_ALLOWED_ACE at index {idx} on '{}' (fail-closed)",
+                            path.display()
+                        );
+                    }
+
+                    let is_trusted_principal = unsafe {
+                        EqualSid(sid, identity.user.as_psid()) != 0
+                            || EqualSid(sid, system_sid.as_psid()) != 0
+                            || EqualSid(sid, admins_sid.as_psid()) != 0
+                            || ((u32::from(header.AceFlags) & INHERIT_ONLY_ACE) != 0
+                                && EqualSid(sid, creator_owner_sid.as_psid()) != 0)
+                    };
+                    if !is_trusted_principal && (mask & UNTRUSTED_DISALLOWED_MASK) != 0 {
+                        bail!(
+                            "MCP runtime path '{}' has insecure Windows ACL: untrusted principal '{}' is granted access mask 0x{mask:08x}",
+                            path.display(),
+                            format_sid_for_diag(sid)
+                        );
+                    }
+                }
+                other => {
+                    bail!(
+                        "MCP runtime path '{}' contains unsupported/unverifiable Windows ACE type {other} (fail-closed)",
+                        path.display()
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 pub(crate) fn generate_random_hex(num_bytes: usize) -> Result<String> {
@@ -1066,5 +1828,76 @@ mod tests {
             assert!(err.to_string().contains("reparse point"), "{err}");
             assert!(read_verified_runtime_file(&junction_dir).is_err());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review_acl_empty_dir_and_windows_private_dacl_enforcement() {
+        let root = TempDirGuard(unique_temp_dir("win-acl"));
+        let data_dir = root.0.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // 1) 反转 review_acl_empty_dir：对空目录授予 Everyone RX，verify_private_runtime_dir 与 acquire_runtime_file 均必须拒绝
+        let wide_dir = root.0.join("everyone-read-dir");
+        create_private_dir_recursive(&wide_dir).unwrap();
+        assert!(verify_private_runtime_dir(&wide_dir).is_ok());
+
+        let grant = Command::new("icacls.exe")
+            .arg(&wide_dir)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)RX"])
+            .output()
+            .expect("invoke icacls /grant Everyone");
+        assert!(
+            grant.status.success(),
+            "icacls failed: {}",
+            String::from_utf8_lossy(&grant.stderr)
+        );
+        let dir_err = verify_private_runtime_dir(&wide_dir)
+            .expect_err("directory granting Everyone RX must be rejected on Windows");
+        assert!(dir_err.to_string().contains("S-1-1-0"), "{dir_err}");
+        assert!(
+            acquire_runtime_file(&wide_dir, "http://127.0.0.1:38420/mcp", &data_dir).is_err(),
+            "acquire_runtime_file must refuse to write into Everyone-readable directory"
+        );
+        assert!(!wide_dir.join(RUNTIME_FILE_NAME).exists());
+
+        // 2) 对目录授予 Authenticated Users (S-1-5-11) 或 Builtin Users (S-1-5-32-545) 读权限同样必须拒绝
+        for sid in ["*S-1-5-11", "*S-1-5-32-545"] {
+            let other_dir = root
+                .0
+                .join(format!("shared-{}", sid.trim_start_matches('*')));
+            create_private_dir_recursive(&other_dir).unwrap();
+            let status = Command::new("icacls.exe")
+                .arg(&other_dir)
+                .args(["/grant", &format!("{sid}:(OI)(CI)R")])
+                .output()
+                .expect("invoke icacls /grant");
+            assert!(status.status.success());
+            assert!(
+                verify_private_runtime_dir(&other_dir).is_err(),
+                "principal {sid} read ACE must be rejected"
+            );
+        }
+
+        // 3) 即使父目录包含 Everyone (OI)(CI)RX，在其下新建私有运行目录与运行文件时必须阻断继承并保持私有 DACL
+        let nested_private = wide_dir.join("isolated-private-run");
+        let (info, _lease) =
+            acquire_runtime_file(&nested_private, "http://127.0.0.1:38425/mcp", &data_dir).expect(
+                "newly created runtime dir under wide parent must enforce protected private DACL",
+            );
+        assert!(verify_private_runtime_dir(&nested_private).is_ok());
+        assert_eq!(read_verified_runtime_file(&nested_private).unwrap(), info);
+
+        // 4) 若运行态文件被放宽为 Everyone 可读，read_verified_runtime_file 必须 fail-closed 拒绝读取
+        let runtime_file = nested_private.join(RUNTIME_FILE_NAME);
+        let grant_file = Command::new("icacls.exe")
+            .arg(&runtime_file)
+            .args(["/grant", "*S-1-1-0:R"])
+            .output()
+            .expect("invoke icacls on runtime file");
+        assert!(grant_file.status.success());
+        let file_err = read_verified_runtime_file(&nested_private)
+            .expect_err("Everyone-readable mcp-runtime.json must fail closed");
+        assert!(file_err.to_string().contains("S-1-1-0"), "{file_err}");
     }
 }

@@ -18,6 +18,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum HostProtocol {
     #[default]
@@ -808,6 +812,21 @@ pub struct ApprovedExternalToolGrant {
     pub granted_at: String,
 }
 
+/// Stdio MCP 命令行参数中已转存至凭据库的敏感位置引用（仅保存结构化索引与非敏感前缀，绝不含密文或明文凭据）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct McpSecretArgRef {
+    /// 参数在 `args` 中的下标（对应凭据键 `mcp_client:{id}:arg:{index}`）。
+    pub index: usize,
+    /// 若凭据紧跟在同一参数前缀之后（如 `--token=`、`-u`、`-u=`、`-H`），记录该非敏感前缀；
+    /// 整段参数即为凭据值时为空字符串。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    /// 可选关联选项名（如 `--token`、`-u`、`-H`，用于展示与审计，非敏感）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct McpClientServerConfig {
@@ -818,19 +837,67 @@ pub struct McpClientServerConfig {
     /// Stdio 字段（首次启动/变更后须独立启动确认，记录已确认指纹）。
     pub command: String,
     pub args: Vec<String>,
+    /// Stdio 命令行参数中的敏感凭据位置引用（对应 `mcp_client:{id}:arg:{index}`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arg_secret_refs: Vec<McpSecretArgRef>,
     pub cwd: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
     pub env_secret_keys: Vec<String>,
     pub launch_confirmed_fingerprint: Option<String>,
     /// Streamable HTTP 字段。
     pub url: String,
+    /// Streamable HTTP URL 敏感查询字段名（或 `"userinfo"`）清单（对应 `mcp_client:{id}:url:{param}`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub url_secret_params: Vec<String>,
     pub headers: BTreeMap<String, String>,
     pub header_secret_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_saved_auth_token: bool,
     pub auth_bound_scope: Option<CredentialEndpointScope>,
+    /// 连接配置版本号（每次保存 URL/参数/请求头/令牌或轮换凭据时递增，与工具授权指纹分离）。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub config_version: u64,
     /// 显式逐工具授权清单（默认为空 = 所有工具每次均人工确认）。
     pub approved_tools: Vec<ApprovedExternalToolGrant>,
+}
+
+/// 命令辅助在线外发的独立授权快照（按用途、接收端、模型与已批准终端上下文行数独立记录；范围扩大时必须重新确认）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommandAssistEgressGrant {
+    pub endpoint_scope: CredentialEndpointScope,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub include_terminal_context: bool,
+    #[serde(default)]
+    pub max_terminal_context_lines: usize,
+}
+
+impl CommandAssistEgressGrant {
+    /// 判断当前请求（接收端、模型、是否附带终端上下文及行数）是否严格落在已批准授权范围内。
+    pub fn covers(
+        &self,
+        endpoint_scope: &CredentialEndpointScope,
+        model: &str,
+        include_terminal_context: bool,
+        terminal_context_lines: usize,
+    ) -> bool {
+        if !self.endpoint_scope.matches(endpoint_scope) {
+            return false;
+        }
+        let granted_model = self.model.trim();
+        let target_model = model.trim();
+        if granted_model.is_empty() || granted_model != target_model {
+            return false;
+        }
+        if include_terminal_context {
+            self.include_terminal_context
+                && self.max_terminal_context_lines > 0
+                && terminal_context_lines <= self.max_terminal_context_lines
+        } else {
+            true
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -846,8 +913,14 @@ pub struct CommandAssistSettings {
     pub nl_include_terminal_context: bool,
     pub nl_terminal_context_lines: usize,
     pub max_history_entries: usize,
-    /// 已确认的命令辅助在线外发端点快照（变更 LLM Base URL/Model 后自动失效需重新确认）。
+    /// 历史兼容字段：旧版命令辅助在线外发端点快照（保留以兼容旧配置反序列化）。
     pub online_egress_confirmed_scope: Option<CredentialEndpointScope>,
+    /// 在线描述转命令独立外发授权快照（绑定端点、模型、是否附带终端上下文及已批准最大行数）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nl_egress_grant: Option<CommandAssistEgressGrant>,
+    /// LLM 前缀预测独立外发授权快照（绑定端点与模型，与描述转命令严格隔离）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_egress_grant: Option<CommandAssistEgressGrant>,
 }
 
 impl Default for CommandAssistSettings {
@@ -864,11 +937,20 @@ impl Default for CommandAssistSettings {
             nl_terminal_context_lines: 20,
             max_history_entries: 2000,
             online_egress_confirmed_scope: None,
+            nl_egress_grant: None,
+            prefix_egress_grant: None,
         }
     }
 }
 
 impl CommandAssistSettings {
+    /// 同时清空历史与分用途的命令辅助在线外发授权快照。
+    pub fn clear_egress_grants(&mut self) {
+        self.online_egress_confirmed_scope = None;
+        self.nl_egress_grant = None;
+        self.prefix_egress_grant = None;
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         if !(250..=2000).contains(&self.llm_prediction_debounce_ms) {
             return Err(ValidationError(
@@ -1391,6 +1473,9 @@ mod tests {
         assert!(!imported_mcp_client.has_saved_auth_token);
         assert_eq!(imported_mcp_client.auth_bound_scope, None);
         assert_eq!(imported_mcp_client.launch_confirmed_fingerprint, None);
+        assert!(imported_mcp_client.arg_secret_refs.is_empty());
+        assert!(imported_mcp_client.url_secret_params.is_empty());
+        assert_eq!(imported_mcp_client.config_version, 0);
         assert!(imported_mcp_client.approved_tools.is_empty());
 
         let assist = &prefs.command_assist;
@@ -1405,7 +1490,57 @@ mod tests {
         assert_eq!(assist.nl_terminal_context_lines, 20);
         assert_eq!(assist.max_history_entries, 2000);
         assert_eq!(assist.online_egress_confirmed_scope, None);
+        assert_eq!(assist.nl_egress_grant, None);
+        assert_eq!(assist.prefix_egress_grant, None);
         assert!(assist.validate().is_ok());
+    }
+
+    #[test]
+    fn command_assist_egress_grant_enforces_scope_model_and_context_bounds() {
+        let scope_a = CredentialEndpointScope::from_url("https://api.openai.com/v1").unwrap();
+        let scope_b = CredentialEndpointScope::from_url("https://api.other.com/v1").unwrap();
+
+        let no_ctx = CommandAssistEgressGrant {
+            endpoint_scope: scope_a.clone(),
+            model: "gpt-4o-mini".into(),
+            include_terminal_context: false,
+            max_terminal_context_lines: 0,
+        };
+        assert!(no_ctx.covers(&scope_a, "gpt-4o-mini", false, 0));
+        assert!(!no_ctx.covers(&scope_a, "gpt-4o-mini", true, 10));
+        assert!(!no_ctx.covers(&scope_b, "gpt-4o-mini", false, 0));
+        assert!(!no_ctx.covers(&scope_a, "gpt-4.1", false, 0));
+
+        let with_ctx = CommandAssistEgressGrant {
+            endpoint_scope: scope_a.clone(),
+            model: "gpt-4o-mini".into(),
+            include_terminal_context: true,
+            max_terminal_context_lines: 20,
+        };
+        assert!(with_ctx.covers(&scope_a, "gpt-4o-mini", false, 0));
+        assert!(with_ctx.covers(&scope_a, "gpt-4o-mini", true, 20));
+        assert!(with_ctx.covers(&scope_a, "gpt-4o-mini", true, 10));
+        assert!(!with_ctx.covers(&scope_a, "gpt-4o-mini", true, 21));
+
+        let empty_model = CommandAssistEgressGrant {
+            endpoint_scope: scope_a.clone(),
+            model: "  ".into(),
+            include_terminal_context: true,
+            max_terminal_context_lines: 20,
+        };
+        assert!(!empty_model.covers(&scope_a, "", false, 0));
+        assert!(!empty_model.covers(&scope_a, "gpt-4o-mini", false, 0));
+
+        let mut settings = CommandAssistSettings {
+            online_egress_confirmed_scope: Some(scope_a.clone()),
+            nl_egress_grant: Some(with_ctx),
+            prefix_egress_grant: Some(no_ctx),
+            ..CommandAssistSettings::default()
+        };
+        settings.clear_egress_grants();
+        assert_eq!(settings.online_egress_confirmed_scope, None);
+        assert_eq!(settings.nl_egress_grant, None);
+        assert_eq!(settings.prefix_egress_grant, None);
     }
 
     #[test]

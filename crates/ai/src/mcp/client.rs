@@ -17,7 +17,10 @@ use crate::mcp::protocol::{
     HEADER_MCP_SESSION_ID, ImplementationInfo, IncomingJsonRpc, InitializeParams, InitializeResult,
     JsonRpcId, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, ListToolsResult,
     MCP_PROTOCOL_VERSION, McpCallToolResult, McpToolDefinition, canonical_json_sha256,
-    compute_http_target_fingerprint, compute_stdio_target_fingerprint, parse_json_rpc_message,
+    compute_http_connection_fingerprint, compute_http_target_fingerprint,
+    compute_stdio_connection_fingerprint, compute_stdio_target_fingerprint,
+    is_sensitive_header_entry, parse_json_rpc_message, resolve_http_url_with_secrets,
+    resolve_stdio_args_with_secrets, url_has_plaintext_sensitive_material,
 };
 use crate::redact_context;
 use anyhow::{Context, Result, anyhow, bail};
@@ -28,7 +31,7 @@ use core_model::{
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use proc_tree::TreeChild;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{ChildStdin, Stdio};
@@ -42,6 +45,82 @@ const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STDERR_DIAG_BYTES: usize = 16 * 1024;
 const MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// 外部 MCP `tools/list` 分页最大页数硬上限（防止恶意服务端无限翻页）。
+pub const MAX_TOOL_LIST_PAGES: usize = 32;
+/// 外部 MCP `tools/list` 单次发现最大工具总数硬上限。
+pub const MAX_DISCOVERED_TOOLS: usize = 1024;
+
+fn effective_timeout(default_timeout: Duration, deadline: Option<Instant>) -> Result<Duration> {
+    let Some(dl) = deadline else {
+        return Ok(default_timeout);
+    };
+    let Some(remaining) = dl.checked_duration_since(Instant::now()) else {
+        bail!("MCP request exceeded deadline");
+    };
+    if remaining.is_zero() {
+        bail!("MCP request exceeded deadline");
+    }
+    Ok(default_timeout.min(remaining))
+}
+
+/// `StdioMcpClient` 与 `StreamableHttpMcpClient` 共用的 `tools/list` 分页发现逻辑：
+/// - 使用 `HashSet` 检测重复游标，立即中断死循环；
+/// - 限制最大页数（[`MAX_TOOL_LIST_PAGES`]）与最大工具总数（[`MAX_DISCOVERED_TOOLS`]）；
+/// - 尊重取消令牌与绝对截止时间 `deadline: Option<Instant>`。
+fn paginate_tools_list<F>(
+    cancel: &AtomicBool,
+    deadline: Option<Instant>,
+    mut fetch_page: F,
+) -> Result<Vec<McpToolDefinition>>
+where
+    F: FnMut(Option<&str>, Option<Instant>) -> Result<serde_json::Value>,
+{
+    let mut all_tools = Vec::new();
+    let mut seen_cursors: HashSet<String> = HashSet::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            bail!("MCP tools/list cancelled");
+        }
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            bail!("MCP tools/list exceeded deadline");
+        }
+        pages += 1;
+        let raw = fetch_page(cursor.as_deref(), deadline)?;
+        let page: ListToolsResult =
+            serde_json::from_value(raw).context("Invalid MCP tools/list response")?;
+
+        if all_tools.len().saturating_add(page.tools.len()) > MAX_DISCOVERED_TOOLS {
+            bail!(
+                "External MCP server exceeded maximum tool count limit ({MAX_DISCOVERED_TOOLS} tools)"
+            );
+        }
+        all_tools.extend(page.tools);
+
+        match page.next_cursor {
+            Some(next) if !next.is_empty() => {
+                if !seen_cursors.insert(next.clone()) {
+                    bail!(
+                        "External MCP server returned duplicate tools/list pagination cursor '{next}'"
+                    );
+                }
+                if pages >= MAX_TOOL_LIST_PAGES {
+                    bail!(
+                        "External MCP server exceeded maximum tools/list pagination limit ({MAX_TOOL_LIST_PAGES} pages)"
+                    );
+                }
+                cursor = Some(next);
+            }
+            _ => break,
+        }
+    }
+
+    Ok(all_tools)
+}
 
 /// 禁止外部 MCP Server 显式 `env` / `env_secret_keys` 注入或恢复的受限环境变量清单。
 ///
@@ -493,6 +572,7 @@ pub struct StdioMcpClient {
     next_id: i64,
     server_info: InitializeResult,
     target_fingerprint: String,
+    connection_fingerprint: String,
     rpc_timeout: Duration,
 }
 
@@ -503,9 +583,21 @@ impl StdioMcpClient {
         secret_env: &BTreeMap<String, Zeroizing<String>>,
         cancel: &AtomicBool,
     ) -> Result<Self> {
+        Self::connect_with_secrets(config, secret_env, &BTreeMap::new(), cancel, None)
+    }
+
+    /// 验证启动确认、环境变量与 `:arg:` 凭据引用，并在统一绝对 `deadline` 约束下拉起受控子进程完成握手。
+    pub fn connect_with_secrets(
+        config: &McpClientServerConfig,
+        secret_env: &BTreeMap<String, Zeroizing<String>>,
+        secret_args: &BTreeMap<usize, Zeroizing<String>>,
+        cancel: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> Result<Self> {
         if cancel.load(Ordering::Acquire) {
             bail!("MCP stdio connect cancelled");
         }
+        let _ = effective_timeout(DEFAULT_RPC_TIMEOUT, deadline)?;
         let preview = verify_stdio_launch_confirmed(config)?;
 
         for (k, v) in secret_env {
@@ -518,8 +610,16 @@ impl StdioMcpClient {
             }
         }
 
+        let resolved_args = resolve_stdio_args_with_secrets(config, secret_args)?;
+        let connection_fingerprint = compute_stdio_connection_fingerprint(
+            &preview.resolved_command,
+            config,
+            secret_env,
+            secret_args,
+        );
+
         let mut cmd = std::process::Command::new(&preview.resolved_command);
-        cmd.args(&config.args)
+        cmd.args(resolved_args.iter().map(|arg| arg.as_str()))
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -599,10 +699,11 @@ impl StdioMcpClient {
             next_id: 1,
             server_info: placeholder_init,
             target_fingerprint: preview.fingerprint,
+            connection_fingerprint,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
         };
 
-        let init_result = client.perform_handshake(cancel)?;
+        let init_result = client.perform_handshake_with_deadline(cancel, deadline)?;
         client.server_info = init_result;
         Ok(client)
     }
@@ -615,6 +716,10 @@ impl StdioMcpClient {
         &self.target_fingerprint
     }
 
+    pub fn connection_fingerprint(&self) -> &str {
+        &self.connection_fingerprint
+    }
+
     pub fn child_pid(&self) -> u32 {
         self.child.id()
     }
@@ -623,7 +728,11 @@ impl StdioMcpClient {
         self.rpc_timeout = timeout;
     }
 
-    fn perform_handshake(&mut self, cancel: &AtomicBool) -> Result<InitializeResult> {
+    fn perform_handshake_with_deadline(
+        &mut self,
+        cancel: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> Result<InitializeResult> {
         let params = InitializeParams {
             protocol_version: MCP_PROTOCOL_VERSION.to_string(),
             capabilities: serde_json::json!({}),
@@ -632,8 +741,12 @@ impl StdioMcpClient {
                 version: env!("CARGO_PKG_VERSION").to_string(),
             },
         };
-        let raw_result =
-            self.send_request("initialize", Some(serde_json::to_value(params)?), cancel)?;
+        let raw_result = self.send_request_with_deadline(
+            "initialize",
+            Some(serde_json::to_value(params)?),
+            cancel,
+            deadline,
+        )?;
         let init_result: InitializeResult = serde_json::from_value(raw_result)
             .context("Invalid MCP initialize result from stdio server")?;
         if init_result.protocol_version != MCP_PROTOCOL_VERSION {
@@ -647,22 +760,21 @@ impl StdioMcpClient {
         Ok(init_result)
     }
 
-    /// 列出外部服务端公开的全部工具（自动翻页）。
+    /// 列出外部服务端公开的全部工具（自动翻页、游标去重与总量限制）。
     pub fn list_tools(&mut self, cancel: &AtomicBool) -> Result<Vec<McpToolDefinition>> {
-        let mut all_tools = Vec::new();
-        let mut cursor: Option<String> = None;
-        loop {
-            let params = cursor.as_ref().map(|c| serde_json::json!({ "cursor": c }));
-            let raw = self.send_request("tools/list", params, cancel)?;
-            let page: ListToolsResult =
-                serde_json::from_value(raw).context("Invalid MCP tools/list response")?;
-            all_tools.extend(page.tools);
-            match page.next_cursor {
-                Some(next) if !next.is_empty() => cursor = Some(next),
-                _ => break,
-            }
-        }
-        Ok(all_tools)
+        self.list_tools_with_deadline(cancel, None)
+    }
+
+    /// 在绝对截止时间 `deadline` 约束下列出外部服务端公开的全部工具（游标去重、限页数与限工具数）。
+    pub fn list_tools_with_deadline(
+        &mut self,
+        cancel: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<McpToolDefinition>> {
+        paginate_tools_list(cancel, deadline, |cursor, dl| {
+            let params = cursor.map(|c| serde_json::json!({ "cursor": c }));
+            self.send_request_with_deadline("tools/list", params, cancel, dl)
+        })
     }
 
     /// 调用外部工具（调用前上层须先通过 [`verify_external_tool_authorized`] 或人工单次审批）。
@@ -672,11 +784,22 @@ impl StdioMcpClient {
         arguments: serde_json::Value,
         cancel: &AtomicBool,
     ) -> Result<McpCallToolResult> {
+        self.call_tool_with_deadline(name, arguments, cancel, None)
+    }
+
+    /// 在绝对截止时间 `deadline` 约束下调用外部工具。
+    pub fn call_tool_with_deadline(
+        &mut self,
+        name: &str,
+        arguments: serde_json::Value,
+        cancel: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> Result<McpCallToolResult> {
         let params = serde_json::json!({
             "name": name,
             "arguments": arguments,
         });
-        let raw = self.send_request("tools/call", Some(params), cancel)?;
+        let raw = self.send_request_with_deadline("tools/call", Some(params), cancel, deadline)?;
         serde_json::from_value(raw).context("Invalid MCP tools/call result")
     }
 
@@ -693,15 +816,17 @@ impl StdioMcpClient {
         Ok(())
     }
 
-    fn send_request(
+    fn send_request_with_deadline(
         &mut self,
         method: &str,
         params: Option<serde_json::Value>,
         cancel: &AtomicBool,
+        deadline: Option<Instant>,
     ) -> Result<serde_json::Value> {
         if cancel.load(Ordering::Acquire) {
             bail!("MCP stdio request cancelled");
         }
+        let timeout = effective_timeout(self.rpc_timeout, deadline)?;
         let id_num = self.next_id;
         self.next_id += 1;
         let id = JsonRpcId::Number(id_num);
@@ -716,12 +841,12 @@ impl StdioMcpClient {
             .flush()
             .with_context(|| format!("Failed flushing '{method}' request to stdio MCP server"))?;
 
-        let deadline = Instant::now() + self.rpc_timeout;
+        let wait_until = Instant::now() + timeout;
         loop {
             if cancel.load(Ordering::Acquire) {
                 bail!("MCP stdio request cancelled");
             }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let Some(remaining) = wait_until.checked_duration_since(Instant::now()) else {
                 bail!("MCP stdio request '{method}' timed out");
             };
             match self
@@ -901,7 +1026,7 @@ fn read_bounded_stderr(stderr: std::process::ChildStderr) -> String {
 
 /// 基于共享 [`crate::http_client`] 的 Streamable HTTP MCP 客户端（`2025-11-25`）。
 pub struct StreamableHttpMcpClient {
-    url: String,
+    url: Zeroizing<String>,
     bound_scope: CredentialEndpointScope,
     has_credentials: bool,
     base_headers: HeaderMap,
@@ -909,6 +1034,7 @@ pub struct StreamableHttpMcpClient {
     next_id: i64,
     server_info: InitializeResult,
     target_fingerprint: String,
+    connection_fingerprint: String,
     timeout: Duration,
 }
 
@@ -920,9 +1046,29 @@ impl StreamableHttpMcpClient {
         secret_headers: &BTreeMap<String, Zeroizing<String>>,
         cancel: &AtomicBool,
     ) -> Result<Self> {
+        Self::connect_with_secrets(
+            config,
+            auth_token,
+            secret_headers,
+            &BTreeMap::new(),
+            cancel,
+            None,
+        )
+    }
+
+    /// 强校验接收端 Scope（覆盖所有敏感头含 `Cookie` 及 `:url:` 凭据）并在 `deadline` 约束下完成握手。
+    pub fn connect_with_secrets(
+        config: &McpClientServerConfig,
+        auth_token: Option<&Zeroizing<String>>,
+        secret_headers: &BTreeMap<String, Zeroizing<String>>,
+        secret_url_params: &BTreeMap<String, Zeroizing<String>>,
+        cancel: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> Result<Self> {
         if cancel.load(Ordering::Acquire) {
             bail!("MCP HTTP connect cancelled");
         }
+        let _ = effective_timeout(DEFAULT_RPC_TIMEOUT, deadline)?;
         if config.transport != McpClientTransport::StreamableHttp {
             bail!(
                 "Server '{}' is not a Streamable HTTP MCP server",
@@ -931,15 +1077,20 @@ impl StreamableHttpMcpClient {
         }
 
         let has_token = auth_token.is_some_and(|t| !t.trim().is_empty());
-        let has_plain_sensitive_header = config.headers.keys().any(|k| {
-            let lower = k.to_ascii_lowercase();
-            matches!(lower.as_str(), "authorization" | "x-api-key" | "api-key")
-        });
+        // 对任何敏感头（无论来自凭据库还是直接出现在 cfg.headers，均包含 Cookie/Set-Cookie/Authorization/session 等）强制校验端点绑定。
+        let has_plain_sensitive_header = config
+            .headers
+            .iter()
+            .any(|(k, v)| is_sensitive_header_entry(k, v));
+        let has_url_secrets = !config.url_secret_params.is_empty()
+            || !secret_url_params.is_empty()
+            || url_has_plaintext_sensitive_material(&config.url);
         let has_credentials = has_token
             || config.has_saved_auth_token
             || !config.header_secret_keys.is_empty()
             || !secret_headers.is_empty()
-            || has_plain_sensitive_header;
+            || has_plain_sensitive_header
+            || has_url_secrets;
 
         let bound_scope = verify_endpoint_scope(
             &config.url,
@@ -952,6 +1103,19 @@ impl StreamableHttpMcpClient {
                 config.name
             );
         }
+        for declared_hdr in &config.header_secret_keys {
+            if !secret_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(declared_hdr))
+            {
+                bail!(
+                    "Saved HTTP secret header '{declared_hdr}' missing for MCP server '{}'",
+                    config.name
+                );
+            }
+        }
+
+        let resolved_endpoint = resolve_http_url_with_secrets(config, secret_url_params)?;
 
         let mut base_headers = HeaderMap::new();
         for (k, v) in &config.headers {
@@ -970,9 +1134,21 @@ impl StreamableHttpMcpClient {
         }
         if let Some(token) = auth_token {
             insert_bearer_header(&mut base_headers, token)?;
+        } else if let Some(basic_auth) = &resolved_endpoint.basic_auth_header
+            && !base_headers.contains_key(http::header::AUTHORIZATION)
+        {
+            let val = HeaderValue::from_str(basic_auth.as_str())
+                .map_err(|_| anyhow!("URL userinfo produced invalid Authorization header"))?;
+            base_headers.insert(http::header::AUTHORIZATION, val);
         }
 
         let target_fingerprint = compute_http_target_fingerprint(&bound_scope);
+        let connection_fingerprint = compute_http_connection_fingerprint(
+            config,
+            auth_token,
+            secret_headers,
+            secret_url_params,
+        );
         let placeholder_init = InitializeResult {
             protocol_version: MCP_PROTOCOL_VERSION.to_string(),
             capabilities: Default::default(),
@@ -983,7 +1159,7 @@ impl StreamableHttpMcpClient {
         };
 
         let mut client = Self {
-            url: config.url.clone(),
+            url: resolved_endpoint.url,
             bound_scope,
             has_credentials,
             base_headers,
@@ -991,10 +1167,11 @@ impl StreamableHttpMcpClient {
             next_id: 1,
             server_info: placeholder_init,
             target_fingerprint,
+            connection_fingerprint,
             timeout: DEFAULT_RPC_TIMEOUT,
         };
 
-        client.initialize_session(cancel)?;
+        client.initialize_session_with_deadline(cancel, deadline)?;
         Ok(client)
     }
 
@@ -1010,11 +1187,19 @@ impl StreamableHttpMcpClient {
         &self.target_fingerprint
     }
 
+    pub fn connection_fingerprint(&self) -> &str {
+        &self.connection_fingerprint
+    }
+
     pub fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
     }
 
-    fn initialize_session(&mut self, cancel: &AtomicBool) -> Result<()> {
+    fn initialize_session_with_deadline(
+        &mut self,
+        cancel: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         self.session_id = None;
         let params = InitializeParams {
             protocol_version: MCP_PROTOCOL_VERSION.to_string(),
@@ -1024,10 +1209,11 @@ impl StreamableHttpMcpClient {
                 version: env!("CARGO_PKG_VERSION").to_string(),
             },
         };
-        let raw_result = self.post_rpc_once(
+        let raw_result = self.post_rpc_once_with_deadline(
             "initialize",
             Some(serde_json::to_value(params)?),
             cancel,
+            deadline,
             true,
         )?;
         let init_result: InitializeResult = serde_json::from_value(raw_result)
@@ -1040,26 +1226,25 @@ impl StreamableHttpMcpClient {
             );
         }
         self.server_info = init_result;
-        self.post_notification("notifications/initialized", None, cancel)?;
+        self.post_notification_with_deadline("notifications/initialized", None, cancel, deadline)?;
         Ok(())
     }
 
-    /// 列出外部服务端公开的全部工具（遇 `404` 会话失效时自动重初始化一次）。
+    /// 列出外部服务端公开的全部工具（游标去重、限页数与限工具数；遇 `404` 会话失效时自动重初始化一次）。
     pub fn list_tools(&mut self, cancel: &AtomicBool) -> Result<Vec<McpToolDefinition>> {
-        let mut all_tools = Vec::new();
-        let mut cursor: Option<String> = None;
-        loop {
-            let params = cursor.as_ref().map(|c| serde_json::json!({ "cursor": c }));
-            let raw = self.post_rpc_with_reinit("tools/list", params, cancel)?;
-            let page: ListToolsResult =
-                serde_json::from_value(raw).context("Invalid MCP tools/list response")?;
-            all_tools.extend(page.tools);
-            match page.next_cursor {
-                Some(next) if !next.is_empty() => cursor = Some(next),
-                _ => break,
-            }
-        }
-        Ok(all_tools)
+        self.list_tools_with_deadline(cancel, None)
+    }
+
+    /// 在绝对截止时间 `deadline` 约束下列出外部服务端公开的全部工具（共用分页去重与限量保护）。
+    pub fn list_tools_with_deadline(
+        &mut self,
+        cancel: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<McpToolDefinition>> {
+        paginate_tools_list(cancel, deadline, |cursor, dl| {
+            let params = cursor.map(|c| serde_json::json!({ "cursor": c }));
+            self.post_rpc_with_reinit_deadline("tools/list", params, cancel, dl)
+        })
     }
 
     /// 调用外部工具（遇 `404` 会话失效时自动重初始化一次）。
@@ -1069,37 +1254,52 @@ impl StreamableHttpMcpClient {
         arguments: serde_json::Value,
         cancel: &AtomicBool,
     ) -> Result<McpCallToolResult> {
+        self.call_tool_with_deadline(name, arguments, cancel, None)
+    }
+
+    /// 在绝对截止时间 `deadline` 约束下调用外部工具。
+    pub fn call_tool_with_deadline(
+        &mut self,
+        name: &str,
+        arguments: serde_json::Value,
+        cancel: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> Result<McpCallToolResult> {
         let params = serde_json::json!({
             "name": name,
             "arguments": arguments,
         });
-        let raw = self.post_rpc_with_reinit("tools/call", Some(params), cancel)?;
+        let raw =
+            self.post_rpc_with_reinit_deadline("tools/call", Some(params), cancel, deadline)?;
         serde_json::from_value(raw).context("Invalid MCP tools/call result")
     }
 
-    fn post_rpc_with_reinit(
+    fn post_rpc_with_reinit_deadline(
         &mut self,
         method: &str,
         params: Option<serde_json::Value>,
         cancel: &AtomicBool,
+        deadline: Option<Instant>,
     ) -> Result<serde_json::Value> {
-        match self.post_rpc_once(method, params.clone(), cancel, false) {
+        match self.post_rpc_once_with_deadline(method, params.clone(), cancel, deadline, false) {
             Ok(res) => Ok(res),
             Err(HttpRpcError::SessionExpired) => {
-                self.initialize_session(cancel)?;
-                self.post_rpc_once(method, params, cancel, false)
+                self.initialize_session_with_deadline(cancel, deadline)?;
+                self.post_rpc_once_with_deadline(method, params, cancel, deadline, false)
                     .map_err(HttpRpcError::into_anyhow)
             }
             Err(other) => Err(other.into_anyhow()),
         }
     }
 
-    fn post_notification(
+    fn post_notification_with_deadline(
         &self,
         method: &str,
         params: Option<serde_json::Value>,
         cancel: &AtomicBool,
+        deadline: Option<Instant>,
     ) -> Result<()> {
+        let timeout = effective_timeout(self.timeout, deadline)?;
         let notif = JsonRpcNotification::new(method, params);
         let body = serde_json::to_vec(&notif)?;
         let headers = self.build_request_headers()?;
@@ -1108,10 +1308,10 @@ impl StreamableHttpMcpClient {
         let (status, _) = execute_streaming(
             HttpRequest {
                 method: Method::POST,
-                url: self.url.clone(),
+                url: self.url.as_str().to_string(),
                 headers,
                 body: Bytes::from(body),
-                timeout: self.timeout,
+                timeout,
                 bound_scope: Some(self.bound_scope.clone()),
                 has_credentials: self.has_credentials,
             },
@@ -1138,13 +1338,15 @@ impl StreamableHttpMcpClient {
         );
     }
 
-    fn post_rpc_once(
+    fn post_rpc_once_with_deadline(
         &mut self,
         method: &str,
         params: Option<serde_json::Value>,
         cancel: &AtomicBool,
+        deadline: Option<Instant>,
         capture_session: bool,
     ) -> std::result::Result<serde_json::Value, HttpRpcError> {
+        let timeout = effective_timeout(self.timeout, deadline).map_err(HttpRpcError::Other)?;
         let id_num = self.next_id;
         self.next_id += 1;
         let id = JsonRpcId::Number(id_num);
@@ -1156,10 +1358,10 @@ impl StreamableHttpMcpClient {
         let (status, resp_headers) = execute_streaming(
             HttpRequest {
                 method: Method::POST,
-                url: self.url.clone(),
+                url: self.url.as_str().to_string(),
                 headers,
                 body: Bytes::from(body),
-                timeout: self.timeout,
+                timeout,
                 bound_scope: Some(self.bound_scope.clone()),
                 has_credentials: self.has_credentials,
             },
@@ -1225,7 +1427,7 @@ impl StreamableHttpMcpClient {
             let _ = execute_streaming(
                 HttpRequest {
                     method: Method::DELETE,
-                    url: self.url,
+                    url: self.url.as_str().to_string(),
                     headers,
                     body: Bytes::new(),
                     timeout: Duration::from_secs(5),
@@ -2068,5 +2270,376 @@ mod tests {
             verify_external_tool_authorized(&cfg, &tool).unwrap(),
             ToolApprovalStatus::ApprovalRequired { .. }
         ));
+    }
+
+    #[test]
+    fn review_unbound_cookie_is_rejected_without_leaking_to_new_loopback() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener as StdTcpListener;
+
+        // 场景 A：手填 Cookie 未绑定 scope 且改 URL 到新环回地址 -> connect 报错且新接收端零命中
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let mut cfg = McpClientServerConfig {
+            id: "cookie-unbound".into(),
+            transport: McpClientTransport::StreamableHttp,
+            enabled: true,
+            name: "demo".into(),
+            url: "https://old.invalid/mcp".into(),
+            ..McpClientServerConfig::default()
+        };
+        cfg.headers
+            .insert("Cookie".into(), "sid=DEMO_CANARY".into());
+        cfg.url = url.clone();
+
+        let observer = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let until = Instant::now() + Duration::from_millis(350);
+            while Instant::now() < until {
+                if let Ok((mut socket, _)) = listener.accept() {
+                    let _ = socket.set_nonblocking(false);
+                    let _ = socket.set_read_timeout(Some(Duration::from_secs(1)));
+                    let mut buf = [0u8; 8192];
+                    let n = socket.read(&mut buf).unwrap_or(0);
+                    let saw = String::from_utf8_lossy(&buf[..n])
+                        .to_ascii_lowercase()
+                        .contains("cookie: sid=demo_canary");
+                    let _ = socket.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return (true, saw);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            (false, false)
+        });
+
+        let err =
+            StreamableHttpMcpClient::connect(&cfg, None, &BTreeMap::new(), &AtomicBool::new(false))
+                .err()
+                .expect("unbound Cookie header must be rejected before connecting");
+        assert!(err.to_string().contains("scope"), "{err}");
+
+        // 场景 B：曾绑定旧端点后更改 URL，无论 Cookie 在 cfg.headers 还是 secret_headers 中均须拒绝
+        let mut cfg_moved = cfg.clone();
+        cfg_moved.auth_bound_scope =
+            Some(CredentialEndpointScope::from_url("https://old.invalid/mcp").unwrap());
+        assert!(
+            StreamableHttpMcpClient::connect(
+                &cfg_moved,
+                None,
+                &BTreeMap::new(),
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+
+        let mut cfg_vault_cookie = McpClientServerConfig {
+            id: "cookie-vault".into(),
+            name: "demo-vault".into(),
+            enabled: true,
+            transport: McpClientTransport::StreamableHttp,
+            url,
+            header_secret_keys: vec!["Cookie".into()],
+            auth_bound_scope: Some(
+                CredentialEndpointScope::from_url("https://old.invalid/mcp").unwrap(),
+            ),
+            ..McpClientServerConfig::default()
+        };
+        let mut secret_headers = BTreeMap::new();
+        secret_headers.insert("Cookie".into(), Zeroizing::new("sid=DEMO_CANARY".into()));
+        assert!(
+            StreamableHttpMcpClient::connect(
+                &cfg_vault_cookie,
+                None,
+                &secret_headers,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+        // 即使 scope 未设也不能发送
+        cfg_vault_cookie.auth_bound_scope = None;
+        assert!(
+            StreamableHttpMcpClient::connect(
+                &cfg_vault_cookie,
+                None,
+                &secret_headers,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+
+        let (connected, saw_cookie) = observer.join().unwrap();
+        assert!(!connected, "loopback must receive zero connections");
+        assert!(!saw_cookie, "loopback must never observe leaked Cookie");
+    }
+
+    #[test]
+    fn stdio_and_http_clients_reconstruct_arg_and_url_vault_secrets_and_separate_fingerprints() {
+        use crate::mcp::protocol::VAULT_SECRET_PLACEHOLDER;
+        use core_model::McpSecretArgRef;
+
+        // 1) Stdio `:arg:` 凭据重建：把 fixture 名称放在受控 arg 密文中验证启动前重建
+        let current_exe = std::env::current_exe().unwrap();
+        let mut stdio_cfg = McpClientServerConfig {
+            id: "stdio-arg-secret".into(),
+            name: "stdio-arg-secret".into(),
+            enabled: true,
+            transport: McpClientTransport::Stdio,
+            command: current_exe.to_string_lossy().into_owned(),
+            args: vec![
+                "--ignored".into(),
+                "--exact".into(),
+                VAULT_SECRET_PLACEHOLDER.into(),
+                "--quiet".into(),
+            ],
+            arg_secret_refs: vec![McpSecretArgRef {
+                index: 2,
+                prefix: String::new(),
+                flag: Some("--exact".into()),
+            }],
+            ..McpClientServerConfig::default()
+        };
+        let preview = build_stdio_launch_preview(&stdio_cfg).unwrap();
+        stdio_cfg.launch_confirmed_fingerprint = Some(preview.fingerprint);
+
+        // 缺少 secret_args 必须 fail-closed
+        assert!(
+            StdioMcpClient::connect(&stdio_cfg, &BTreeMap::new(), &AtomicBool::new(false)).is_err()
+        );
+
+        let mut secret_args = BTreeMap::new();
+        secret_args.insert(
+            2,
+            Zeroizing::new("mcp::client::tests::stdio_mock_fixture".into()),
+        );
+        let cancel = AtomicBool::new(false);
+        let mut stdio_client = StdioMcpClient::connect_with_secrets(
+            &stdio_cfg,
+            &BTreeMap::new(),
+            &secret_args,
+            &cancel,
+            Some(Instant::now() + Duration::from_secs(15)),
+        )
+        .expect("stdio connect_with_secrets must reconstruct arg secret");
+        let tools = stdio_client
+            .list_tools_with_deadline(&cancel, Some(Instant::now() + Duration::from_secs(15)))
+            .expect("list_tools_with_deadline");
+        assert_eq!(tools.len(), 1);
+        assert!(!stdio_client.connection_fingerprint().is_empty());
+        // 已过期 deadline 必须立即失败
+        assert!(
+            stdio_client
+                .list_tools_with_deadline(&cancel, Some(Instant::now() - Duration::from_secs(1)))
+                .is_err()
+        );
+        stdio_client.close().unwrap();
+
+        // 2) HTTP `:url:` 查询参数与 userinfo 重建 + 连接指纹分离
+        let observed_first_line = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let observed_auth = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let line_log = Arc::clone(&observed_first_line);
+        let auth_log = Arc::clone(&observed_auth);
+
+        let (base_url, _) = bind_mock_http_server(move |raw_req, mut stream| {
+            let line_log = Arc::clone(&line_log);
+            let auth_log = Arc::clone(&auth_log);
+            async move {
+                if let Some(first) = raw_req.lines().next() {
+                    line_log.lock().unwrap().push(first.to_string());
+                }
+                if let Some(auth) = raw_req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                {
+                    auth_log.lock().unwrap().push(auth.to_string());
+                }
+                let body_str = raw_req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+                let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = parsed.get("id").cloned();
+
+                let resp = if method == "initialize" {
+                    let json_body = serde_json::to_string(&JsonRpcResponse::ok(
+                        id.and_then(|v| serde_json::from_value::<JsonRpcId>(v).ok()),
+                        serde_json::to_value(InitializeResult {
+                            protocol_version: MCP_PROTOCOL_VERSION.to_string(),
+                            capabilities: ServerCapabilities {
+                                tools: Some(ToolsCapability {
+                                    list_changed: Some(false),
+                                }),
+                                resources: None,
+                            },
+                            server_info: ImplementationInfo {
+                                name: "mock-url-secret".into(),
+                                version: "1.0.0".into(),
+                            },
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{HEADER_MCP_SESSION_ID}: s1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json_body.len(),
+                        json_body
+                    )
+                } else {
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let url_with_placeholder = format!("{base_url}?api_key=%3Cstored-in-vault%3E&v=1");
+        let scope = CredentialEndpointScope::from_url(&url_with_placeholder).unwrap();
+        let http_cfg = McpClientServerConfig {
+            id: "http-url-secret".into(),
+            name: "http-url-secret".into(),
+            enabled: true,
+            transport: McpClientTransport::StreamableHttp,
+            url: url_with_placeholder,
+            url_secret_params: vec!["api_key".into(), "userinfo".into()],
+            auth_bound_scope: Some(scope),
+            ..McpClientServerConfig::default()
+        };
+        let mut url_secrets_a = BTreeMap::new();
+        url_secrets_a.insert("api_key".into(), Zeroizing::new("secret-key-A".into()));
+        url_secrets_a.insert("userinfo".into(), Zeroizing::new("alice:passA".into()));
+
+        let client_a = StreamableHttpMcpClient::connect_with_secrets(
+            &http_cfg,
+            None,
+            &BTreeMap::new(),
+            &url_secrets_a,
+            &cancel,
+            Some(Instant::now() + Duration::from_secs(10)),
+        )
+        .expect("http connect_with_secrets with url secrets");
+
+        let mut url_secrets_b = BTreeMap::new();
+        url_secrets_b.insert("api_key".into(), Zeroizing::new("secret-key-B".into()));
+        url_secrets_b.insert("userinfo".into(), Zeroizing::new("bob:passB".into()));
+        let client_b = StreamableHttpMcpClient::connect_with_secrets(
+            &http_cfg,
+            None,
+            &BTreeMap::new(),
+            &url_secrets_b,
+            &cancel,
+            Some(Instant::now() + Duration::from_secs(10)),
+        )
+        .expect("http connect_with_secrets account B");
+
+        assert_eq!(client_a.target_fingerprint(), client_b.target_fingerprint());
+        assert_ne!(
+            client_a.connection_fingerprint(),
+            client_b.connection_fingerprint()
+        );
+        assert!(
+            observed_first_line
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("api_key=secret-key-A"))
+        );
+        assert!(
+            observed_first_line
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("api_key=secret-key-B"))
+        );
+        assert!(
+            observed_auth
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| a.contains("Basic YWxpY2U6cGFzc0E="))
+        );
+    }
+
+    #[test]
+    fn shared_tools_pagination_rejects_duplicate_cursor_limits_and_deadline() {
+        let cancel = AtomicBool::new(false);
+
+        // 1) 正常多页拼接
+        let mut page_idx = 0usize;
+        let ok_tools = paginate_tools_list(&cancel, None, |cursor, _| {
+            page_idx += 1;
+            match page_idx {
+                1 => {
+                    assert_eq!(cursor, None);
+                    Ok(serde_json::json!({
+                        "tools": [{ "name": "t1", "inputSchema": { "type": "object" } }],
+                        "nextCursor": "c2"
+                    }))
+                }
+                2 => {
+                    assert_eq!(cursor, Some("c2"));
+                    Ok(serde_json::json!({
+                        "tools": [{ "name": "t2", "inputSchema": { "type": "object" } }]
+                    }))
+                }
+                _ => panic!("unexpected page {page_idx}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(ok_tools.len(), 2);
+
+        // 2) 重复游标必须立即报错，不能死循环
+        let dup_calls = AtomicUsize::new(0);
+        let dup_err = paginate_tools_list(&cancel, None, |_, _| {
+            dup_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::json!({
+                "tools": [{ "name": "loop_tool", "inputSchema": { "type": "object" } }],
+                "nextCursor": "stuck-cursor"
+            }))
+        })
+        .expect_err("duplicate cursor must be rejected");
+        assert!(dup_err.to_string().contains("duplicate"), "{dup_err}");
+        assert_eq!(dup_calls.load(Ordering::SeqCst), 2);
+
+        // 3) 超过最大页数限制必须报错
+        let mut seq = 0usize;
+        let page_err = paginate_tools_list(&cancel, None, |_, _| {
+            seq += 1;
+            Ok(serde_json::json!({
+                "tools": [],
+                "nextCursor": format!("page-{seq}")
+            }))
+        })
+        .expect_err("exceeding max page count must be rejected");
+        assert!(
+            page_err.to_string().contains("pagination limit"),
+            "{page_err}"
+        );
+        assert_eq!(seq, MAX_TOOL_LIST_PAGES);
+
+        // 4) 超过最大工具总数限制必须报错
+        let batch: Vec<serde_json::Value> = (0..600)
+            .map(|i| serde_json::json!({ "name": format!("t{i}"), "inputSchema": { "type": "object" } }))
+            .collect();
+        let mut count_page = 0usize;
+        let tool_err = paginate_tools_list(&cancel, None, |_, _| {
+            count_page += 1;
+            Ok(serde_json::json!({
+                "tools": batch,
+                "nextCursor": format!("next-{count_page}")
+            }))
+        })
+        .expect_err("exceeding max tool count must be rejected");
+        assert!(
+            tool_err.to_string().contains("maximum tool count"),
+            "{tool_err}"
+        );
+
+        // 5) 超过绝对 deadline 必须立即中止
+        let expired = Some(Instant::now() - Duration::from_millis(1));
+        let dl_err = paginate_tools_list(&cancel, expired, |_, _| {
+            panic!("must not fetch after deadline already passed")
+        })
+        .expect_err("expired deadline must fail before fetch");
+        assert!(dl_err.to_string().contains("deadline"), "{dl_err}");
     }
 }

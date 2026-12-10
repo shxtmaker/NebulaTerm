@@ -21,7 +21,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, bail};
 use core_model::{
-    CommandAssistSettings, CredentialEndpointScope, LlmConfig, Snippet,
+    CommandAssistEgressGrant, CommandAssistSettings, CredentialEndpointScope, LlmConfig, Snippet,
     i18n::{Lang, tr},
 };
 use gpui::{prelude::*, *};
@@ -188,13 +188,96 @@ fn strip_nl_prefix(raw: &str) -> String {
 }
 
 /// 选择用于命令辅助的模型名：优先使用 `fast_model`，留空时回退主模型 `model`。
-fn resolve_assist_model(config: &LlmConfig) -> &str {
+pub(crate) fn resolve_assist_model(config: &LlmConfig) -> &str {
     let fast = config.fast_model.trim();
     if !fast.is_empty() {
         fast
     } else {
         config.model.trim()
     }
+}
+
+/// 校验命令辅助指定用途的外发授权是否覆盖当前 LLM 端点、模型与终端上下文范围。
+pub(crate) fn command_assist_egress_authorized(
+    settings: &CommandAssistSettings,
+    llm_cfg: &LlmConfig,
+    purpose: PreRequestPurpose,
+) -> bool {
+    if !llm_cfg.is_configured() {
+        return false;
+    }
+    let Ok(Some(scope)) = llm_cfg.endpoint_scope() else {
+        return false;
+    };
+    let model = resolve_assist_model(llm_cfg);
+    if model.is_empty() {
+        return false;
+    }
+    match purpose {
+        PreRequestPurpose::PrefixPrediction => settings
+            .prefix_egress_grant
+            .as_ref()
+            .is_some_and(|grant| grant.covers(&scope, model, false, 0)),
+        PreRequestPurpose::NlConversion => {
+            let include_ctx = settings.nl_include_terminal_context;
+            let ctx_lines = if include_ctx {
+                settings.nl_terminal_context_lines
+            } else {
+                0
+            };
+            settings
+                .nl_egress_grant
+                .as_ref()
+                .is_some_and(|grant| grant.covers(&scope, model, include_ctx, ctx_lines))
+        }
+    }
+}
+
+/// 判断命令辅助当前用途是否属于“已有旧授权但范围已变更/扩大”而需重新确认。
+pub(crate) fn command_assist_scope_expanded(
+    settings: &CommandAssistSettings,
+    llm_cfg: &LlmConfig,
+    purpose: PreRequestPurpose,
+) -> bool {
+    let has_existing = match purpose {
+        PreRequestPurpose::PrefixPrediction => settings.prefix_egress_grant.is_some(),
+        PreRequestPurpose::NlConversion => settings.nl_egress_grant.is_some(),
+    };
+    has_existing && !command_assist_egress_authorized(settings, llm_cfg, purpose)
+}
+
+/// 构造当前设置下指定用途对应的持久化外发授权快照。
+pub(crate) fn build_command_assist_egress_grant(
+    settings: &CommandAssistSettings,
+    llm_cfg: &LlmConfig,
+    purpose: PreRequestPurpose,
+) -> Result<CommandAssistEgressGrant> {
+    if !llm_cfg.is_configured() {
+        bail!("LLM endpoint and model must be configured first");
+    }
+    let Some(endpoint_scope) = llm_cfg.endpoint_scope().map_err(|e| anyhow!("{e}"))? else {
+        bail!("LLM endpoint URL is required");
+    };
+    let model = resolve_assist_model(llm_cfg).to_owned();
+    if model.is_empty() {
+        bail!("LLM model is required");
+    }
+    let (include_terminal_context, max_terminal_context_lines) = match purpose {
+        PreRequestPurpose::PrefixPrediction => (false, 0),
+        PreRequestPurpose::NlConversion => {
+            if settings.nl_include_terminal_context {
+                (true, settings.nl_terminal_context_lines)
+            } else {
+                (false, 0)
+            }
+        }
+    };
+    Ok(CommandAssistEgressGrant {
+        endpoint_scope,
+        model,
+        include_terminal_context,
+        max_terminal_context_lines,
+    })
 }
 
 /// 当前窗口与活跃会话的运行时上下文快照。
@@ -312,16 +395,27 @@ enum NlBannerState {
     },
 }
 
-/// 首次开启在线转换或 LLM 端点变更时的外发确认横幅状态。
+/// 首次开启在线转换/前缀预测、或 LLM 端点/模型/上下文范围扩大时的外发确认横幅状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingEgressConfirm {
+    purpose: PreRequestPurpose,
     endpoint_scope: CredentialEndpointScope,
     endpoint_display: String,
     model_display: String,
     include_terminal_context: bool,
     terminal_context_lines: usize,
+    scope_expanded: bool,
     insecure_http_warning: bool,
     resume_original_input: Option<String>,
+    resume_shell_hint: Option<String>,
+}
+
+/// 外发授权确认结果（供状态机与 UI 共用，避免绕过范围校验）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EgressApprovalOutcome {
+    Granted(PendingEgressConfirm),
+    NeedConfig,
+    ScopeChanged,
 }
 
 /// 内存中缓存的本地命令预测器（按作用域、跨主机开关、最大条数与 Snippets 指纹命中缓存）。
@@ -424,6 +518,7 @@ pub struct CommandAssistState {
     popover_dismissed: bool,
     nl_banner: Option<NlBannerState>,
     pending_egress_confirm: Option<PendingEgressConfirm>,
+    dismissed_prefix_confirm_key: Option<(CredentialEndpointScope, String)>,
     pending_llm_prefix: Option<PendingLlmPrefixDebounce>,
     in_flight_nl: Option<InFlightNlTask>,
     in_flight_prefix: Option<InFlightPrefixTask>,
@@ -458,6 +553,7 @@ impl CommandAssistState {
             popover_dismissed: false,
             nl_banner: None,
             pending_egress_confirm: None,
+            dismissed_prefix_confirm_key: None,
             pending_llm_prefix: None,
             in_flight_nl: None,
             in_flight_prefix: None,
@@ -486,6 +582,7 @@ impl CommandAssistState {
         self.popover_dismissed = false;
         self.nl_banner = None;
         self.pending_egress_confirm = None;
+        self.dismissed_prefix_confirm_key = None;
         self.ime_composing = false;
         self.last_context_key = None;
     }
@@ -573,7 +670,79 @@ impl CommandAssistState {
         self.selected_index = 0;
         self.popover_dismissed = true;
         self.nl_banner = None;
-        self.pending_egress_confirm = None;
+        self.dismiss_pending_egress_confirm();
+    }
+
+    fn dismiss_pending_egress_confirm(&mut self) {
+        if let Some(pending) = self.pending_egress_confirm.take()
+            && pending.purpose == PreRequestPurpose::PrefixPrediction
+        {
+            self.dismissed_prefix_confirm_key =
+                Some((pending.endpoint_scope, pending.model_display));
+        }
+    }
+
+    /// 清除本窗口中已折叠的前缀预测首次确认标记（设置页修改或撤销授权后调用）。
+    pub(crate) fn reset_prefix_confirm_dismissal(&mut self) {
+        self.dismissed_prefix_confirm_key = None;
+    }
+
+    fn apply_pending_egress_approval(
+        &mut self,
+        settings: &mut CommandAssistSettings,
+        llm_cfg: &LlmConfig,
+    ) -> Option<EgressApprovalOutcome> {
+        let pending = self.pending_egress_confirm.take()?;
+        let Ok(Some(current_scope)) = llm_cfg.endpoint_scope() else {
+            return Some(EgressApprovalOutcome::NeedConfig);
+        };
+        let current_model = resolve_assist_model(llm_cfg);
+        if !llm_cfg.is_configured()
+            || !current_scope.matches(&pending.endpoint_scope)
+            || current_model != pending.model_display
+        {
+            return Some(EgressApprovalOutcome::ScopeChanged);
+        }
+
+        match pending.purpose {
+            PreRequestPurpose::PrefixPrediction => {
+                settings.prefix_egress_grant = Some(CommandAssistEgressGrant {
+                    endpoint_scope: current_scope.clone(),
+                    model: pending.model_display.clone(),
+                    include_terminal_context: false,
+                    max_terminal_context_lines: 0,
+                });
+                self.dismissed_prefix_confirm_key = None;
+            }
+            PreRequestPurpose::NlConversion => {
+                // 防止确认横幅展示期间后台扩大上下文范围导致静默越界授权。
+                let requested_include_ctx = settings.nl_include_terminal_context;
+                let requested_lines = if requested_include_ctx {
+                    settings.nl_terminal_context_lines
+                } else {
+                    0
+                };
+                if requested_include_ctx
+                    && (!pending.include_terminal_context
+                        || requested_lines > pending.terminal_context_lines)
+                {
+                    return Some(EgressApprovalOutcome::ScopeChanged);
+                }
+                let approved_lines = if pending.include_terminal_context {
+                    pending.terminal_context_lines
+                } else {
+                    0
+                };
+                settings.nl_egress_grant = Some(CommandAssistEgressGrant {
+                    endpoint_scope: current_scope.clone(),
+                    model: pending.model_display.clone(),
+                    include_terminal_context: pending.include_terminal_context,
+                    max_terminal_context_lines: approved_lines,
+                });
+            }
+        }
+        settings.online_egress_confirmed_scope = Some(current_scope);
+        Some(EgressApprovalOutcome::Granted(pending))
     }
 
     fn on_context_changed(&mut self, ctx: &LiveAssistContext) {
@@ -763,7 +932,7 @@ impl CommandAssistState {
         }
         self.popover_items = items;
 
-        // M6b 可选防抖 LLM 前缀预测（严格默认关闭，且必须已确认当前端点外发范围并过全门禁）。
+        // M6b 可选防抖 LLM 前缀预测（严格默认关闭，且必须获得前缀预测独立授权并过全门禁）。
         let gate_ok = evaluate_pre_request_gates(
             PreRequestGateInput {
                 input_text,
@@ -775,35 +944,55 @@ impl CommandAssistState {
             PreRequestPurpose::PrefixPrediction,
         )
         .is_ok();
-        let egress_confirmed = llm_cfg
-            .endpoint_scope()
-            .ok()
-            .flatten()
-            .is_some_and(|scope| {
-                settings
-                    .online_egress_confirmed_scope
-                    .as_ref()
-                    .is_some_and(|confirmed| confirmed.matches(&scope))
-            });
+        let endpoint_scope = llm_cfg.endpoint_scope().ok().flatten();
+        let assist_model = resolve_assist_model(llm_cfg);
+        let prefix_authorized = command_assist_egress_authorized(
+            settings,
+            llm_cfg,
+            PreRequestPurpose::PrefixPrediction,
+        );
         let key_ready = !llm_cfg.has_saved_api_key || llm_cfg.api_key_scope_matches();
 
         if settings.llm_prediction_prefix_egress_enabled
             && gate_ok
             && trimmed.chars().count() >= MIN_LLM_PREFIX_LEN
             && llm_cfg.is_configured()
-            && egress_confirmed
             && key_ready
+            && let Some(scope) = endpoint_scope
         {
-            let debounce = Duration::from_millis(settings.llm_prediction_debounce_ms);
-            self.pending_llm_prefix = Some(PendingLlmPrefixDebounce {
-                prefix: input_text.to_owned(),
-                shell_hint: shell_hint.to_owned(),
-                due_at: Instant::now() + debounce,
-                window_id: ctx.window_id,
-                session_id: ctx.session_id.clone(),
-                connection_generation: ctx.connection_generation,
-                input_revision: self.input_revision,
-            });
+            if prefix_authorized {
+                let debounce = Duration::from_millis(settings.llm_prediction_debounce_ms);
+                self.pending_llm_prefix = Some(PendingLlmPrefixDebounce {
+                    prefix: input_text.to_owned(),
+                    shell_hint: shell_hint.to_owned(),
+                    due_at: Instant::now() + debounce,
+                    window_id: ctx.window_id,
+                    session_id: ctx.session_id.clone(),
+                    connection_generation: ctx.connection_generation,
+                    input_revision: self.input_revision,
+                });
+            } else {
+                // 仅开前缀预测的新用户或切换端点/模型后，首次触发时提供独立显式外发确认入口（确认前零发包）。
+                let dismiss_key = (scope.clone(), assist_model.to_owned());
+                if self.dismissed_prefix_confirm_key.as_ref() != Some(&dismiss_key) {
+                    self.pending_egress_confirm = Some(PendingEgressConfirm {
+                        purpose: PreRequestPurpose::PrefixPrediction,
+                        endpoint_scope: scope,
+                        endpoint_display: llm_cfg.base_url.trim().to_owned(),
+                        model_display: assist_model.to_owned(),
+                        include_terminal_context: false,
+                        terminal_context_lines: 0,
+                        scope_expanded: command_assist_scope_expanded(
+                            settings,
+                            llm_cfg,
+                            PreRequestPurpose::PrefixPrediction,
+                        ),
+                        insecure_http_warning: is_insecure_non_loopback_http(&llm_cfg.base_url),
+                        resume_original_input: Some(input_text.to_owned()),
+                        resume_shell_hint: Some(shell_hint.to_owned()),
+                    });
+                }
+            }
         }
     }
 
@@ -922,24 +1111,35 @@ impl CommandAssistState {
             return NlStartDecision::ApiKeyScopeMismatch;
         }
 
-        let confirmed = settings
-            .online_egress_confirmed_scope
-            .as_ref()
-            .is_some_and(|scope| scope.matches(&endpoint_scope));
+        let confirmed =
+            command_assist_egress_authorized(settings, llm_cfg, PreRequestPurpose::NlConversion);
         if !confirmed {
             self.bump_revision_and_cancel_in_flight();
             self.popover_items.clear();
             self.selected_index = 0;
             self.popover_dismissed = true;
             self.nl_banner = None;
+            let include_ctx = settings.nl_include_terminal_context;
+            let ctx_lines = if include_ctx {
+                settings.nl_terminal_context_lines
+            } else {
+                0
+            };
             self.pending_egress_confirm = Some(PendingEgressConfirm {
+                purpose: PreRequestPurpose::NlConversion,
                 endpoint_scope,
                 endpoint_display: llm_cfg.base_url.trim().to_owned(),
                 model_display: resolve_assist_model(llm_cfg).to_owned(),
-                include_terminal_context: settings.nl_include_terminal_context,
-                terminal_context_lines: settings.nl_terminal_context_lines,
+                include_terminal_context: include_ctx,
+                terminal_context_lines: ctx_lines,
+                scope_expanded: command_assist_scope_expanded(
+                    settings,
+                    llm_cfg,
+                    PreRequestPurpose::NlConversion,
+                ),
                 insecure_http_warning: is_insecure_non_loopback_http(&llm_cfg.base_url),
                 resume_original_input: Some(raw_input.to_owned()),
+                resume_shell_hint: None,
             });
             return NlStartDecision::NeedEgressConfirm;
         }
@@ -1076,10 +1276,7 @@ impl CommandAssistState {
         let Ok(Some(scope)) = llm_cfg.endpoint_scope() else {
             return false;
         };
-        if !settings
-            .online_egress_confirmed_scope
-            .as_ref()
-            .is_some_and(|confirmed| confirmed.matches(&scope))
+        if !command_assist_egress_authorized(settings, llm_cfg, PreRequestPurpose::PrefixPrediction)
         {
             return false;
         }
@@ -1925,8 +2122,17 @@ impl Workspace {
                     None
                 };
 
-                // 仅当用户显式开启附带终端上下文且非密码态/非认证队列时，才附带脱敏后的末尾输出。
+                // 仅当用户显式开启附带终端上下文、已批准该上下文行数且非密码态/非认证队列时，才附带脱敏后的末尾输出。
+                let assist_model = resolve_assist_model(&llm_cfg);
                 let terminal_context = if settings.nl_include_terminal_context
+                    && settings.nl_egress_grant.as_ref().is_some_and(|grant| {
+                        grant.covers(
+                            &endpoint_scope,
+                            assist_model,
+                            true,
+                            settings.nl_terminal_context_lines,
+                        )
+                    })
                     && !live_ctx.is_at_password_prompt
                     && !live_ctx.has_pending_command_queue
                 {
@@ -1995,42 +2201,45 @@ impl Workspace {
 
     fn approve_cmd_assist_egress(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.lang();
-        let Some(pending) = self.command_assist.pending_egress_confirm.take() else {
+        let previous_settings = self.data.preferences.command_assist.clone();
+        let llm_cfg = self.data.preferences.llm.clone();
+        let Some(outcome) = self
+            .command_assist
+            .apply_pending_egress_approval(&mut self.data.preferences.command_assist, &llm_cfg)
+        else {
             return;
         };
-        let Ok(Some(current_scope)) = self.data.preferences.llm.endpoint_scope() else {
-            self.message(tr(lang, "ai.not_configured"), true, cx);
-            cx.notify();
-            return;
+        let pending = match outcome {
+            EgressApprovalOutcome::NeedConfig => {
+                self.message(tr(lang, "ai.not_configured"), true, cx);
+                cx.notify();
+                return;
+            }
+            EgressApprovalOutcome::ScopeChanged => {
+                self.message(
+                    tr(lang, "cmd_assist.egress_scope_expanded_notice"),
+                    true,
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            EgressApprovalOutcome::Granted(pending) => pending,
         };
-        if !current_scope.matches(&pending.endpoint_scope) {
-            self.message(tr(lang, "settings.llm_scope_mismatch"), true, cx);
-            cx.notify();
-            return;
-        }
 
-        let previous_scope = self
-            .data
-            .preferences
-            .command_assist
-            .online_egress_confirmed_scope
-            .clone();
-        self.data
-            .preferences
-            .command_assist
-            .online_egress_confirmed_scope = Some(current_scope);
         if !self.persist(cx) {
-            self.data
-                .preferences
-                .command_assist
-                .online_egress_confirmed_scope = previous_scope;
+            self.data.preferences.command_assist = previous_settings;
             self.command_assist.pending_egress_confirm = Some(pending);
             cx.notify();
             return;
         }
 
+        let purpose_label = match pending.purpose {
+            PreRequestPurpose::PrefixPrediction => "prefix_prediction",
+            PreRequestPurpose::NlConversion => "nl_conversion",
+        };
         let detail = format!(
-            "endpoint={} model={} include_context={} lines={}",
+            "purpose={purpose_label} endpoint={} model={} include_context={} lines={}",
             pending.endpoint_display,
             pending.model_display,
             pending.include_terminal_context,
@@ -2038,11 +2247,37 @@ impl Workspace {
         );
         self.record(None, "cmd_assist.egress_confirm", &detail, "granted");
 
-        if let Some(resume_input) = pending.resume_original_input {
-            let current_input = self.terminal_cmd_input.read(cx).value().to_string();
-            if current_input == resume_input {
-                self.trigger_cmd_assist_nl_convert(window, cx);
-                return;
+        match pending.purpose {
+            PreRequestPurpose::NlConversion => {
+                if let Some(resume_input) = pending.resume_original_input {
+                    let current_input = self.terminal_cmd_input.read(cx).value().to_string();
+                    if current_input == resume_input {
+                        self.trigger_cmd_assist_nl_convert(window, cx);
+                        return;
+                    }
+                }
+            }
+            PreRequestPurpose::PrefixPrediction => {
+                if let Some(resume_input) = pending.resume_original_input {
+                    let current_input = self.terminal_cmd_input.read(cx).value().to_string();
+                    if current_input == resume_input {
+                        let live_ctx = self.current_assist_context(cx);
+                        let shell_hint = pending
+                            .resume_shell_hint
+                            .unwrap_or_else(|| self.active_terminal_shell_hint());
+                        let settings = self.data.preferences.command_assist.clone();
+                        let llm_cfg = self.data.preferences.llm.clone();
+                        self.command_assist.handle_input_changed(
+                            &self.store,
+                            &settings,
+                            &llm_cfg,
+                            &self.data.snippets,
+                            &live_ctx,
+                            &current_input,
+                            &shell_hint,
+                        );
+                    }
+                }
             }
         }
         cx.notify();
@@ -2183,6 +2418,18 @@ impl Workspace {
         confirm: PendingEgressConfirm,
         cx: &mut Context<Self>,
     ) -> Div {
+        let (title_key, desc_key, purpose_key) = match confirm.purpose {
+            PreRequestPurpose::PrefixPrediction => (
+                "cmd_assist.egress_prefix_confirm_title",
+                "cmd_assist.egress_prefix_confirm_desc",
+                "cmd_assist.egress_purpose_prefix",
+            ),
+            PreRequestPurpose::NlConversion => (
+                "cmd_assist.egress_confirm_title",
+                "cmd_assist.egress_confirm_desc",
+                "cmd_assist.egress_purpose_nl",
+            ),
+        };
         let context_badge = if confirm.include_terminal_context {
             badge(
                 format!(
@@ -2227,12 +2474,12 @@ impl Workspace {
                                     .text_color(theme::amber())
                                     .child(icon(AppIcon::ShieldCheck, 14.)),
                             )
-                            .child(tr(lang, "cmd_assist.egress_confirm_title").to_owned()),
+                            .child(tr(lang, title_key).to_owned()),
                     )
                     .child(
                         square_icon_button("cmd-assist-egress-close", AppIcon::Close, 24.)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.command_assist.pending_egress_confirm = None;
+                                this.command_assist.dismiss_pending_egress_confirm();
                                 cx.notify();
                             })),
                     ),
@@ -2241,7 +2488,7 @@ impl Workspace {
                 div()
                     .text_xs()
                     .text_color(theme::muted())
-                    .child(tr(lang, "cmd_assist.egress_confirm_desc").to_owned()),
+                    .child(tr(lang, desc_key).to_owned()),
             )
             .child(
                 div()
@@ -2249,16 +2496,37 @@ impl Workspace {
                     .flex_wrap()
                     .items_center()
                     .gap_1p5()
+                    .child(badge(tr(lang, purpose_key).to_owned(), theme::amber()))
                     .child(badge(confirm.endpoint_display, theme::blue()))
                     .child(badge(confirm.model_display, theme::accent()))
                     .child(context_badge),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::muted())
-                    .child(tr(lang, "ai.egress_heuristic_warning").to_owned()),
             );
+
+        if confirm.scope_expanded {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme::amber_soft())
+                    .border_1()
+                    .border_color(theme::amber().opacity(0.4))
+                    .text_xs()
+                    .text_color(theme::amber())
+                    .child(icon(AppIcon::TriangleAlert, 13.))
+                    .child(tr(lang, "cmd_assist.egress_scope_expanded_notice").to_owned()),
+            );
+        }
+
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(theme::muted())
+                .child(tr(lang, "ai.egress_heuristic_warning").to_owned()),
+        );
 
         if confirm.insecure_http_warning {
             card = card.child(
@@ -2300,7 +2568,7 @@ impl Workspace {
                         tr(lang, "common.cancel").to_owned(),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.command_assist.pending_egress_confirm = None;
+                        this.command_assist.dismiss_pending_egress_confirm();
                         cx.notify();
                     })),
                 ),
@@ -2996,6 +3264,55 @@ mod tests {
             }
         }
 
+        fn grant_nl_egress(&mut self) {
+            let grant = build_command_assist_egress_grant(
+                &self.settings,
+                &self.llm_cfg,
+                PreRequestPurpose::NlConversion,
+            )
+            .expect("build nl egress grant");
+            self.settings.online_egress_confirmed_scope = Some(grant.endpoint_scope.clone());
+            self.settings.nl_egress_grant = Some(grant);
+        }
+
+        fn grant_prefix_egress(&mut self) {
+            let grant = build_command_assist_egress_grant(
+                &self.settings,
+                &self.llm_cfg,
+                PreRequestPurpose::PrefixPrediction,
+            )
+            .expect("build prefix egress grant");
+            self.settings.online_egress_confirmed_scope = Some(grant.endpoint_scope.clone());
+            self.settings.prefix_egress_grant = Some(grant);
+        }
+
+        fn approve_pending_egress(&mut self) -> Option<EgressApprovalOutcome> {
+            let outcome = self
+                .state
+                .apply_pending_egress_approval(&mut self.settings, &self.llm_cfg)?;
+            if let EgressApprovalOutcome::Granted(ref pending) = outcome
+                && pending.purpose == PreRequestPurpose::PrefixPrediction
+                && let Some(ref resume_input) = pending.resume_original_input
+                && self.input_text == *resume_input
+            {
+                let shell_hint = pending
+                    .resume_shell_hint
+                    .as_deref()
+                    .unwrap_or("bash")
+                    .to_owned();
+                self.state.handle_input_changed(
+                    &self.store,
+                    &self.settings,
+                    &self.llm_cfg,
+                    &self.snippets,
+                    &self.ctx,
+                    &self.input_text,
+                    &shell_hint,
+                );
+            }
+            Some(outcome)
+        }
+
         fn type_text(&mut self, text: &str) {
             self.input_text = text.to_owned();
             self.state.ime_composing = self.ctx.ime_composing;
@@ -3113,9 +3430,9 @@ mod tests {
         });
 
         let mut harness = AssistTestHarness::new(&server.base_url);
-        // 即使端点已经配置且外发范围已预置，只要默认关闭在线开关，全流程 HTTP 请求数必须恒为 0。
-        let scope = CredentialEndpointScope::from_url(&server.base_url).unwrap();
-        harness.settings.online_egress_confirmed_scope = Some(scope);
+        // 即使端点已经配置且两种外发授权均已预置，只要默认关闭在线开关，全流程 HTTP 请求数必须恒为 0。
+        harness.grant_nl_egress();
+        harness.grant_prefix_egress();
         assert!(!harness.settings.nl_online_convert_enabled);
         assert!(!harness.settings.llm_prediction_prefix_egress_enabled);
 
@@ -3207,11 +3524,11 @@ mod tests {
         });
 
         let mut harness = AssistTestHarness::new(&server.base_url);
-        let scope = CredentialEndpointScope::from_url(&server.base_url).unwrap();
         harness.settings.nl_online_convert_enabled = true;
         harness.settings.llm_prediction_prefix_egress_enabled = true;
         harness.settings.llm_prediction_debounce_ms = 250;
-        harness.settings.online_egress_confirmed_scope = Some(scope);
+        harness.grant_nl_egress();
+        harness.grant_prefix_egress();
 
         // 1. 广播模式：同时禁止预测与在线转换。
         harness.ctx.broadcast_mode = true;
@@ -3313,7 +3630,7 @@ mod tests {
         );
 
         // 7. 未确认外发范围时必须先弹出确认横幅，不得静默发包。
-        harness.settings.online_egress_confirmed_scope = None;
+        harness.settings.clear_egress_grants();
         harness.type_text("# 查看磁盘空间");
         assert_eq!(
             harness.trigger_nl_convert(),
@@ -3343,9 +3660,8 @@ mod tests {
                 );
             });
             let mut harness = AssistTestHarness::new(&server.base_url);
-            let scope = CredentialEndpointScope::from_url(&server.base_url).unwrap();
             harness.settings.nl_online_convert_enabled = true;
-            harness.settings.online_egress_confirmed_scope = Some(scope);
+            harness.grant_nl_egress();
 
             harness.type_text("# 查看磁盘空间");
             harness.press_enter();
@@ -3383,9 +3699,8 @@ mod tests {
                 );
             });
             let mut harness = AssistTestHarness::new(&server.base_url);
-            let scope = CredentialEndpointScope::from_url(&server.base_url).unwrap();
             harness.settings.nl_online_convert_enabled = true;
-            harness.settings.online_egress_confirmed_scope = Some(scope);
+            harness.grant_nl_egress();
 
             harness.ctx.ime_composing = true;
             harness.type_text("chakan");
@@ -3403,9 +3718,8 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(800));
             });
             let mut harness = AssistTestHarness::new(&server.base_url);
-            let scope = CredentialEndpointScope::from_url(&server.base_url).unwrap();
             harness.settings.nl_online_convert_enabled = true;
-            harness.settings.online_egress_confirmed_scope = Some(scope);
+            harness.grant_nl_egress();
             harness
                 .state
                 .set_timeout_override(Some(Duration::from_millis(120)));
@@ -3440,9 +3754,8 @@ mod tests {
                 );
             });
             let mut harness = AssistTestHarness::new(&server.base_url);
-            let scope = CredentialEndpointScope::from_url(&server.base_url).unwrap();
             harness.settings.nl_online_convert_enabled = true;
-            harness.settings.online_egress_confirmed_scope = Some(scope);
+            harness.grant_nl_egress();
 
             // 会话 A 发起在线转换
             harness.type_text("# 清理旧缓存");
@@ -3705,5 +4018,275 @@ mod tests {
 
         assert!(parse_llm_candidates_json(r#"{"candidates":[]}"#, 3).is_err());
         assert!(parse_llm_candidates_json("no json here", 3).is_err());
+    }
+
+    #[test]
+    fn prefix_prediction_only_user_gets_independent_first_time_authorization_and_zero_egress_before_confirm()
+     {
+        let server = MockLlmServer::start(|_req, stream| {
+            write_json_completion_response(
+                stream,
+                r#"{"candidates":[{"command":"systemctl status nginx","explanation":"检查 nginx 状态"}]}"#,
+            );
+        });
+
+        let mut harness = AssistTestHarness::new(&server.base_url);
+        // 新用户仅开启前缀预测，未开启在线描述转命令，且无任何历史授权。
+        harness.settings.nl_online_convert_enabled = false;
+        harness.settings.llm_prediction_prefix_egress_enabled = true;
+        harness.settings.llm_prediction_debounce_ms = 250;
+        assert!(harness.settings.prefix_egress_grant.is_none());
+        assert!(harness.settings.nl_egress_grant.is_none());
+
+        // 即使存在旧版 online_egress_confirmed_scope，缺少独立用途授权前也必须 fail-closed 拦截。
+        harness.settings.online_egress_confirmed_scope =
+            Some(CredentialEndpointScope::from_url(&server.base_url).unwrap());
+
+        // 1. 首次键入前缀：必须弹出针对 PrefixPrediction 的独立首次确认横幅，不得挂载防抖请求。
+        harness.type_text("sys");
+        assert!(harness.state.pending_llm_prefix.is_none());
+        let confirm = harness
+            .state
+            .pending_egress_confirm
+            .as_ref()
+            .expect("prefix-only user must receive independent first-time egress confirmation");
+        assert_eq!(confirm.purpose, PreRequestPurpose::PrefixPrediction);
+        assert!(!confirm.include_terminal_context);
+        assert_eq!(confirm.terminal_context_lines, 0);
+        assert_eq!(confirm.model_display, "gpt-fast");
+
+        // 等待超过防抖延迟并轮询，未确认前出站 HTTP 请求数必须严格为 0。
+        std::thread::sleep(Duration::from_millis(300));
+        harness.poll_once();
+        assert_eq!(server.hit_count(), 0);
+
+        // 2. 点击取消后不再对同一端点+模型重复弹窗，且依然零发包，本地候选恢复可用。
+        harness.state.dismiss_pending_egress_confirm();
+        assert!(harness.settings.prefix_egress_grant.is_none());
+        harness.type_text("syst");
+        assert!(harness.state.pending_egress_confirm.is_none());
+        assert!(harness.state.pending_llm_prefix.is_none());
+        assert!(harness.state.is_popover_open());
+        std::thread::sleep(Duration::from_millis(280));
+        harness.poll_once();
+        assert_eq!(server.hit_count(), 0);
+
+        // 3. 重置折叠标记并再次触发，用户显式确认前缀预测授权：仅写入 prefix_egress_grant，绝不连带授予 nl_egress_grant。
+        harness.state.reset_prefix_confirm_dismissal();
+        harness.type_text("sys");
+        assert!(matches!(
+            harness
+                .state
+                .pending_egress_confirm
+                .as_ref()
+                .map(|c| c.purpose),
+            Some(PreRequestPurpose::PrefixPrediction)
+        ));
+        let approved = harness
+            .approve_pending_egress()
+            .expect("approve prefix egress");
+        assert!(matches!(approved, EgressApprovalOutcome::Granted(_)));
+        assert!(harness.settings.prefix_egress_grant.is_some());
+        assert!(harness.settings.nl_egress_grant.is_none());
+        assert!(harness.state.pending_llm_prefix.is_some());
+
+        // 4. 防抖到期后发起前缀预测请求并写入候选列表。
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            harness.poll_once();
+            if harness
+                .state
+                .popover_items
+                .iter()
+                .any(|item| item.source == AssistCandidateSource::LlmCompletion)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(server.hit_count(), 1);
+        assert!(
+            harness
+                .state
+                .popover_items
+                .iter()
+                .any(|item| item.command == "systemctl status nginx"
+                    && item.source == AssistCandidateSource::LlmCompletion)
+        );
+
+        // 5. 后续开启在线描述转命令时，仅有的 prefix_egress_grant 不得免确认放行 NL 转换。
+        harness.settings.nl_online_convert_enabled = true;
+        harness.type_text("# 查看 nginx 服务状态");
+        assert_eq!(
+            harness.trigger_nl_convert(),
+            NlStartDecision::NeedEgressConfirm
+        );
+        assert_eq!(
+            harness
+                .state
+                .pending_egress_confirm
+                .as_ref()
+                .map(|c| c.purpose),
+            Some(PreRequestPurpose::NlConversion)
+        );
+        assert_eq!(server.hit_count(), 1);
+    }
+
+    #[test]
+    fn expanding_context_lines_or_changing_model_or_endpoint_forces_reconfirmation() {
+        let server = MockLlmServer::start(|_req, stream| {
+            write_json_completion_response(
+                stream,
+                r#"{"candidates":[{"command":"df -h","explanation":"检查磁盘空间"}]}"#,
+            );
+        });
+
+        let mut harness = AssistTestHarness::new(&server.base_url);
+        harness.settings.nl_online_convert_enabled = true;
+        harness.settings.nl_include_terminal_context = false;
+        harness.settings.nl_terminal_context_lines = 20;
+
+        // 1. 首次不带终端上下文批准 NL 转换。
+        harness.type_text("# 查看磁盘空间");
+        assert_eq!(
+            harness.trigger_nl_convert(),
+            NlStartDecision::NeedEgressConfirm
+        );
+        let first_confirm = harness
+            .state
+            .pending_egress_confirm
+            .as_ref()
+            .expect("first NL confirm");
+        assert_eq!(first_confirm.purpose, PreRequestPurpose::NlConversion);
+        assert!(!first_confirm.include_terminal_context);
+        assert_eq!(first_confirm.terminal_context_lines, 0);
+        assert!(!first_confirm.scope_expanded);
+        assert!(matches!(
+            harness.approve_pending_egress(),
+            Some(EgressApprovalOutcome::Granted(_))
+        ));
+        assert!(harness.settings.prefix_egress_grant.is_none());
+
+        assert!(matches!(
+            harness.trigger_nl_convert(),
+            NlStartDecision::StartOnline { .. }
+        ));
+        let _ = harness.wait_nl_outcome(Duration::from_secs(3));
+        assert_eq!(server.hit_count(), 1);
+
+        // 2. 开启附带终端上下文（20 行）：范围扩大，必须重新提示确认且零新增请求。
+        harness.settings.nl_include_terminal_context = true;
+        harness.settings.nl_terminal_context_lines = 20;
+        harness.type_text("# 查看磁盘空间");
+        assert_eq!(
+            harness.trigger_nl_convert(),
+            NlStartDecision::NeedEgressConfirm
+        );
+        let ctx_confirm = harness
+            .state
+            .pending_egress_confirm
+            .as_ref()
+            .expect("reconfirm when enabling terminal context");
+        assert!(ctx_confirm.include_terminal_context);
+        assert_eq!(ctx_confirm.terminal_context_lines, 20);
+        assert!(ctx_confirm.scope_expanded);
+        assert_eq!(server.hit_count(), 1);
+
+        // 若在横幅展示期间后台又把行数改大到 45，点击旧横幅批准必须拒绝（防 TOCTOU 越界授权）。
+        harness.settings.nl_terminal_context_lines = 45;
+        assert_eq!(
+            harness.approve_pending_egress(),
+            Some(EgressApprovalOutcome::ScopeChanged)
+        );
+        assert_eq!(server.hit_count(), 1);
+
+        // 恢复为 20 行并重新触发、批准。
+        harness.settings.nl_terminal_context_lines = 20;
+        assert_eq!(
+            harness.trigger_nl_convert(),
+            NlStartDecision::NeedEgressConfirm
+        );
+        assert!(matches!(
+            harness.approve_pending_egress(),
+            Some(EgressApprovalOutcome::Granted(_))
+        ));
+        assert!(matches!(
+            harness.trigger_nl_convert(),
+            NlStartDecision::StartOnline { .. }
+        ));
+        let _ = harness.wait_nl_outcome(Duration::from_secs(3));
+        assert_eq!(server.hit_count(), 2);
+
+        // 3. 缩小上下文行数（20 -> 10）或关闭上下文属于缩小范围，不需重复弹窗。
+        harness.settings.nl_terminal_context_lines = 10;
+        harness.type_text("# 查看磁盘空间");
+        assert!(matches!(
+            harness.trigger_nl_convert(),
+            NlStartDecision::StartOnline { .. }
+        ));
+        let _ = harness.wait_nl_outcome(Duration::from_secs(3));
+        assert_eq!(server.hit_count(), 3);
+
+        // 4. 增大上下文行数（20 -> 40）属于扩大范围，必须强制重新提示确认且未确认前不发包。
+        harness.settings.nl_terminal_context_lines = 40;
+        harness.type_text("# 查看磁盘空间");
+        assert_eq!(
+            harness.trigger_nl_convert(),
+            NlStartDecision::NeedEgressConfirm
+        );
+        let expand_confirm = harness
+            .state
+            .pending_egress_confirm
+            .as_ref()
+            .expect("reconfirm when increasing context lines");
+        assert!(expand_confirm.include_terminal_context);
+        assert_eq!(expand_confirm.terminal_context_lines, 40);
+        assert!(expand_confirm.scope_expanded);
+        assert_eq!(server.hit_count(), 3);
+
+        assert!(matches!(
+            harness.approve_pending_egress(),
+            Some(EgressApprovalOutcome::Granted(_))
+        ));
+        assert!(matches!(
+            harness.trigger_nl_convert(),
+            NlStartDecision::StartOnline { .. }
+        ));
+        let _ = harness.wait_nl_outcome(Duration::from_secs(3));
+        assert_eq!(server.hit_count(), 4);
+
+        // 5. 切换模型（fast_model）必须使 NL 与前缀预测授权均失效并要求重新确认。
+        harness.grant_prefix_egress();
+        harness.settings.llm_prediction_prefix_egress_enabled = true;
+        harness.llm_cfg.fast_model = "gpt-fast-v2".to_owned();
+        harness.type_text("git ");
+        assert!(harness.state.pending_llm_prefix.is_none());
+        assert!(matches!(
+            harness.state.pending_egress_confirm.as_ref(),
+            Some(c) if c.purpose == PreRequestPurpose::PrefixPrediction
+                && c.model_display == "gpt-fast-v2"
+                && c.scope_expanded
+        ));
+        harness.type_text("# 查看磁盘空间");
+        assert_eq!(
+            harness.trigger_nl_convert(),
+            NlStartDecision::NeedEgressConfirm
+        );
+        assert!(matches!(
+            harness.state.pending_egress_confirm.as_ref(),
+            Some(c) if c.purpose == PreRequestPurpose::NlConversion
+                && c.model_display == "gpt-fast-v2"
+                && c.scope_expanded
+        ));
+
+        // 6. 切换端点 URL 同样强制重新确认且零额外请求。
+        harness.llm_cfg.fast_model = "gpt-fast".to_owned();
+        harness.llm_cfg.base_url = "https://other.endpoint.example/v1".to_owned();
+        harness.type_text("# 查看磁盘空间");
+        assert_eq!(
+            harness.trigger_nl_convert(),
+            NlStartDecision::NeedEgressConfirm
+        );
+        assert_eq!(server.hit_count(), 4);
     }
 }

@@ -2,11 +2,11 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use core_model::{
-    AuditEvent, BuiltinAssistantPolicy, ExternalMcpServerPolicy, Host, LlmConfig,
+    AuditEvent, BuiltinAssistantPolicy, ExternalMcpServerPolicy, Host, HostProtocol, LlmConfig,
     McpServerSettings, PortForward, Snippet, WorkspaceData, validate_sftp_allowed_root,
 };
 use nebulaterm_ai::{
-    RiskAssessment, RiskLevel, assess_command, assess_sftp_delete,
+    RiskAssessment, RiskLevel, RiskReason, assess_command, assess_sftp_delete,
     mcp::{
         protocol::{
             APPROVAL_REQUIRED, INTERNAL_ERROR, ImplementationInfo, McpCallToolResult,
@@ -37,17 +37,66 @@ const MAX_SEND_COMMAND_WAIT_MS: u64 = 10_000;
 pub const DEFAULT_APPROVAL_TICKET_TTL: Duration = Duration::from_secs(120);
 /// 单个待处理 MCP 写工具请求阻塞等待审批的默认超时。
 pub const DEFAULT_APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(125);
+/// 已终态票据防重放墓碑默认保留时长（仅保留 `ticket_id` 与终态标签，不含任何动作正文或终端快照）。
+const DEFAULT_TICKET_TOMBSTONE_TTL: Duration = Duration::from_secs(300);
+/// 已终态票据防重放墓碑最大容量上限（FIFO 淘汰）。
+const DEFAULT_MAX_TICKET_TOMBSTONES: usize = 1024;
+/// 已关闭/吊销外部 MCP 会话记录保留时长与容量上限。
+const DEFAULT_CLOSED_MCP_SESSION_TTL: Duration = Duration::from_secs(600);
+const DEFAULT_MAX_CLOSED_MCP_SESSIONS: usize = 4096;
 /// SFTP 工具如实声明的替换语义标识（原子覆盖或带备份回滚两步替换）。
 pub const SFTP_REPLACE_SEMANTICS_DESC: &str = "atomic_overwrite_or_backup_swap_rollback";
+
+/// 每轮内置助手对话固定的可读目标绑定（与 `window_id` 共同组成四元组
+/// `(window_id, session_id, host_id, connection_generation)`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BuiltinTurnTarget {
+    pub session_id: Option<String>,
+    pub host_id: Option<String>,
+    pub connection_generation: Option<u64>,
+}
 
 /// 工具与资源调用方身份（严格区分外部 MCP 客户端与内置 AI 助手）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolCaller {
-    ExternalMcp { session_id: String },
-    BuiltinAssistant { turn_id: String, window_id: u64 },
+    ExternalMcp {
+        session_id: String,
+    },
+    BuiltinAssistant {
+        turn_id: String,
+        window_id: u64,
+        /// 每轮对话固定绑定的可读目标；`Some(...)` 严格锁定四元组，`None` 兼容窗口级构造但绝不跨窗读取。
+        bound_target: Option<BuiltinTurnTarget>,
+    },
 }
 
 impl ToolCaller {
+    pub fn builtin_assistant(turn_id: impl Into<String>, window_id: u64) -> Self {
+        Self::BuiltinAssistant {
+            turn_id: turn_id.into(),
+            window_id,
+            bound_target: None,
+        }
+    }
+
+    pub fn builtin_assistant_bound(
+        turn_id: impl Into<String>,
+        window_id: u64,
+        session_id: Option<String>,
+        host_id: Option<String>,
+        connection_generation: Option<u64>,
+    ) -> Self {
+        Self::BuiltinAssistant {
+            turn_id: turn_id.into(),
+            window_id,
+            bound_target: Some(BuiltinTurnTarget {
+                session_id,
+                host_id,
+                connection_generation,
+            }),
+        }
+    }
+
     pub fn is_external_mcp(&self) -> bool {
         matches!(self, Self::ExternalMcp { .. })
     }
@@ -62,6 +111,13 @@ impl ToolCaller {
     pub fn window_id(&self) -> Option<u64> {
         match self {
             Self::BuiltinAssistant { window_id, .. } => Some(*window_id),
+            Self::ExternalMcp { .. } => None,
+        }
+    }
+
+    pub fn bound_target(&self) -> Option<&BuiltinTurnTarget> {
+        match self {
+            Self::BuiltinAssistant { bound_target, .. } => bound_target.as_ref(),
             Self::ExternalMcp { .. } => None,
         }
     }
@@ -325,7 +381,97 @@ impl TurnQuotaTracker {
     }
 }
 
-/// 一次性写操作审批票据（绑定工作区、窗口、会话、连接代次、参数摘要、策略代次与到期时间）。
+/// SFTP/主机审批票据冻结的不可变连接目标快照（绑定地址、端口、用户、跳板、认证身份、协议与允许根目录）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SftpHostSnapshot {
+    pub host_id: String,
+    pub label: String,
+    pub protocol: HostProtocol,
+    pub address: String,
+    pub port: u16,
+    pub username: String,
+    pub jump_host: Option<String>,
+    pub identity_file: Option<PathBuf>,
+    pub has_saved_password: bool,
+    pub ai_sftp_allowed_roots: Vec<String>,
+    pub config_fingerprint: String,
+}
+
+impl SftpHostSnapshot {
+    pub fn from_host(host: &Host) -> Self {
+        let fingerprint_val = serde_json::json!({
+            "host_id": host.id,
+            "protocol": host.protocol.label(),
+            "address": host.address,
+            "port": host.port,
+            "username": host.username,
+            "jump_host": host.jump_host,
+            "identity_file": host
+                .identity_file
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            "has_saved_password": host.has_saved_password,
+            "ai_sftp_allowed_roots": host.ai_sftp_allowed_roots,
+        });
+        Self {
+            host_id: host.id.clone(),
+            label: host.label.clone(),
+            protocol: host.protocol,
+            address: host.address.clone(),
+            port: host.port,
+            username: host.username.clone(),
+            jump_host: host.jump_host.clone(),
+            identity_file: host.identity_file.clone(),
+            has_saved_password: host.has_saved_password,
+            ai_sftp_allowed_roots: host.ai_sftp_allowed_roots.clone(),
+            config_fingerprint: canonical_json_sha256(&fingerprint_val),
+        }
+    }
+
+    pub fn matches_host(&self, current: &Host) -> bool {
+        self.host_id == current.id
+            && self.protocol == current.protocol
+            && self.address == current.address
+            && self.port == current.port
+            && self.username == current.username
+            && self.jump_host == current.jump_host
+            && self.identity_file == current.identity_file
+            && self.has_saved_password == current.has_saved_password
+            && self.ai_sftp_allowed_roots == current.ai_sftp_allowed_roots
+    }
+
+    pub fn endpoint_display(&self) -> String {
+        let base = if self.username.trim().is_empty() {
+            format!("{}:{}", self.address, self.port)
+        } else {
+            format!("{}@{}:{}", self.username, self.address, self.port)
+        };
+        match self.jump_host.as_deref().filter(|j| !j.trim().is_empty()) {
+            Some(jump) => format!("{base} (via {jump})"),
+            None => base,
+        }
+    }
+
+    pub fn target_display(&self) -> String {
+        let endpoint = self.endpoint_display();
+        if self.label.trim().is_empty() {
+            format!("{endpoint} ({})", self.host_id)
+        } else {
+            format!("{} · {endpoint}", self.label)
+        }
+    }
+
+    pub fn auth_mode_label(&self) -> &'static str {
+        match (self.identity_file.is_some(), self.has_saved_password) {
+            (true, true) => "identity_file+saved_password",
+            (true, false) => "identity_file",
+            (false, true) => "saved_password",
+            (false, false) => "agent_or_default",
+        }
+    }
+}
+
+/// 一次性写操作或敏感正文读取审批票据（绑定工作区、窗口、会话、主机快照、连接代次、参数摘要、策略代次与到期时间）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalTicket {
     pub ticket_id: String,
@@ -335,6 +481,10 @@ pub struct ApprovalTicket {
     pub window_id: u64,
     pub target_session_id: Option<String>,
     pub target_host_id: Option<String>,
+    /// 签票时冻结的目标展示文本（SFTP 含 `user@address:port[ (via jump)]`，命令库含名称与 ID）。
+    pub target_display: Option<String>,
+    /// SFTP/远端主机操作在签票时冻结的不可变主机配置快照。
+    pub frozen_sftp_host: Option<SftpHostSnapshot>,
     pub expected_conn_generation: Option<u64>,
     pub tool_name: String,
     pub args_display: String,
@@ -346,7 +496,17 @@ pub struct ApprovalTicket {
     pub risk_assessment: RiskAssessment,
 }
 
-/// 写入前在关键区内执行的实时状态复核上下文（防 TOCTOU 竞态）。
+impl ApprovalTicket {
+    /// 是否为敏感正文读取单次授权票据（`sftp_read_file` / `read_snippet_content`）。
+    pub fn is_read_authorization(&self) -> bool {
+        matches!(
+            self.tool_name.as_str(),
+            "sftp_read_file" | "read_snippet_content"
+        )
+    }
+}
+
+/// 写入或敏感读取前在关键区内执行的实时状态复核上下文（防 TOCTOU 竞态）。
 #[derive(Debug, Clone)]
 pub struct PreWriteVerificationContext {
     pub current_workspace_dir: PathBuf,
@@ -360,6 +520,7 @@ pub struct PreWriteVerificationContext {
     pub has_pending_command_queue: bool,
     pub now: Instant,
     pub write_still_allowed: bool,
+    pub host_config_matched: bool,
 }
 
 /// 原子消费与写入前复核拒绝原因。
@@ -401,10 +562,12 @@ impl ApprovalConsumeError {
 }
 
 #[derive(Debug, Clone)]
-enum PendingWriteAction {
+enum PendingTicketAction {
     OpenSession {
         host_id: String,
         window_id: Option<u64>,
+        frozen_host: Option<Box<Host>>,
+        snapshot: Option<SftpHostSnapshot>,
     },
     SendCommand {
         session_id: String,
@@ -412,67 +575,466 @@ enum PendingWriteAction {
         wait_ms: Option<u64>,
     },
     SftpWriteFile {
-        host_id: String,
+        host: Box<Host>,
+        snapshot: SftpHostSnapshot,
         path: String,
         content: String,
     },
     SftpMkdir {
-        host_id: String,
+        host: Box<Host>,
+        snapshot: SftpHostSnapshot,
         path: String,
     },
     SftpDelete {
-        host_id: String,
+        host: Box<Host>,
+        snapshot: SftpHostSnapshot,
         path: String,
         is_dir: Option<bool>,
     },
+    SftpReadFile {
+        host: Box<Host>,
+        snapshot: SftpHostSnapshot,
+        path: String,
+        max_bytes: usize,
+    },
+    ReadSnippetContent {
+        snippet_id: String,
+        snippet_name: String,
+        snippet_group: String,
+    },
 }
 
-fn format_action_args_display(action: &PendingWriteAction) -> String {
+fn format_action_args_display(action: &PendingTicketAction) -> String {
     match action {
-        PendingWriteAction::OpenSession { host_id, window_id } => match window_id {
-            Some(wid) => format!("host_id={host_id}\nwindow_id={wid}"),
-            None => format!("host_id={host_id}"),
-        },
-        PendingWriteAction::SendCommand {
+        PendingTicketAction::OpenSession {
+            host_id,
+            window_id,
+            snapshot,
+            ..
+        } => {
+            let mut lines = Vec::new();
+            if let Some(snap) = snapshot {
+                lines.push(format!("target={}", snap.endpoint_display()));
+                lines.push(format!("protocol={}", snap.protocol.label()));
+                lines.push(format!("auth={}", snap.auth_mode_label()));
+            }
+            lines.push(format!("host_id={host_id}"));
+            if let Some(wid) = window_id {
+                lines.push(format!("window_id={wid}"));
+            }
+            lines.join("\n")
+        }
+        PendingTicketAction::SendCommand {
             command, wait_ms, ..
         } => match wait_ms.filter(|ms| *ms > 0) {
             Some(ms) => format!("{command}\n\n[wait_ms={ms}]"),
             None => command.clone(),
         },
-        PendingWriteAction::SftpWriteFile {
-            host_id,
+        PendingTicketAction::SftpWriteFile {
+            snapshot,
             path,
             content,
-        } => format!("host_id={host_id}\npath={path}\nbytes={}", content.len()),
-        PendingWriteAction::SftpMkdir { host_id, path } => {
-            format!("host_id={host_id}\npath={path}")
-        }
-        PendingWriteAction::SftpDelete {
-            host_id,
+            ..
+        } => format!(
+            "target={}\nhost_id={}\nprotocol={}\nauth={}\npath={}\nbytes={}",
+            snapshot.endpoint_display(),
+            snapshot.host_id,
+            snapshot.protocol.label(),
+            snapshot.auth_mode_label(),
+            path,
+            content.len()
+        ),
+        PendingTicketAction::SftpMkdir { snapshot, path, .. } => format!(
+            "target={}\nhost_id={}\nprotocol={}\nauth={}\npath={}",
+            snapshot.endpoint_display(),
+            snapshot.host_id,
+            snapshot.protocol.label(),
+            snapshot.auth_mode_label(),
+            path
+        ),
+        PendingTicketAction::SftpDelete {
+            snapshot,
             path,
             is_dir,
-        } => match is_dir {
-            Some(true) => format!("host_id={host_id}\npath={path}\ntype=directory"),
-            Some(false) => format!("host_id={host_id}\npath={path}\ntype=file"),
-            None => format!("host_id={host_id}\npath={path}"),
-        },
+            ..
+        } => {
+            let mut base = format!(
+                "target={}\nhost_id={}\nprotocol={}\nauth={}\npath={}",
+                snapshot.endpoint_display(),
+                snapshot.host_id,
+                snapshot.protocol.label(),
+                snapshot.auth_mode_label(),
+                path
+            );
+            match is_dir {
+                Some(true) => base.push_str("\ntype=directory"),
+                Some(false) => base.push_str("\ntype=file"),
+                None => {}
+            }
+            base
+        }
+        PendingTicketAction::SftpReadFile {
+            snapshot,
+            path,
+            max_bytes,
+            ..
+        } => format!(
+            "target={}\nhost_id={}\nprotocol={}\nauth={}\npath={}\nmax_bytes={max_bytes}\nscope=single_use_read",
+            snapshot.endpoint_display(),
+            snapshot.host_id,
+            snapshot.protocol.label(),
+            snapshot.auth_mode_label(),
+            path
+        ),
+        PendingTicketAction::ReadSnippetContent {
+            snippet_id,
+            snippet_name,
+            snippet_group,
+        } => format!(
+            "snippet_id={snippet_id}\nname={snippet_name}\ngroup={snippet_group}\nscope=single_use_read"
+        ),
+    }
+}
+
+fn format_action_target_display(action: &PendingTicketAction) -> Option<String> {
+    match action {
+        PendingTicketAction::OpenSession { snapshot, .. } => {
+            snapshot.as_ref().map(SftpHostSnapshot::target_display)
+        }
+        PendingTicketAction::SendCommand { .. } => None,
+        PendingTicketAction::SftpWriteFile { snapshot, .. }
+        | PendingTicketAction::SftpMkdir { snapshot, .. }
+        | PendingTicketAction::SftpDelete { snapshot, .. }
+        | PendingTicketAction::SftpReadFile { snapshot, .. } => Some(snapshot.target_display()),
+        PendingTicketAction::ReadSnippetContent {
+            snippet_id,
+            snippet_name,
+            ..
+        } => Some(format!("{snippet_name} ({snippet_id})")),
+    }
+}
+
+fn action_frozen_sftp_snapshot(action: &PendingTicketAction) -> Option<SftpHostSnapshot> {
+    match action {
+        PendingTicketAction::OpenSession { snapshot, .. } => snapshot.clone(),
+        PendingTicketAction::SftpWriteFile { snapshot, .. }
+        | PendingTicketAction::SftpMkdir { snapshot, .. }
+        | PendingTicketAction::SftpDelete { snapshot, .. }
+        | PendingTicketAction::SftpReadFile { snapshot, .. } => Some(snapshot.clone()),
+        PendingTicketAction::SendCommand { .. }
+        | PendingTicketAction::ReadSnippetContent { .. } => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TicketTerminalState {
+    Consumed,
+    Cancelled,
+    Expired,
+    PolicyEpochChanged,
+    Rejected(ApprovalConsumeError),
+}
+
+impl TicketTerminalState {
+    fn to_consume_error(self) -> ApprovalConsumeError {
+        match self {
+            Self::Consumed => ApprovalConsumeError::AlreadyConsumed,
+            Self::Cancelled => ApprovalConsumeError::Cancelled,
+            Self::Expired => ApprovalConsumeError::Expired,
+            Self::PolicyEpochChanged => ApprovalConsumeError::PolicyEpochChanged,
+            Self::Rejected(err) => err,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TicketTombstone {
+    terminal_state: TicketTerminalState,
+    recorded_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct ExternalRequestLease {
+    request_tag: u64,
+    session_id: String,
+    is_bridge: bool,
+    server_generation: u64,
+    bearer_token_generation: u64,
+}
+
+struct ExternalRequestGuard<'a> {
+    approvals: &'a ApprovalStore,
+    lease: Option<ExternalRequestLease>,
+}
+
+impl<'a> ExternalRequestGuard<'a> {
+    fn lease(&self) -> Option<&ExternalRequestLease> {
+        self.lease.as_ref()
+    }
+}
+
+impl Drop for ExternalRequestGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            self.approvals.end_external_request(lease.request_tag);
+        }
+    }
+}
+
+struct InFlightExternalRequest {
+    session_id: String,
+    is_bridge: bool,
+    server_generation: u64,
+    bearer_token_generation: u64,
+    revoked: bool,
+    revoke_reason: Option<String>,
+}
+
+struct ExternalSessionState {
+    server_generation: u64,
+    bearer_token_generation: u64,
+    bridge_sessions: HashMap<String, u64>,
+    closed_sessions: HashMap<String, Instant>,
+    closed_order: VecDeque<(String, Instant)>,
+    in_flight: HashMap<u64, InFlightExternalRequest>,
+}
+
+impl ExternalSessionState {
+    fn new() -> Self {
+        Self {
+            server_generation: 0,
+            bearer_token_generation: 0,
+            bridge_sessions: HashMap::new(),
+            closed_sessions: HashMap::new(),
+            closed_order: VecDeque::new(),
+            in_flight: HashMap::new(),
+        }
+    }
+
+    fn prune_closed(&mut self, now: Instant) {
+        while let Some((sid, ts)) = self.closed_order.front() {
+            if now.saturating_duration_since(*ts) <= DEFAULT_CLOSED_MCP_SESSION_TTL
+                && self.closed_sessions.len() <= DEFAULT_MAX_CLOSED_MCP_SESSIONS
+            {
+                break;
+            }
+            let sid = sid.clone();
+            let ts = *ts;
+            self.closed_order.pop_front();
+            if self.closed_sessions.get(&sid).copied() == Some(ts) {
+                self.closed_sessions.remove(&sid);
+            }
+        }
+    }
+
+    fn mark_closed(&mut self, session_id: &str, now: Instant) {
+        self.prune_closed(now);
+        self.bridge_sessions.remove(session_id);
+        self.closed_sessions.insert(session_id.to_string(), now);
+        self.closed_order.push_back((session_id.to_string(), now));
+        while self.closed_sessions.len() > DEFAULT_MAX_CLOSED_MCP_SESSIONS {
+            let Some((old_sid, old_ts)) = self.closed_order.pop_front() else {
+                break;
+            };
+            if self.closed_sessions.get(&old_sid).copied() == Some(old_ts) {
+                self.closed_sessions.remove(&old_sid);
+            }
+        }
+    }
+
+    fn is_lease_revoked(&mut self, lease: &ExternalRequestLease, now: Instant) -> Option<String> {
+        self.prune_closed(now);
+        if self.closed_sessions.contains_key(&lease.session_id) {
+            return Some("MCP session closed; request cancelled".to_string());
+        }
+        if lease.server_generation != self.server_generation {
+            return Some("Local MCP server stopped; request cancelled".to_string());
+        }
+        if !lease.is_bridge && lease.bearer_token_generation != self.bearer_token_generation {
+            return Some("MCP bearer token rotated; request cancelled".to_string());
+        }
+        match self.in_flight.get(&lease.request_tag) {
+            Some(req) if !req.revoked => None,
+            Some(req) => Some(
+                req.revoke_reason
+                    .clone()
+                    .unwrap_or_else(|| "MCP session revoked; request cancelled".to_string()),
+            ),
+            None => Some("MCP request session is no longer active".to_string()),
+        }
+    }
+
+    fn is_ticket_revoked(&self, entry: &StoredTicketEntry, now: Instant) -> bool {
+        let Some(sid) = entry.ticket.caller.mcp_session_id() else {
+            return false;
+        };
+        if self
+            .closed_sessions
+            .get(sid)
+            .is_some_and(|ts| now.saturating_duration_since(*ts) <= DEFAULT_CLOSED_MCP_SESSION_TTL)
+        {
+            return true;
+        }
+        if let Some(sgen) = entry.external_server_generation
+            && sgen != self.server_generation
+        {
+            return true;
+        }
+        if !entry.is_bridge_session
+            && let Some(bgen) = entry.external_bearer_generation
+            && bgen != self.bearer_token_generation
+        {
+            return true;
+        }
+        if let Some(tag) = entry.external_request_tag
+            && self.in_flight.get(&tag).is_none_or(|req| req.revoked)
+        {
+            return true;
+        }
+        false
     }
 }
 
 struct StoredTicketEntry {
     ticket: ApprovalTicket,
-    action: PendingWriteAction,
+    action: Option<PendingTicketAction>,
     pre_write_baseline: Option<String>,
     outcome_payload: Option<WriteOutcomePayload>,
     resolution: Option<std::result::Result<McpCallToolResult, McpRpcError>>,
+    terminal_state: Option<TicketTerminalState>,
+    has_waiter: bool,
+    external_request_tag: Option<u64>,
+    external_server_generation: Option<u64>,
+    external_bearer_generation: Option<u64>,
+    is_bridge_session: bool,
+}
+
+impl StoredTicketEntry {
+    fn clear_payload_and_baseline(&mut self) {
+        self.action = None;
+        self.pre_write_baseline = None;
+        self.outcome_payload = None;
+        self.ticket.args_display.clear();
+        self.ticket.frozen_sftp_host = None;
+        self.ticket.target_display = None;
+    }
+
+    fn clear_action_keep_delivery(&mut self) {
+        self.action = None;
+        self.ticket.args_display.clear();
+        self.ticket.frozen_sftp_host = None;
+        self.ticket.target_display = None;
+    }
 }
 
 struct ApprovalStoreInner {
     policy_epoch: u64,
     tickets: HashMap<String, StoredTicketEntry>,
+    tombstones: HashMap<String, TicketTombstone>,
+    tombstone_order: VecDeque<(String, Instant)>,
+    tombstone_ttl: Duration,
+    max_tombstones: usize,
+    external: ExternalSessionState,
 }
 
-/// 线程安全的审批票据存储与等待调度器。
+impl ApprovalStoreInner {
+    fn prune_tombstones(&mut self, now: Instant) {
+        while let Some((tid, ts)) = self.tombstone_order.front() {
+            if now.saturating_duration_since(*ts) <= self.tombstone_ttl
+                && self.tombstones.len() <= self.max_tombstones
+            {
+                break;
+            }
+            let tid = tid.clone();
+            let ts = *ts;
+            self.tombstone_order.pop_front();
+            if self
+                .tombstones
+                .get(&tid)
+                .is_some_and(|t| t.recorded_at == ts)
+            {
+                self.tombstones.remove(&tid);
+            }
+        }
+    }
+
+    fn record_tombstone(&mut self, ticket_id: String, state: TicketTerminalState, now: Instant) {
+        self.prune_tombstones(now);
+        if self.max_tombstones == 0 {
+            return;
+        }
+        self.tombstones.insert(
+            ticket_id.clone(),
+            TicketTombstone {
+                terminal_state: state,
+                recorded_at: now,
+            },
+        );
+        self.tombstone_order.push_back((ticket_id, now));
+        while self.tombstones.len() > self.max_tombstones {
+            let Some((old_tid, old_ts)) = self.tombstone_order.pop_front() else {
+                break;
+            };
+            if self
+                .tombstones
+                .get(&old_tid)
+                .is_some_and(|t| t.recorded_at == old_ts)
+            {
+                self.tombstones.remove(&old_tid);
+            }
+        }
+    }
+
+    fn prune_expired_waiterless_tickets(&mut self, now: Instant) {
+        let expired_ids: Vec<String> = self
+            .tickets
+            .iter()
+            .filter_map(|(id, entry)| {
+                (!entry.has_waiter && !entry.ticket.consumed && now > entry.ticket.expires_at)
+                    .then_some(id.clone())
+            })
+            .collect();
+        for tid in expired_ids {
+            if self.tickets.remove(&tid).is_some() {
+                self.record_tombstone(tid, TicketTerminalState::Expired, now);
+            }
+        }
+    }
+
+    fn finalize_and_release_entry(
+        &mut self,
+        ticket_id: &str,
+        state: TicketTerminalState,
+        mark_cancelled: bool,
+        waiter_err: Option<McpRpcError>,
+        now: Instant,
+    ) -> bool {
+        let should_evict = {
+            let Some(entry) = self.tickets.get_mut(ticket_id) else {
+                return false;
+            };
+            if mark_cancelled {
+                entry.ticket.cancelled = true;
+            }
+            if entry.terminal_state.is_none() {
+                entry.terminal_state = Some(state);
+            }
+            entry.clear_payload_and_baseline();
+            if let Some(err) = waiter_err
+                && entry.resolution.is_none()
+            {
+                entry.resolution = Some(Err(err));
+            }
+            !entry.has_waiter
+        };
+        if should_evict && self.tickets.remove(ticket_id).is_some() {
+            self.record_tombstone(ticket_id.to_string(), state, now);
+        }
+        true
+    }
+}
+
+/// 线程安全的审批票据存储与等待调度器（含轻量有界墓碑防重放与外部 MCP 会话生命周期登记）。
 pub struct ApprovalStore {
     inner: Mutex<ApprovalStoreInner>,
     cv: Condvar,
@@ -490,9 +1052,31 @@ impl ApprovalStore {
             inner: Mutex::new(ApprovalStoreInner {
                 policy_epoch: initial_policy_epoch,
                 tickets: HashMap::new(),
+                tombstones: HashMap::new(),
+                tombstone_order: VecDeque::new(),
+                tombstone_ttl: DEFAULT_TICKET_TOMBSTONE_TTL,
+                max_tombstones: DEFAULT_MAX_TICKET_TOMBSTONES,
+                external: ExternalSessionState::new(),
             }),
             cv: Condvar::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_tombstone_limits_for_test(&self, ttl: Duration, max_entries: usize) {
+        let mut guard = self.inner.lock().expect("approval store poisoned");
+        guard.tombstone_ttl = ttl;
+        guard.max_tombstones = max_entries;
+        let now = Instant::now();
+        guard.prune_tombstones(now);
+    }
+
+    #[cfg(test)]
+    pub fn tombstone_count(&self) -> usize {
+        let mut guard = self.inner.lock().expect("approval store poisoned");
+        let now = Instant::now();
+        guard.prune_tombstones(now);
+        guard.tombstones.len()
     }
 
     pub fn current_policy_epoch(&self) -> u64 {
@@ -502,18 +1086,115 @@ impl ApprovalStore {
             .policy_epoch
     }
 
-    /// 收紧或变更策略时递增代次，使全部未消费旧票据立即失效并唤醒阻塞等待方。
+    pub fn on_external_session_opened(&self, session_id: &str, is_bridge: bool) {
+        let mut guard = self.inner.lock().expect("approval store poisoned");
+        let now = Instant::now();
+        guard.external.prune_closed(now);
+        if is_bridge {
+            let sgen = guard.external.server_generation;
+            guard
+                .external
+                .bridge_sessions
+                .insert(session_id.to_string(), sgen);
+        }
+    }
+
+    fn begin_external_request(
+        &self,
+        session_id: &str,
+    ) -> std::result::Result<ExternalRequestLease, McpRpcError> {
+        let mut guard = self.inner.lock().expect("approval store poisoned");
+        let now = Instant::now();
+        guard.external.prune_closed(now);
+        if guard.external.closed_sessions.contains_key(session_id) {
+            return Err(McpRpcError::permission_denied(
+                "MCP session has been closed or revoked",
+            ));
+        }
+        let server_generation = guard.external.server_generation;
+        let bearer_token_generation = guard.external.bearer_token_generation;
+        let is_bridge =
+            guard.external.bridge_sessions.get(session_id).copied() == Some(server_generation);
+        let request_tag = next_bridge_request_tag();
+        guard.external.in_flight.insert(
+            request_tag,
+            InFlightExternalRequest {
+                session_id: session_id.to_string(),
+                is_bridge,
+                server_generation,
+                bearer_token_generation,
+                revoked: false,
+                revoke_reason: None,
+            },
+        );
+        Ok(ExternalRequestLease {
+            request_tag,
+            session_id: session_id.to_string(),
+            is_bridge,
+            server_generation,
+            bearer_token_generation,
+        })
+    }
+
+    fn end_external_request(&self, request_tag: u64) {
+        let mut guard = self.inner.lock().expect("approval store poisoned");
+        guard.external.in_flight.remove(&request_tag);
+    }
+
+    fn ensure_external_lease_active(
+        &self,
+        lease: &ExternalRequestLease,
+    ) -> std::result::Result<(), McpRpcError> {
+        let mut guard = self.inner.lock().expect("approval store poisoned");
+        let now = Instant::now();
+        if let Some(reason) = guard.external.is_lease_revoked(lease, now) {
+            return Err(McpRpcError::permission_denied(reason));
+        }
+        Ok(())
+    }
+
+    fn is_external_lease_active(&self, lease: &ExternalRequestLease) -> bool {
+        self.ensure_external_lease_active(lease).is_ok()
+    }
+
+    fn current_external_generations(&self) -> (u64, u64) {
+        let guard = self.inner.lock().expect("approval store poisoned");
+        (
+            guard.external.server_generation,
+            guard.external.bearer_token_generation,
+        )
+    }
+
+    fn is_bridge_session(&self, session_id: &str) -> bool {
+        let guard = self.inner.lock().expect("approval store poisoned");
+        guard.external.bridge_sessions.get(session_id).copied()
+            == Some(guard.external.server_generation)
+    }
+
+    /// 收紧或变更策略时递增代次，使全部未消费旧票据立即失效并释放其正文与快照，同时唤醒阻塞等待方。
     pub fn bump_policy_epoch(&self) -> u64 {
         let epoch = {
             let mut guard = self.inner.lock().expect("approval store poisoned");
+            let now = Instant::now();
             guard.policy_epoch = guard.policy_epoch.saturating_add(1);
             let new_epoch = guard.policy_epoch;
-            for entry in guard.tickets.values_mut() {
-                if !entry.ticket.consumed && entry.resolution.is_none() {
-                    entry.resolution = Some(Err(McpRpcError::permission_denied(
+            let affected_ids: Vec<String> = guard
+                .tickets
+                .iter()
+                .filter_map(|(id, entry)| {
+                    (!entry.ticket.consumed && entry.resolution.is_none()).then_some(id.clone())
+                })
+                .collect();
+            for tid in affected_ids {
+                guard.finalize_and_release_entry(
+                    &tid,
+                    TicketTerminalState::PolicyEpochChanged,
+                    false,
+                    Some(McpRpcError::permission_denied(
                         "Approval ticket invalidated by policy change",
-                    )));
-                }
+                    )),
+                    now,
+                );
             }
             new_epoch
         };
@@ -537,6 +1218,8 @@ impl ApprovalStore {
         ttl: Duration,
     ) -> ApprovalTicket {
         let mut guard = self.inner.lock().expect("approval store poisoned");
+        let now = Instant::now();
+        guard.prune_expired_waiterless_tickets(now);
         let ticket_id = core_model::new_id();
         let request_id = core_model::new_id();
         let ticket = ApprovalTicket {
@@ -547,35 +1230,46 @@ impl ApprovalStore {
             window_id,
             target_session_id,
             target_host_id,
+            target_display: None,
+            frozen_sftp_host: None,
             expected_conn_generation,
             tool_name: tool_name.into(),
             args_display: args.to_string(),
             normalized_args_sha256: canonical_json_sha256(args),
             policy_epoch: guard.policy_epoch,
-            expires_at: Instant::now() + ttl,
+            expires_at: now + ttl,
             consumed: false,
             cancelled: false,
             risk_assessment,
         };
-        let placeholder_action = PendingWriteAction::OpenSession {
+        let placeholder_action = PendingTicketAction::OpenSession {
             host_id: String::new(),
             window_id: None,
+            frozen_host: None,
+            snapshot: None,
         };
         guard.tickets.insert(
             ticket_id,
             StoredTicketEntry {
                 ticket: ticket.clone(),
-                action: placeholder_action,
+                action: Some(placeholder_action),
                 pre_write_baseline: None,
                 outcome_payload: None,
                 resolution: None,
+                terminal_state: None,
+                has_waiter: false,
+                external_request_tag: None,
+                external_server_generation: None,
+                external_bearer_generation: None,
+                is_bridge_session: false,
             },
         );
         ticket
     }
 
+    /// 在同一互斥锁内原子校验外部会话/代次有效后再签发审批票据，杜绝“等待 UI 期间会话关闭/轮换令牌/停服后仍签新票”的竞态。
     #[allow(clippy::too_many_arguments)]
-    fn issue_ticket_with_action(
+    fn issue_ticket_with_action_checked(
         &self,
         caller: ToolCaller,
         workspace_dir: PathBuf,
@@ -587,11 +1281,30 @@ impl ApprovalStore {
         args: &serde_json::Value,
         risk_assessment: RiskAssessment,
         ttl: Duration,
-        action: PendingWriteAction,
-    ) -> ApprovalTicket {
+        action: PendingTicketAction,
+        external_lease: Option<&ExternalRequestLease>,
+    ) -> std::result::Result<ApprovalTicket, McpRpcError> {
         let mut guard = self.inner.lock().expect("approval store poisoned");
+        let now = Instant::now();
+        guard.prune_expired_waiterless_tickets(now);
+
+        if let Some(lease) = external_lease {
+            if let Some(reason) = guard.external.is_lease_revoked(lease, now) {
+                return Err(McpRpcError::permission_denied(reason));
+            }
+        } else if let Some(sid) = caller.mcp_session_id() {
+            guard.external.prune_closed(now);
+            if guard.external.closed_sessions.contains_key(sid) {
+                return Err(McpRpcError::permission_denied(
+                    "MCP session has been closed or revoked",
+                ));
+            }
+        }
+
         let ticket_id = core_model::new_id();
         let request_id = core_model::new_id();
+        let target_display = format_action_target_display(&action);
+        let frozen_sftp_host = action_frozen_sftp_snapshot(&action);
         let ticket = ApprovalTicket {
             ticket_id: ticket_id.clone(),
             request_id,
@@ -600,12 +1313,14 @@ impl ApprovalStore {
             window_id,
             target_session_id,
             target_host_id,
+            target_display,
+            frozen_sftp_host,
             expected_conn_generation,
             tool_name: tool_name.into(),
             args_display: format_action_args_display(&action),
             normalized_args_sha256: canonical_json_sha256(args),
             policy_epoch: guard.policy_epoch,
-            expires_at: Instant::now() + ttl,
+            expires_at: now + ttl,
             consumed: false,
             cancelled: false,
             risk_assessment,
@@ -614,32 +1329,47 @@ impl ApprovalStore {
             ticket_id,
             StoredTicketEntry {
                 ticket: ticket.clone(),
-                action,
+                action: Some(action),
                 pre_write_baseline: None,
                 outcome_payload: None,
                 resolution: None,
+                terminal_state: None,
+                has_waiter: true,
+                external_request_tag: external_lease.map(|l| l.request_tag),
+                external_server_generation: external_lease.map(|l| l.server_generation),
+                external_bearer_generation: external_lease
+                    .and_then(|l| (!l.is_bridge).then_some(l.bearer_token_generation)),
+                is_bridge_session: external_lease.is_some_and(|l| l.is_bridge),
             },
         );
-        ticket
+        Ok(ticket)
     }
 
     pub fn cancel_by_window(&self, window_id: u64) -> usize {
         let count = {
             let mut guard = self.inner.lock().expect("approval store poisoned");
-            let mut n = 0usize;
-            for entry in guard.tickets.values_mut() {
-                if entry.ticket.window_id == window_id
-                    && !entry.ticket.consumed
-                    && !entry.ticket.cancelled
-                {
-                    entry.ticket.cancelled = true;
-                    if entry.resolution.is_none() {
-                        entry.resolution = Some(Err(McpRpcError::permission_denied(
-                            "Initiating window closed; pending approval cancelled",
-                        )));
-                    }
-                    n += 1;
-                }
+            let now = Instant::now();
+            let ids: Vec<String> = guard
+                .tickets
+                .iter()
+                .filter_map(|(id, entry)| {
+                    (entry.ticket.window_id == window_id
+                        && !entry.ticket.consumed
+                        && !entry.ticket.cancelled)
+                        .then_some(id.clone())
+                })
+                .collect();
+            let n = ids.len();
+            for tid in ids {
+                guard.finalize_and_release_entry(
+                    &tid,
+                    TicketTerminalState::Cancelled,
+                    true,
+                    Some(McpRpcError::permission_denied(
+                        "Initiating window closed; pending approval cancelled",
+                    )),
+                    now,
+                );
             }
             n
         };
@@ -649,49 +1379,163 @@ impl ApprovalStore {
         count
     }
 
+    /// 外部 MCP 会话关闭时原子标记会话已撤销、中止该会话所有在途等待，并取消其未决票据。
     pub fn cancel_by_mcp_session(&self, session_id: &str) -> usize {
         let count = {
             let mut guard = self.inner.lock().expect("approval store poisoned");
-            let mut n = 0usize;
-            for entry in guard.tickets.values_mut() {
-                if entry.ticket.caller.mcp_session_id() == Some(session_id)
-                    && !entry.ticket.consumed
-                    && !entry.ticket.cancelled
-                {
-                    entry.ticket.cancelled = true;
-                    if entry.resolution.is_none() {
-                        entry.resolution = Some(Err(McpRpcError::permission_denied(
-                            "MCP session closed; pending approval cancelled",
-                        )));
-                    }
-                    n += 1;
+            let now = Instant::now();
+            guard.external.mark_closed(session_id, now);
+            let mut revoked_in_flight = 0usize;
+            for req in guard.external.in_flight.values_mut() {
+                if req.session_id == session_id && !req.revoked {
+                    req.revoked = true;
+                    req.revoke_reason =
+                        Some("MCP session closed; in-flight request cancelled".to_string());
+                    revoked_in_flight += 1;
                 }
             }
-            n
+            let ids: Vec<String> = guard
+                .tickets
+                .iter()
+                .filter_map(|(id, entry)| {
+                    (entry.ticket.caller.mcp_session_id() == Some(session_id)
+                        && !entry.ticket.consumed
+                        && !entry.ticket.cancelled)
+                        .then_some(id.clone())
+                })
+                .collect();
+            let cancelled_tickets = ids.len();
+            for tid in ids {
+                guard.finalize_and_release_entry(
+                    &tid,
+                    TicketTerminalState::Cancelled,
+                    true,
+                    Some(McpRpcError::permission_denied(
+                        "MCP session closed; pending approval cancelled",
+                    )),
+                    now,
+                );
+            }
+            cancelled_tickets.saturating_add(revoked_in_flight)
         };
-        if count > 0 {
-            self.cv.notify_all();
-        }
+        self.cv.notify_all();
+        count
+    }
+
+    /// 轮换长效 Bearer Token 时递增代次，原子撤销全部非桥接外部在途请求与未决票据（保留 `bridge_token` 会话）。
+    pub fn cancel_external_for_bearer_rotation(&self) -> usize {
+        let count = {
+            let mut guard = self.inner.lock().expect("approval store poisoned");
+            let now = Instant::now();
+            guard.external.bearer_token_generation =
+                guard.external.bearer_token_generation.saturating_add(1);
+            let mut revoked_in_flight = 0usize;
+            for req in guard.external.in_flight.values_mut() {
+                if !req.is_bridge && !req.revoked {
+                    req.revoked = true;
+                    req.revoke_reason =
+                        Some("MCP bearer token rotated; in-flight request cancelled".to_string());
+                    revoked_in_flight += 1;
+                }
+            }
+            let ids: Vec<String> = guard
+                .tickets
+                .iter()
+                .filter_map(|(id, entry)| {
+                    (entry.ticket.caller.is_external_mcp()
+                        && !entry.is_bridge_session
+                        && !entry.ticket.consumed
+                        && !entry.ticket.cancelled)
+                        .then_some(id.clone())
+                })
+                .collect();
+            let cancelled_tickets = ids.len();
+            for tid in ids {
+                guard.finalize_and_release_entry(
+                    &tid,
+                    TicketTerminalState::Cancelled,
+                    true,
+                    Some(McpRpcError::permission_denied(
+                        "MCP bearer token rotated; pending approval cancelled",
+                    )),
+                    now,
+                );
+            }
+            cancelled_tickets.saturating_add(revoked_in_flight)
+        };
+        self.cv.notify_all();
+        count
+    }
+
+    /// 停止本地 MCP Server 时递增服务与令牌代次，原子撤销全部外部在途请求（含桥接会话）与未决票据。
+    pub fn cancel_all_external_for_server_stop(&self) -> usize {
+        let count = {
+            let mut guard = self.inner.lock().expect("approval store poisoned");
+            let now = Instant::now();
+            guard.external.server_generation = guard.external.server_generation.saturating_add(1);
+            guard.external.bearer_token_generation =
+                guard.external.bearer_token_generation.saturating_add(1);
+            guard.external.bridge_sessions.clear();
+            let mut revoked_in_flight = 0usize;
+            for req in guard.external.in_flight.values_mut() {
+                if !req.revoked {
+                    req.revoked = true;
+                    req.revoke_reason =
+                        Some("Local MCP server stopped; in-flight request cancelled".to_string());
+                    revoked_in_flight += 1;
+                }
+            }
+            let ids: Vec<String> = guard
+                .tickets
+                .iter()
+                .filter_map(|(id, entry)| {
+                    (entry.ticket.caller.is_external_mcp()
+                        && !entry.ticket.consumed
+                        && !entry.ticket.cancelled)
+                        .then_some(id.clone())
+                })
+                .collect();
+            let cancelled_tickets = ids.len();
+            for tid in ids {
+                guard.finalize_and_release_entry(
+                    &tid,
+                    TicketTerminalState::Cancelled,
+                    true,
+                    Some(McpRpcError::permission_denied(
+                        "Local MCP server stopped; pending approval cancelled",
+                    )),
+                    now,
+                );
+            }
+            cancelled_tickets.saturating_add(revoked_in_flight)
+        };
+        self.cv.notify_all();
         count
     }
 
     pub fn cancel_by_request(&self, request_id: &str) -> usize {
         let count = {
             let mut guard = self.inner.lock().expect("approval store poisoned");
-            let mut n = 0usize;
-            for entry in guard.tickets.values_mut() {
-                if entry.ticket.request_id == request_id
-                    && !entry.ticket.consumed
-                    && !entry.ticket.cancelled
-                {
-                    entry.ticket.cancelled = true;
-                    if entry.resolution.is_none() {
-                        entry.resolution = Some(Err(McpRpcError::permission_denied(
-                            "Tool request cancelled",
-                        )));
-                    }
-                    n += 1;
-                }
+            let now = Instant::now();
+            let ids: Vec<String> = guard
+                .tickets
+                .iter()
+                .filter_map(|(id, entry)| {
+                    (entry.ticket.request_id == request_id
+                        && !entry.ticket.consumed
+                        && !entry.ticket.cancelled)
+                        .then_some(id.clone())
+                })
+                .collect();
+            let n = ids.len();
+            for tid in ids {
+                guard.finalize_and_release_entry(
+                    &tid,
+                    TicketTerminalState::Cancelled,
+                    true,
+                    Some(McpRpcError::permission_denied("Tool request cancelled")),
+                    now,
+                );
             }
             n
         };
@@ -704,19 +1548,23 @@ impl ApprovalStore {
     pub fn reject_ticket(&self, ticket_id: &str) -> bool {
         let changed = {
             let mut guard = self.inner.lock().expect("approval store poisoned");
-            let Some(entry) = guard.tickets.get_mut(ticket_id) else {
-                return false;
-            };
-            if entry.ticket.consumed || entry.ticket.cancelled {
+            let now = Instant::now();
+            let can_reject = guard
+                .tickets
+                .get(ticket_id)
+                .is_some_and(|e| !e.ticket.consumed && !e.ticket.cancelled);
+            if !can_reject {
                 return false;
             }
-            entry.ticket.cancelled = true;
-            if entry.resolution.is_none() {
-                entry.resolution = Some(Err(McpRpcError::permission_denied(
+            guard.finalize_and_release_entry(
+                ticket_id,
+                TicketTerminalState::Cancelled,
+                true,
+                Some(McpRpcError::permission_denied(
                     "Operator rejected tool execution",
-                )));
-            }
-            true
+                )),
+                now,
+            )
         };
         if changed {
             self.cv.notify_all();
@@ -742,7 +1590,9 @@ impl ApprovalStore {
 
     pub fn pending_tickets(&self) -> Vec<ApprovalTicket> {
         let now = Instant::now();
-        let guard = self.inner.lock().expect("approval store poisoned");
+        let mut guard = self.inner.lock().expect("approval store poisoned");
+        guard.prune_expired_waiterless_tickets(now);
+        guard.prune_tombstones(now);
         guard
             .tickets
             .values()
@@ -750,6 +1600,7 @@ impl ApprovalStore {
                 !e.ticket.consumed
                     && !e.ticket.cancelled
                     && e.resolution.is_none()
+                    && e.terminal_state.is_none()
                     && now <= e.ticket.expires_at
             })
             .map(|e| e.ticket.clone())
@@ -759,90 +1610,161 @@ impl ApprovalStore {
     fn peek_ticket_and_action(
         &self,
         ticket_id: &str,
-    ) -> std::result::Result<(ApprovalTicket, PendingWriteAction), ApprovalConsumeError> {
-        let guard = self.inner.lock().expect("approval store poisoned");
-        let entry = guard
-            .tickets
-            .get(ticket_id)
-            .ok_or(ApprovalConsumeError::NotFound)?;
-        Ok((entry.ticket.clone(), entry.action.clone()))
+    ) -> std::result::Result<(ApprovalTicket, PendingTicketAction), ApprovalConsumeError> {
+        let mut guard = self.inner.lock().expect("approval store poisoned");
+        let now = Instant::now();
+        guard.prune_tombstones(now);
+        if let Some(entry) = guard.tickets.get(ticket_id) {
+            if entry.ticket.consumed {
+                return Err(ApprovalConsumeError::AlreadyConsumed);
+            }
+            if let Some(term) = entry.terminal_state {
+                return Err(term.to_consume_error());
+            }
+            if entry.ticket.cancelled {
+                return Err(ApprovalConsumeError::Cancelled);
+            }
+            let action = entry
+                .action
+                .clone()
+                .ok_or(ApprovalConsumeError::Cancelled)?;
+            return Ok((entry.ticket.clone(), action));
+        }
+        if let Some(tomb) = guard.tombstones.get(ticket_id) {
+            return Err(tomb.terminal_state.to_consume_error());
+        }
+        Err(ApprovalConsumeError::NotFound)
     }
 
-    /// 在互斥关键区内原子检查全部 TOCTOU 不变式并一次性消费票据（最多仅允许成功一次）。
+    /// 在互斥关键区内原子检查全部 TOCTOU 不变式与外部会话代次，并一次性消费票据（最多仅允许成功一次）。
     pub fn consume_and_verify_atomic(
         &self,
         ticket_id: &str,
         ctx: &PreWriteVerificationContext,
     ) -> std::result::Result<ApprovalTicket, ApprovalConsumeError> {
         let mut guard = self.inner.lock().expect("approval store poisoned");
-        let entry = guard
-            .tickets
-            .get_mut(ticket_id)
-            .ok_or(ApprovalConsumeError::NotFound)?;
-
-        if entry.ticket.consumed {
-            return Err(ApprovalConsumeError::AlreadyConsumed);
-        }
-        if entry.ticket.cancelled || ctx.caller_cancelled {
-            entry.ticket.cancelled = true;
-            return Err(ApprovalConsumeError::Cancelled);
-        }
-        if ctx.now > entry.ticket.expires_at {
-            return Err(ApprovalConsumeError::Expired);
-        }
-        if ctx.current_policy_epoch != entry.ticket.policy_epoch {
-            return Err(ApprovalConsumeError::PolicyEpochChanged);
-        }
-        if !ctx.write_still_allowed {
-            return Err(ApprovalConsumeError::PolicyDenied);
-        }
-        if ctx.current_workspace_dir != entry.ticket.workspace_dir {
-            return Err(ApprovalConsumeError::WorkspaceDirChanged);
-        }
-        if !ctx.window_alive {
-            return Err(ApprovalConsumeError::WindowClosed);
-        }
-        if entry.ticket.target_session_id.is_some() {
-            if !ctx.session_alive {
-                return Err(ApprovalConsumeError::SessionUnavailable);
+        guard.prune_tombstones(ctx.now);
+        if !guard.tickets.contains_key(ticket_id) {
+            if let Some(tomb) = guard.tombstones.get(ticket_id) {
+                return Err(tomb.terminal_state.to_consume_error());
             }
-            if entry.ticket.target_host_id != ctx.current_host_id {
-                return Err(ApprovalConsumeError::HostChanged);
-            }
-            if entry.ticket.expected_conn_generation.is_some()
-                && ctx.current_conn_generation != entry.ticket.expected_conn_generation
-            {
-                return Err(ApprovalConsumeError::ConnectionGenerationChanged);
-            }
-            if ctx.is_at_password_prompt {
-                return Err(ApprovalConsumeError::PasswordPromptActive);
-            }
-            if ctx.has_pending_command_queue {
-                return Err(ApprovalConsumeError::PendingCommandQueueActive);
-            }
+            return Err(ApprovalConsumeError::NotFound);
         }
 
-        entry.ticket.consumed = true;
-        Ok(entry.ticket.clone())
+        let external_revoked = {
+            let entry = guard
+                .tickets
+                .get(ticket_id)
+                .expect("ticket checked to exist");
+            guard.external.is_ticket_revoked(entry, ctx.now)
+        };
+
+        let check_res = {
+            let entry = guard
+                .tickets
+                .get_mut(ticket_id)
+                .expect("ticket checked to exist");
+            if entry.ticket.consumed {
+                Err(ApprovalConsumeError::AlreadyConsumed)
+            } else if entry.ticket.cancelled || ctx.caller_cancelled || external_revoked {
+                entry.ticket.cancelled = true;
+                Err(ApprovalConsumeError::Cancelled)
+            } else if ctx.now > entry.ticket.expires_at {
+                Err(ApprovalConsumeError::Expired)
+            } else if ctx.current_policy_epoch != entry.ticket.policy_epoch {
+                Err(ApprovalConsumeError::PolicyEpochChanged)
+            } else if !ctx.write_still_allowed {
+                Err(ApprovalConsumeError::PolicyDenied)
+            } else if ctx.current_workspace_dir != entry.ticket.workspace_dir {
+                Err(ApprovalConsumeError::WorkspaceDirChanged)
+            } else if !ctx.window_alive {
+                Err(ApprovalConsumeError::WindowClosed)
+            } else if !ctx.host_config_matched {
+                Err(ApprovalConsumeError::HostChanged)
+            } else if entry.ticket.target_session_id.is_some() {
+                if !ctx.session_alive {
+                    Err(ApprovalConsumeError::SessionUnavailable)
+                } else if entry.ticket.target_host_id != ctx.current_host_id {
+                    Err(ApprovalConsumeError::HostChanged)
+                } else if entry.ticket.expected_conn_generation.is_some()
+                    && ctx.current_conn_generation != entry.ticket.expected_conn_generation
+                {
+                    Err(ApprovalConsumeError::ConnectionGenerationChanged)
+                } else if ctx.is_at_password_prompt {
+                    Err(ApprovalConsumeError::PasswordPromptActive)
+                } else if ctx.has_pending_command_queue {
+                    Err(ApprovalConsumeError::PendingCommandQueueActive)
+                } else {
+                    Ok(())
+                }
+            } else {
+                Ok(())
+            }
+        };
+
+        if let Err(err) = check_res {
+            if err != ApprovalConsumeError::AlreadyConsumed {
+                let term = match err {
+                    ApprovalConsumeError::Cancelled => TicketTerminalState::Cancelled,
+                    ApprovalConsumeError::Expired => TicketTerminalState::Expired,
+                    ApprovalConsumeError::PolicyEpochChanged => {
+                        TicketTerminalState::PolicyEpochChanged
+                    }
+                    other => TicketTerminalState::Rejected(other),
+                };
+                let mark_cancelled = matches!(err, ApprovalConsumeError::Cancelled);
+                guard.finalize_and_release_entry(ticket_id, term, mark_cancelled, None, ctx.now);
+            }
+            return Err(err);
+        }
+
+        let (ticket, evict_now) = {
+            let entry = guard
+                .tickets
+                .get_mut(ticket_id)
+                .expect("ticket checked to exist");
+            entry.ticket.consumed = true;
+            entry.terminal_state = Some(TicketTerminalState::Consumed);
+            let cloned = entry.ticket.clone();
+            let evict = !entry.has_waiter;
+            (cloned, evict)
+        };
+        if evict_now && guard.tickets.remove(ticket_id).is_some() {
+            guard.record_tombstone(
+                ticket_id.to_string(),
+                TicketTerminalState::Consumed,
+                ctx.now,
+            );
+        }
+        Ok(ticket)
     }
 
-    /// 工作区目录切换后立即作废全部未消费票据并唤醒等待方。
+    /// 工作区目录切换后立即作废全部未消费票据并释放其正文与快照，同时唤醒等待方。
     pub fn cancel_all_for_workspace_change(&self) -> usize {
-        let mut count = 0usize;
-        {
+        let count = {
             let mut guard = self.inner.lock().expect("approval store poisoned");
-            for entry in guard.tickets.values_mut() {
-                if !entry.ticket.consumed && !entry.ticket.cancelled {
-                    entry.ticket.cancelled = true;
-                    if entry.resolution.is_none() {
-                        entry.resolution = Some(Err(McpRpcError::permission_denied(
-                            "Approval ticket invalidated because workspace directory changed",
-                        )));
-                    }
-                    count += 1;
-                }
+            let now = Instant::now();
+            let ids: Vec<String> = guard
+                .tickets
+                .iter()
+                .filter_map(|(id, entry)| {
+                    (!entry.ticket.consumed && !entry.ticket.cancelled).then_some(id.clone())
+                })
+                .collect();
+            let n = ids.len();
+            for tid in ids {
+                guard.finalize_and_release_entry(
+                    &tid,
+                    TicketTerminalState::Cancelled,
+                    true,
+                    Some(McpRpcError::permission_denied(
+                        "Approval ticket invalidated because workspace directory changed",
+                    )),
+                    now,
+                );
             }
-        }
+            n
+        };
         if count > 0 {
             self.cv.notify_all();
         }
@@ -863,10 +1785,33 @@ impl ApprovalStore {
     ) {
         {
             let mut guard = self.inner.lock().expect("approval store poisoned");
-            if let Some(entry) = guard.tickets.get_mut(ticket_id)
-                && entry.resolution.is_none()
+            let now = Instant::now();
+            let evict_state = if let Some(entry) = guard.tickets.get_mut(ticket_id) {
+                let is_err = outcome.is_err();
+                if entry.resolution.is_none() {
+                    entry.resolution = Some(outcome);
+                }
+                if is_err {
+                    entry.clear_payload_and_baseline();
+                } else {
+                    entry.clear_action_keep_delivery();
+                }
+                if !entry.has_waiter {
+                    Some(entry.terminal_state.unwrap_or(if is_err {
+                        TicketTerminalState::Cancelled
+                    } else {
+                        TicketTerminalState::Consumed
+                    }))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(state) = evict_state
+                && guard.tickets.remove(ticket_id).is_some()
             {
-                entry.resolution = Some(outcome);
+                guard.record_tombstone(ticket_id.to_string(), state, now);
             }
         }
         self.cv.notify_all();
@@ -879,18 +1824,41 @@ impl ApprovalStore {
     ) {
         {
             let mut guard = self.inner.lock().expect("approval store poisoned");
-            if let Some(entry) = guard.tickets.get_mut(ticket_id)
-                && entry.resolution.is_none()
-            {
-                match outcome {
-                    Ok(payload) => {
-                        entry.outcome_payload = Some(payload.clone());
-                        entry.resolution = Some(Ok(payload.into_mcp_result()));
-                    }
-                    Err(err) => {
-                        entry.resolution = Some(Err(err));
+            let now = Instant::now();
+            let evict_state = if let Some(entry) = guard.tickets.get_mut(ticket_id) {
+                let is_err = outcome.is_err();
+                if entry.resolution.is_none() {
+                    match outcome {
+                        Ok(payload) => {
+                            entry.outcome_payload = Some(payload.clone());
+                            entry.resolution = Some(Ok(payload.into_mcp_result()));
+                        }
+                        Err(err) => {
+                            entry.resolution = Some(Err(err));
+                        }
                     }
                 }
+                if is_err {
+                    entry.clear_payload_and_baseline();
+                } else {
+                    entry.clear_action_keep_delivery();
+                }
+                if !entry.has_waiter {
+                    Some(entry.terminal_state.unwrap_or(if is_err {
+                        TicketTerminalState::Cancelled
+                    } else {
+                        TicketTerminalState::Consumed
+                    }))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(state) = evict_state
+                && guard.tickets.remove(ticket_id).is_some()
+            {
+                guard.record_tombstone(ticket_id.to_string(), state, now);
             }
         }
         self.cv.notify_all();
@@ -920,41 +1888,100 @@ impl ApprovalStore {
         let deadline = Instant::now() + wait_timeout;
         let mut guard = self.inner.lock().expect("approval store poisoned");
         loop {
+            let now = Instant::now();
             let current_epoch = guard.policy_epoch;
-            let Some(entry) = guard.tickets.get_mut(ticket_id) else {
+            let Some(entry) = guard.tickets.get(ticket_id) else {
                 return Err(McpRpcError::internal_error("Approval ticket vanished"));
             };
-            if let Some(res) = entry.resolution.clone() {
-                let payload = entry.outcome_payload.clone();
-                let baseline = entry.pre_write_baseline.clone();
+
+            if entry.resolution.is_some() {
+                let mut removed = guard
+                    .tickets
+                    .remove(ticket_id)
+                    .expect("ticket checked to exist");
+                let term = removed
+                    .terminal_state
+                    .unwrap_or(if removed.ticket.consumed {
+                        TicketTerminalState::Consumed
+                    } else if removed.ticket.cancelled {
+                        TicketTerminalState::Cancelled
+                    } else {
+                        TicketTerminalState::Expired
+                    });
+                guard.record_tombstone(ticket_id.to_string(), term, now);
+                let res = removed
+                    .resolution
+                    .take()
+                    .expect("resolution checked to be Some");
+                let payload = removed.outcome_payload.take();
+                let baseline = removed.pre_write_baseline.take();
                 return res.map(|ok| (ok, payload, baseline));
             }
-            if entry.ticket.cancelled {
-                let err = McpRpcError::permission_denied("Approval ticket cancelled");
-                entry.resolution = Some(Err(err.clone()));
-                return Err(err);
+
+            if !entry.ticket.consumed {
+                if entry.ticket.cancelled || guard.external.is_ticket_revoked(entry, now) {
+                    let _ = guard.tickets.remove(ticket_id);
+                    guard.record_tombstone(
+                        ticket_id.to_string(),
+                        TicketTerminalState::Cancelled,
+                        now,
+                    );
+                    return Err(McpRpcError::permission_denied("Approval ticket cancelled"));
+                }
+                if current_epoch != entry.ticket.policy_epoch {
+                    let _ = guard.tickets.remove(ticket_id);
+                    guard.record_tombstone(
+                        ticket_id.to_string(),
+                        TicketTerminalState::PolicyEpochChanged,
+                        now,
+                    );
+                    return Err(McpRpcError::permission_denied(
+                        "Approval ticket invalidated by policy update",
+                    ));
+                }
+                if now >= entry.ticket.expires_at || now >= deadline {
+                    let _ = guard.tickets.remove(ticket_id);
+                    guard.record_tombstone(
+                        ticket_id.to_string(),
+                        TicketTerminalState::Expired,
+                        now,
+                    );
+                    return Err(McpRpcError::new(
+                        APPROVAL_REQUIRED,
+                        "Approval ticket expired",
+                    ));
+                }
+                let until = entry.ticket.expires_at.min(deadline);
+                let wait_dur = until
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(50));
+                let (next_guard, _) = self
+                    .cv
+                    .wait_timeout(guard, wait_dur)
+                    .expect("approval store poisoned");
+                guard = next_guard;
+            } else {
+                // 票据已原子消费且正在执行写入：等待执行完成或达到总等待截止时间
+                if now >= deadline {
+                    let _ = guard.tickets.remove(ticket_id);
+                    guard.record_tombstone(
+                        ticket_id.to_string(),
+                        TicketTerminalState::Consumed,
+                        now,
+                    );
+                    return Err(McpRpcError::internal_error(
+                        "Timed out waiting for consumed approval execution result",
+                    ));
+                }
+                let wait_dur = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(50));
+                let (next_guard, _) = self
+                    .cv
+                    .wait_timeout(guard, wait_dur)
+                    .expect("approval store poisoned");
+                guard = next_guard;
             }
-            if current_epoch != entry.ticket.policy_epoch {
-                let err =
-                    McpRpcError::permission_denied("Approval ticket invalidated by policy update");
-                entry.resolution = Some(Err(err.clone()));
-                return Err(err);
-            }
-            let now = Instant::now();
-            if now >= entry.ticket.expires_at || now >= deadline {
-                let err = McpRpcError::new(APPROVAL_REQUIRED, "Approval ticket expired");
-                entry.resolution = Some(Err(err.clone()));
-                return Err(err);
-            }
-            let until = entry.ticket.expires_at.min(deadline);
-            let wait_dur = until
-                .saturating_duration_since(now)
-                .min(Duration::from_millis(50));
-            let (next_guard, _) = self
-                .cv
-                .wait_timeout(guard, wait_dur)
-                .expect("approval store poisoned");
-            guard = next_guard;
         }
     }
 }
@@ -987,13 +2014,32 @@ pub trait MockExecutionBackend: Send + Sync {
     fn send_command(&self, session_id: &str, command: &str) -> Result<WriteOutcomePayload>;
     fn sftp_list_dir(&self, host_id: &str, path: &str) -> Result<Vec<String>>;
     fn sftp_read_file(&self, host_id: &str, path: &str, max_bytes: usize) -> Result<String>;
+    fn sftp_read_file_with_host(
+        &self,
+        host: &Host,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<String> {
+        self.sftp_read_file(&host.id, path, max_bytes)
+    }
     fn sftp_write_file(
         &self,
         host_id: &str,
         path: &str,
         content: &str,
     ) -> Result<WriteOutcomePayload>;
+    fn sftp_write_file_with_host(
+        &self,
+        host: &Host,
+        path: &str,
+        content: &str,
+    ) -> Result<WriteOutcomePayload> {
+        self.sftp_write_file(&host.id, path, content)
+    }
     fn sftp_mkdir(&self, host_id: &str, path: &str) -> Result<WriteOutcomePayload>;
+    fn sftp_mkdir_with_host(&self, host: &Host, path: &str) -> Result<WriteOutcomePayload> {
+        self.sftp_mkdir(&host.id, path)
+    }
     fn sftp_delete(&self, host_id: &str, path: &str) -> Result<WriteOutcomePayload>;
     fn sftp_delete_target(
         &self,
@@ -1002,6 +2048,14 @@ pub trait MockExecutionBackend: Send + Sync {
         _is_dir: Option<bool>,
     ) -> Result<WriteOutcomePayload> {
         self.sftp_delete(host_id, path)
+    }
+    fn sftp_delete_target_with_host(
+        &self,
+        host: &Host,
+        path: &str,
+        is_dir: Option<bool>,
+    ) -> Result<WriteOutcomePayload> {
+        self.sftp_delete_target(&host.id, path, is_dir)
     }
     fn append_audit(&self, event: AuditEvent);
 }
@@ -1043,6 +2097,7 @@ struct SimState {
     sftp_dirs: BTreeSet<(String, String)>,
     read_count_by_host: BTreeMap<String, usize>,
     read_count_by_snippet: BTreeMap<String, usize>,
+    executed_sftp_hosts: Vec<SftpHostSnapshot>,
     write_records: Vec<SimulatedWriteRecord>,
     audits: Vec<AuditEvent>,
 }
@@ -1068,6 +2123,7 @@ impl SimulatedMcpBackend {
                 sftp_dirs: BTreeSet::new(),
                 read_count_by_host: BTreeMap::new(),
                 read_count_by_snippet: BTreeMap::new(),
+                executed_sftp_hosts: Vec::new(),
                 write_records: Vec::new(),
                 audits: Vec::new(),
             }),
@@ -1187,6 +2243,14 @@ impl SimulatedMcpBackend {
             .get(snippet_id)
             .copied()
             .unwrap_or(0)
+    }
+
+    pub fn executed_sftp_hosts(&self) -> Vec<SftpHostSnapshot> {
+        self.state
+            .lock()
+            .expect("sim backend poisoned")
+            .executed_sftp_hosts
+            .clone()
     }
 
     pub fn write_records(&self) -> Vec<SimulatedWriteRecord> {
@@ -1463,6 +2527,20 @@ impl MockExecutionBackend for SimulatedMcpBackend {
         Ok(text.to_string())
     }
 
+    fn sftp_read_file_with_host(
+        &self,
+        host: &Host,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<String> {
+        self.state
+            .lock()
+            .expect("sim backend poisoned")
+            .executed_sftp_hosts
+            .push(SftpHostSnapshot::from_host(host));
+        self.sftp_read_file(&host.id, path, max_bytes)
+    }
+
     fn sftp_write_file(
         &self,
         host_id: &str,
@@ -1487,6 +2565,20 @@ impl MockExecutionBackend for SimulatedMcpBackend {
         })
     }
 
+    fn sftp_write_file_with_host(
+        &self,
+        host: &Host,
+        path: &str,
+        content: &str,
+    ) -> Result<WriteOutcomePayload> {
+        self.state
+            .lock()
+            .expect("sim backend poisoned")
+            .executed_sftp_hosts
+            .push(SftpHostSnapshot::from_host(host));
+        self.sftp_write_file(&host.id, path, content)
+    }
+
     fn sftp_mkdir(&self, host_id: &str, path: &str) -> Result<WriteOutcomePayload> {
         let mut guard = self.state.lock().expect("sim backend poisoned");
         guard
@@ -1503,6 +2595,15 @@ impl MockExecutionBackend for SimulatedMcpBackend {
             output_tail: None,
             sftp_semantics: Some(SFTP_REPLACE_SEMANTICS_DESC),
         })
+    }
+
+    fn sftp_mkdir_with_host(&self, host: &Host, path: &str) -> Result<WriteOutcomePayload> {
+        self.state
+            .lock()
+            .expect("sim backend poisoned")
+            .executed_sftp_hosts
+            .push(SftpHostSnapshot::from_host(host));
+        self.sftp_mkdir(&host.id, path)
     }
 
     fn sftp_delete(&self, host_id: &str, path: &str) -> Result<WriteOutcomePayload> {
@@ -1524,6 +2625,20 @@ impl MockExecutionBackend for SimulatedMcpBackend {
             output_tail: None,
             sftp_semantics: Some(SFTP_REPLACE_SEMANTICS_DESC),
         })
+    }
+
+    fn sftp_delete_target_with_host(
+        &self,
+        host: &Host,
+        path: &str,
+        is_dir: Option<bool>,
+    ) -> Result<WriteOutcomePayload> {
+        self.state
+            .lock()
+            .expect("sim backend poisoned")
+            .executed_sftp_hosts
+            .push(SftpHostSnapshot::from_host(host));
+        self.sftp_delete_target(&host.id, path, is_dir)
     }
 
     fn append_audit(&self, event: AuditEvent) {
@@ -1720,9 +2835,9 @@ impl McpRealBackend {
     }
 
     fn build_confined_sftp_client(&self, host_id: &str) -> Result<(Host, SftpClient)> {
-        let (workspace_dir, host) = {
+        let host = {
             let guard = self.state.read().expect("mcp real backend poisoned");
-            let host = guard
+            guard
                 .hosts
                 .iter()
                 .find(|h| h.id == host_id)
@@ -1731,9 +2846,20 @@ impl McpRealBackend {
                     anyhow!(McpRpcError::invalid_params(format!(
                         "Host '{host_id}' not found"
                     )))
-                })?;
-            (guard.workspace_dir.clone(), host)
+                })?
         };
+        let client = self.build_confined_sftp_client_for_host(&host)?;
+        Ok((host, client))
+    }
+
+    /// 直接使用已核验的不可变 [`Host`] 快照构造 SFTP 客户端，绝不按 `host_id` 回查可变工作区配置。
+    fn build_confined_sftp_client_for_host(&self, host: &Host) -> Result<SftpClient> {
+        let workspace_dir = self
+            .state
+            .read()
+            .expect("mcp real backend poisoned")
+            .workspace_dir
+            .clone();
         if !host.protocol.supports_sftp() {
             return Err(
                 McpRpcError::invalid_params("Target host protocol does not support SFTP").into(),
@@ -1747,7 +2873,7 @@ impl McpRealBackend {
             known_hosts_file: Some(workspace_dir.join("known_hosts")),
         };
         let client = SftpClient::new(host.clone(), options).with_optional_askpass(askpass);
-        Ok((host, client))
+        Ok(client)
     }
 }
 
@@ -1937,9 +3063,31 @@ impl MockExecutionBackend for McpRealBackend {
             .map_err(map_sftp_confinement_error)
     }
 
+    fn sftp_read_file_with_host(
+        &self,
+        host: &Host,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<String> {
+        let client = self.build_confined_sftp_client_for_host(host)?;
+        client
+            .read_text_file_confined(path, max_bytes, &host.ai_sftp_allowed_roots)
+            .map_err(map_sftp_confinement_error)
+    }
+
     fn sftp_write_file(
         &self,
         host_id: &str,
+        path: &str,
+        content: &str,
+    ) -> Result<WriteOutcomePayload> {
+        let (host, _) = self.build_confined_sftp_client(host_id)?;
+        self.sftp_write_file_with_host(&host, path, content)
+    }
+
+    fn sftp_write_file_with_host(
+        &self,
+        host: &Host,
         path: &str,
         content: &str,
     ) -> Result<WriteOutcomePayload> {
@@ -1955,7 +3103,7 @@ impl MockExecutionBackend for McpRealBackend {
             ))
             .into());
         }
-        let (host, client) = self.build_confined_sftp_client(host_id)?;
+        let client = self.build_confined_sftp_client_for_host(host)?;
         match client.write_text_file_confined(path, content, &host.ai_sftp_allowed_roots) {
             Ok(outcome) => Ok(WriteOutcomePayload {
                 outcome_state: WriteOutcomeState::Completed,
@@ -1974,7 +3122,12 @@ impl MockExecutionBackend for McpRealBackend {
     }
 
     fn sftp_mkdir(&self, host_id: &str, path: &str) -> Result<WriteOutcomePayload> {
-        let (host, client) = self.build_confined_sftp_client(host_id)?;
+        let (host, _) = self.build_confined_sftp_client(host_id)?;
+        self.sftp_mkdir_with_host(&host, path)
+    }
+
+    fn sftp_mkdir_with_host(&self, host: &Host, path: &str) -> Result<WriteOutcomePayload> {
+        let client = self.build_confined_sftp_client_for_host(host)?;
         match client.mkdir_confined(path, &host.ai_sftp_allowed_roots) {
             Ok(()) => Ok(WriteOutcomePayload {
                 outcome_state: WriteOutcomeState::Completed,
@@ -2002,7 +3155,17 @@ impl MockExecutionBackend for McpRealBackend {
         path: &str,
         is_dir: Option<bool>,
     ) -> Result<WriteOutcomePayload> {
-        let (host, client) = self.build_confined_sftp_client(host_id)?;
+        let (host, _) = self.build_confined_sftp_client(host_id)?;
+        self.sftp_delete_target_with_host(&host, path, is_dir)
+    }
+
+    fn sftp_delete_target_with_host(
+        &self,
+        host: &Host,
+        path: &str,
+        is_dir: Option<bool>,
+    ) -> Result<WriteOutcomePayload> {
+        let client = self.build_confined_sftp_client_for_host(host)?;
         let res = match is_dir {
             Some(dir_flag) => client.remove_confined(path, dir_flag, &host.ai_sftp_allowed_roots),
             None => match client.remove_confined(path, false, &host.ai_sftp_allowed_roots) {
@@ -2111,12 +3274,14 @@ impl McpRuntimeHost {
         Ok(generated)
     }
 
-    /// 一键轮换长效 Bearer Token：立即更新密库并吊销旧 Token 与全部存量 Bearer 会话。
+    /// 一键轮换长效 Bearer Token：立即更新密库并吊销旧 Token、在途 Bearer 请求与全部存量 Bearer 会话。
     pub fn rotate_bearer_token(&mut self, store: &Store) -> Result<Zeroizing<String>> {
         let next_token = generate_bearer_token_hex()?;
         store.save_scoped_secret(MCP_SERVER_BEARER_SECRET_KEY, None, next_token.as_str())?;
         if let Some(server) = &self.server {
             server.rotate_bearer_token(next_token.as_str())?;
+        } else {
+            self.gateway.on_bearer_token_rotated();
         }
         self.backend.append_audit(AuditEvent::new(
             None,
@@ -2186,10 +3351,11 @@ impl McpRuntimeHost {
         }
     }
 
-    /// 停止本地 MCP Server 并立即释放 `mcp-runtime.json` 租约（幂等）。
+    /// 停止本地 MCP Server、立即撤销全部外部在途请求与未决票据并释放 `mcp-runtime.json` 租约（幂等）。
     pub fn stop(&mut self) {
         if let Some(mut handle) = self.server.take() {
             let url = handle.url().to_string();
+            self.gateway.on_mcp_server_stopped();
             handle.shutdown();
             self.configured_port = None;
             self.backend.append_audit(AuditEvent::new(
@@ -2402,11 +3568,131 @@ impl Drop for ActiveRequestGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct WindowActiveTarget {
+    session_id: Option<String>,
+    host_id: Option<String>,
+    connection_generation: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CallerGrantPrincipal {
+    ExternalMcp {
+        session_id: String,
+        is_bridge: bool,
+        server_generation: u64,
+        bearer_token_generation: Option<u64>,
+    },
+    BuiltinAssistant {
+        window_id: u64,
+        turn_id: String,
+    },
+}
+
+#[derive(Debug, Default)]
+struct CallerScopedReadGrants {
+    sftp_hosts: HashMap<(CallerGrantPrincipal, String), Instant>,
+    snippets: HashMap<(CallerGrantPrincipal, String), Instant>,
+}
+
+impl CallerScopedReadGrants {
+    fn prune(&mut self, now: Instant) {
+        self.sftp_hosts.retain(|_, exp| now <= *exp);
+        self.snippets.retain(|_, exp| now <= *exp);
+    }
+
+    fn grant_sftp_host(&mut self, principal: CallerGrantPrincipal, host_id: String, ttl: Duration) {
+        let now = Instant::now();
+        self.prune(now);
+        self.sftp_hosts.insert((principal, host_id), now + ttl);
+    }
+
+    fn grant_snippet(
+        &mut self,
+        principal: CallerGrantPrincipal,
+        snippet_id: String,
+        ttl: Duration,
+    ) {
+        let now = Instant::now();
+        self.prune(now);
+        self.snippets.insert((principal, snippet_id), now + ttl);
+    }
+
+    fn has_sftp_host(&mut self, principal: &CallerGrantPrincipal, host_id: &str) -> bool {
+        let now = Instant::now();
+        self.prune(now);
+        self.sftp_hosts
+            .get(&(principal.clone(), host_id.to_string()))
+            .is_some_and(|exp| now <= *exp)
+    }
+
+    fn has_snippet(&mut self, principal: &CallerGrantPrincipal, snippet_id: &str) -> bool {
+        let now = Instant::now();
+        self.prune(now);
+        self.snippets
+            .get(&(principal.clone(), snippet_id.to_string()))
+            .is_some_and(|exp| now <= *exp)
+    }
+
+    fn revoke_window(&mut self, window_id: u64) {
+        self.sftp_hosts.retain(|(p, _), _| {
+            !matches!(p, CallerGrantPrincipal::BuiltinAssistant { window_id: w, .. } if *w == window_id)
+        });
+        self.snippets.retain(|(p, _), _| {
+            !matches!(p, CallerGrantPrincipal::BuiltinAssistant { window_id: w, .. } if *w == window_id)
+        });
+    }
+
+    fn revoke_external_session(&mut self, session_id: &str) {
+        self.sftp_hosts.retain(|(p, _), _| {
+            !matches!(p, CallerGrantPrincipal::ExternalMcp { session_id: s, .. } if s == session_id)
+        });
+        self.snippets.retain(|(p, _), _| {
+            !matches!(p, CallerGrantPrincipal::ExternalMcp { session_id: s, .. } if s == session_id)
+        });
+    }
+
+    fn revoke_external_bearer_sessions(&mut self) {
+        self.sftp_hosts.retain(|(p, _), _| {
+            !matches!(
+                p,
+                CallerGrantPrincipal::ExternalMcp {
+                    is_bridge: false,
+                    ..
+                }
+            )
+        });
+        self.snippets.retain(|(p, _), _| {
+            !matches!(
+                p,
+                CallerGrantPrincipal::ExternalMcp {
+                    is_bridge: false,
+                    ..
+                }
+            )
+        });
+    }
+
+    fn revoke_all_external(&mut self) {
+        self.sftp_hosts
+            .retain(|(p, _), _| !matches!(p, CallerGrantPrincipal::ExternalMcp { .. }));
+        self.snippets
+            .retain(|(p, _), _| !matches!(p, CallerGrantPrincipal::ExternalMcp { .. }));
+    }
+
+    fn clear(&mut self) {
+        self.sftp_hosts.clear();
+        self.snippets.clear();
+    }
+}
+
 /// 三权分离与一次性审批网关（Tools 与 Resources 共用同一脱敏和权限网关）。
 pub struct McpGateway<B: MockExecutionBackend> {
     backend: Arc<B>,
     policy: RwLock<PolicySnapshot>,
     read_scope: RwLock<ToolReadScope>,
+    window_targets: RwLock<BTreeMap<u64, WindowActiveTarget>>,
+    caller_read_grants: Mutex<CallerScopedReadGrants>,
     approvals: Arc<ApprovalStore>,
     max_terminal_lines: AtomicUsize,
     max_sftp_bytes: AtomicUsize,
@@ -2430,6 +3716,8 @@ impl<B: MockExecutionBackend> McpGateway<B> {
                 policy_epoch: 0,
             }),
             read_scope: RwLock::new(ToolReadScope::default()),
+            window_targets: RwLock::new(BTreeMap::new()),
+            caller_read_grants: Mutex::new(CallerScopedReadGrants::default()),
             approvals: Arc::new(ApprovalStore::new(0)),
             max_terminal_lines: AtomicUsize::new(settings.max_terminal_lines.clamp(1, 1000)),
             max_sftp_bytes: AtomicUsize::new(settings.max_sftp_bytes.clamp(1, 4_194_304)),
@@ -2455,7 +3743,7 @@ impl<B: MockExecutionBackend> McpGateway<B> {
             .store(max_sftp_bytes.clamp(1, 4_194_304), Ordering::SeqCst);
     }
 
-    /// 同步最新配置到网关：仅在内外策略实质变更时递增 `policy_epoch` 作废旧审批票据。
+    /// 同步最新配置到网关：仅在内外策略实质变更时递增 `policy_epoch` 作废旧审批票据与临时读取授权。
     pub fn apply_settings(
         &self,
         settings: &McpServerSettings,
@@ -2468,6 +3756,10 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         };
         if changed {
             let new_epoch = self.approvals.bump_policy_epoch();
+            self.caller_read_grants
+                .lock()
+                .expect("caller read grants poisoned")
+                .clear();
             let mut guard = self.policy.write().expect("policy lock poisoned");
             guard.external = settings.external_policy.clone();
             guard.builtin = builtin;
@@ -2500,6 +3792,10 @@ impl<B: MockExecutionBackend> McpGateway<B> {
 
     pub fn update_external_policy(&self, external: ExternalMcpServerPolicy) -> u64 {
         let new_epoch = self.approvals.bump_policy_epoch();
+        self.caller_read_grants
+            .lock()
+            .expect("caller read grants poisoned")
+            .clear();
         let mut guard = self.policy.write().expect("policy lock poisoned");
         guard.external = external;
         guard.policy_epoch = new_epoch;
@@ -2508,6 +3804,10 @@ impl<B: MockExecutionBackend> McpGateway<B> {
 
     pub fn update_builtin_policy(&self, builtin: BuiltinAssistantPolicy) -> u64 {
         let new_epoch = self.approvals.bump_policy_epoch();
+        self.caller_read_grants
+            .lock()
+            .expect("caller read grants poisoned")
+            .clear();
         let mut guard = self.policy.write().expect("policy lock poisoned");
         guard.builtin = builtin;
         guard.policy_epoch = new_epoch;
@@ -2521,10 +3821,37 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         session_id: Option<String>,
         host_id: Option<String>,
     ) {
-        let mut scope = self.read_scope.write().expect("scope lock poisoned");
-        scope.active_window_id = window_id;
-        scope.active_session_id = session_id;
-        scope.active_host_id = host_id;
+        self.set_active_target_with_generation(window_id, session_id, host_id, None);
+    }
+
+    /// 显式设置当前活跃窗口、会话、主机及连接代次，同时按 `window_id` 独立维护分窗活动目标（互不覆盖）。
+    pub fn set_active_target_with_generation(
+        &self,
+        window_id: Option<u64>,
+        session_id: Option<String>,
+        host_id: Option<String>,
+        connection_generation: Option<u64>,
+    ) {
+        {
+            let mut scope = self.read_scope.write().expect("scope lock poisoned");
+            scope.active_window_id = window_id;
+            scope.active_session_id = session_id.clone();
+            scope.active_host_id = host_id.clone();
+        }
+        if let Some(wid) = window_id {
+            let mut targets = self
+                .window_targets
+                .write()
+                .expect("window targets lock poisoned");
+            targets.insert(
+                wid,
+                WindowActiveTarget {
+                    session_id,
+                    host_id,
+                    connection_generation,
+                },
+            );
+        }
     }
 
     pub fn grant_cross_session_read(&self, session_id: impl Into<String>) {
@@ -2559,12 +3886,46 @@ impl<B: MockExecutionBackend> McpGateway<B> {
             .insert(snippet_id.into());
     }
 
+    /// 为指定调用方授予可过期、随会话/窗口结束自动失效的单主机 SFTP 正文读取授权（绝不放宽全局集合）。
+    pub fn grant_caller_sftp_read_host(
+        &self,
+        caller: &ToolCaller,
+        host_id: impl Into<String>,
+        ttl: Duration,
+    ) {
+        let principal = self.principal_for_caller(caller);
+        self.caller_read_grants
+            .lock()
+            .expect("caller read grants poisoned")
+            .grant_sftp_host(principal, host_id.into(), ttl);
+    }
+
+    /// 为指定调用方授予可过期、随会话/窗口结束自动失效的单条命令库正文读取授权（绝不放宽全局集合）。
+    pub fn grant_caller_snippet_read(
+        &self,
+        caller: &ToolCaller,
+        snippet_id: impl Into<String>,
+        ttl: Duration,
+    ) {
+        let principal = self.principal_for_caller(caller);
+        self.caller_read_grants
+            .lock()
+            .expect("caller read grants poisoned")
+            .grant_snippet(principal, snippet_id.into(), ttl);
+    }
+
     pub fn revoke_elevated_read_grants(&self) {
-        let mut scope = self.read_scope.write().expect("scope lock poisoned");
-        scope.authorized_cross_session_ids.clear();
-        scope.authorized_cross_host_ids.clear();
-        scope.authorized_sftp_read_hosts.clear();
-        scope.authorized_snippet_ids.clear();
+        {
+            let mut scope = self.read_scope.write().expect("scope lock poisoned");
+            scope.authorized_cross_session_ids.clear();
+            scope.authorized_cross_host_ids.clear();
+            scope.authorized_sftp_read_hosts.clear();
+            scope.authorized_snippet_ids.clear();
+        }
+        self.caller_read_grants
+            .lock()
+            .expect("caller read grants poisoned")
+            .clear();
     }
 
     pub fn active_window_id(&self) -> Option<u64> {
@@ -2591,15 +3952,140 @@ impl<B: MockExecutionBackend> McpGateway<B> {
     }
 
     pub fn on_window_closed(&self, window_id: u64) -> usize {
+        {
+            self.window_targets
+                .write()
+                .expect("window targets lock poisoned")
+                .remove(&window_id);
+        }
+        {
+            let mut scope = self.read_scope.write().expect("scope lock poisoned");
+            if scope.active_window_id == Some(window_id) {
+                scope.active_window_id = None;
+                scope.active_session_id = None;
+                scope.active_host_id = None;
+            }
+        }
+        self.caller_read_grants
+            .lock()
+            .expect("caller read grants poisoned")
+            .revoke_window(window_id);
         self.approvals.cancel_by_window(window_id)
     }
 
     pub fn on_workspace_dir_changed(&self) -> usize {
+        self.caller_read_grants
+            .lock()
+            .expect("caller read grants poisoned")
+            .clear();
         self.approvals.cancel_all_for_workspace_change()
     }
 
+    pub fn on_mcp_session_opened(&self, session_id: &str, is_bridge: bool) {
+        self.approvals
+            .on_external_session_opened(session_id, is_bridge);
+    }
+
     pub fn on_mcp_session_closed(&self, session_id: &str) -> usize {
+        self.caller_read_grants
+            .lock()
+            .expect("caller read grants poisoned")
+            .revoke_external_session(session_id);
         self.approvals.cancel_by_mcp_session(session_id)
+    }
+
+    pub fn on_bearer_token_rotated(&self) -> usize {
+        self.caller_read_grants
+            .lock()
+            .expect("caller read grants poisoned")
+            .revoke_external_bearer_sessions();
+        self.approvals.cancel_external_for_bearer_rotation()
+    }
+
+    pub fn on_mcp_server_stopped(&self) -> usize {
+        self.caller_read_grants
+            .lock()
+            .expect("caller read grants poisoned")
+            .revoke_all_external();
+        self.approvals.cancel_all_external_for_server_stop()
+    }
+
+    fn principal_for_caller(&self, caller: &ToolCaller) -> CallerGrantPrincipal {
+        match caller {
+            ToolCaller::ExternalMcp { session_id } => {
+                let (server_generation, bearer_token_generation) =
+                    self.approvals.current_external_generations();
+                let is_bridge = self.approvals.is_bridge_session(session_id);
+                CallerGrantPrincipal::ExternalMcp {
+                    session_id: session_id.clone(),
+                    is_bridge,
+                    server_generation,
+                    bearer_token_generation: (!is_bridge).then_some(bearer_token_generation),
+                }
+            }
+            ToolCaller::BuiltinAssistant {
+                turn_id, window_id, ..
+            } => CallerGrantPrincipal::BuiltinAssistant {
+                window_id: *window_id,
+                turn_id: turn_id.clone(),
+            },
+        }
+    }
+
+    fn has_sftp_read_authorization(
+        &self,
+        caller: &ToolCaller,
+        host_id: &str,
+        scope: &ToolReadScope,
+    ) -> bool {
+        if scope.authorized_sftp_read_hosts.contains(host_id) {
+            return true;
+        }
+        let principal = self.principal_for_caller(caller);
+        self.caller_read_grants
+            .lock()
+            .expect("caller read grants poisoned")
+            .has_sftp_host(&principal, host_id)
+    }
+
+    fn has_snippet_read_authorization(
+        &self,
+        caller: &ToolCaller,
+        snippet_id: &str,
+        scope: &ToolReadScope,
+    ) -> bool {
+        if scope.authorized_snippet_ids.contains(snippet_id) {
+            return true;
+        }
+        let principal = self.principal_for_caller(caller);
+        self.caller_read_grants
+            .lock()
+            .expect("caller read grants poisoned")
+            .has_snippet(&principal, snippet_id)
+    }
+
+    fn enter_external_request(&self, caller: &ToolCaller) -> Result<ExternalRequestGuard<'_>> {
+        let lease = match caller {
+            ToolCaller::ExternalMcp { session_id } => Some(
+                self.approvals
+                    .begin_external_request(session_id)
+                    .map_err(|e| anyhow!(e))?,
+            ),
+            ToolCaller::BuiltinAssistant { .. } => None,
+        };
+        Ok(ExternalRequestGuard {
+            approvals: &self.approvals,
+            lease,
+        })
+    }
+
+    fn ensure_external_lease(&self, lease: Option<&ExternalRequestLease>) -> Result<()> {
+        if let Some(lease) = lease {
+            self.approvals
+                .ensure_external_lease_active(lease)
+                .map_err(|e| anyhow!(e))?;
+        }
+        Ok(())
     }
 
     fn ensure_not_draining(&self) -> Result<()> {
@@ -2613,48 +4099,131 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         Ok(())
     }
 
+    fn caller_active_host_id<'a>(
+        scope: &'a ToolReadScope,
+        window_targets: &'a BTreeMap<u64, WindowActiveTarget>,
+        caller: &'a ToolCaller,
+    ) -> Option<&'a str> {
+        match caller {
+            ToolCaller::BuiltinAssistant {
+                window_id,
+                bound_target,
+                ..
+            } => match bound_target {
+                Some(binding) => binding.host_id.as_deref(),
+                None => window_targets
+                    .get(window_id)
+                    .and_then(|wt| wt.host_id.as_deref()),
+            },
+            ToolCaller::ExternalMcp { .. } => scope.active_host_id.as_deref(),
+        }
+    }
+
     fn is_session_in_read_scope(
         scope: &ToolReadScope,
+        window_targets: &BTreeMap<u64, WindowActiveTarget>,
         policy: &PolicySnapshot,
         caller: &ToolCaller,
         sess: &BackendSessionInfo,
     ) -> bool {
-        if scope.active_session_id.as_deref() == Some(sess.session_id.as_str()) {
-            return true;
+        match caller {
+            ToolCaller::BuiltinAssistant {
+                window_id,
+                bound_target,
+                ..
+            } => {
+                if let Some(binding) = bound_target {
+                    if binding.session_id.as_deref() == Some(sess.session_id.as_str()) {
+                        // 若已固定本轮目标会话，但窗口/主机/连接代次发生漂移，即使开启跨主机也不得放行旧绑定会话。
+                        return sess.window_id == *window_id
+                            && binding.host_id == sess.host_id
+                            && binding
+                                .connection_generation
+                                .is_none_or(|gen_id| gen_id == sess.connection_generation);
+                    }
+                } else if sess.window_id == *window_id
+                    && window_targets.get(window_id).is_some_and(|wt| {
+                        wt.session_id.as_deref() == Some(sess.session_id.as_str())
+                            && wt.host_id == sess.host_id
+                            && wt
+                                .connection_generation
+                                .is_none_or(|gen_id| gen_id == sess.connection_generation)
+                    })
+                {
+                    return true;
+                }
+
+                if !policy.allows_cross_target_read(caller) {
+                    return false;
+                }
+                if scope
+                    .authorized_cross_session_ids
+                    .contains(&sess.session_id)
+                {
+                    return true;
+                }
+                if let Some(host_id) = &sess.host_id {
+                    if scope.authorized_cross_host_ids.contains(host_id) {
+                        return true;
+                    }
+                    let caller_host = Self::caller_active_host_id(scope, window_targets, caller);
+                    if caller_host == Some(host_id.as_str()) {
+                        return true;
+                    }
+                }
+                false
+            }
+            ToolCaller::ExternalMcp { .. } => {
+                if scope.active_session_id.as_deref() == Some(sess.session_id.as_str())
+                    && scope
+                        .active_window_id
+                        .is_none_or(|wid| wid == sess.window_id)
+                {
+                    return true;
+                }
+                if !policy.allows_cross_target_read(caller) {
+                    return false;
+                }
+                if scope
+                    .authorized_cross_session_ids
+                    .contains(&sess.session_id)
+                {
+                    return true;
+                }
+                if let Some(host_id) = &sess.host_id
+                    && (scope.authorized_cross_host_ids.contains(host_id)
+                        || scope.active_host_id.as_deref() == Some(host_id.as_str()))
+                {
+                    return true;
+                }
+                false
+            }
         }
-        if !policy.allows_cross_target_read(caller) {
-            return false;
-        }
-        if scope
-            .authorized_cross_session_ids
-            .contains(&sess.session_id)
-        {
-            return true;
-        }
-        if let Some(host_id) = &sess.host_id
-            && (scope.authorized_cross_host_ids.contains(host_id)
-                || scope.active_host_id.as_deref() == Some(host_id.as_str()))
-        {
-            return true;
-        }
-        false
     }
 
     fn list_visible_sessions(&self, caller: &ToolCaller) -> Vec<BackendSessionInfo> {
         let policy = self.policy_snapshot();
         let scope = self.read_scope.read().expect("scope lock poisoned").clone();
+        let window_targets = self
+            .window_targets
+            .read()
+            .expect("window targets lock poisoned")
+            .clone();
         let all = self.backend.list_sessions();
-        if policy.allows_cross_session_enumeration(caller) {
+        if caller.is_external_mcp() && policy.allows_cross_session_enumeration(caller) {
             return all;
         }
         all.into_iter()
-            .filter(|sess| scope.active_session_id.as_deref() == Some(sess.session_id.as_str()))
+            .filter(|sess| {
+                Self::is_session_in_read_scope(&scope, &window_targets, &policy, caller, sess)
+            })
             .collect()
     }
 
     pub fn list_tools(&self, caller: &ToolCaller) -> Result<Vec<McpToolDefinition>> {
         self.ensure_not_draining()?;
         let _guard = ActiveRequestGuard::enter(&self.active_requests);
+        let _ext_guard = self.enter_external_request(caller)?;
         let policy = self.policy_snapshot();
         if !policy.allows_builtin_tools(caller) {
             return Ok(Vec::new());
@@ -2698,7 +4267,7 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         if policy.allows_snippet_content_read(caller) {
             tools.push(tool_def(
                 "read_snippet_content",
-                "Read redacted content of an explicitly authorized snippet.",
+                "Read redacted content of an explicitly authorized snippet (GUI single-use approval required).",
                 serde_json::json!({
                     "type": "object",
                     "properties": { "snippet_id": { "type": "string" } },
@@ -2722,7 +4291,7 @@ impl<B: MockExecutionBackend> McpGateway<B> {
             ));
             tools.push(tool_def(
                 "sftp_read_file",
-                "Read a UTF-8 text file within ai_sftp_allowed_roots (always redacted).",
+                "Read a UTF-8 text file within ai_sftp_allowed_roots (GUI single-use approval required; always redacted).",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -2811,6 +4380,7 @@ impl<B: MockExecutionBackend> McpGateway<B> {
     pub fn list_resources(&self, caller: &ToolCaller) -> Result<Vec<McpResourceDefinition>> {
         self.ensure_not_draining()?;
         let _guard = ActiveRequestGuard::enter(&self.active_requests);
+        let _ext_guard = self.enter_external_request(caller)?;
         let policy = self.policy_snapshot();
         if !policy.allows_builtin_tools(caller) {
             return Err(
@@ -2834,8 +4404,13 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         ];
 
         let scope = self.read_scope.read().expect("scope lock poisoned").clone();
+        let window_targets = self
+            .window_targets
+            .read()
+            .expect("window targets lock poisoned")
+            .clone();
         for sess in self.backend.list_sessions() {
-            if Self::is_session_in_read_scope(&scope, &policy, caller, &sess) {
+            if Self::is_session_in_read_scope(&scope, &window_targets, &policy, caller, &sess) {
                 resources.push(McpResourceDefinition {
                     uri: format!("nebulaterm://sessions/{}/output", sess.session_id),
                     name: format!("Session {} Output", sess.label),
@@ -2854,6 +4429,7 @@ impl<B: MockExecutionBackend> McpGateway<B> {
     ) -> Result<Vec<McpResourceContents>> {
         self.ensure_not_draining()?;
         let _guard = ActiveRequestGuard::enter(&self.active_requests);
+        let ext_guard = self.enter_external_request(caller)?;
         let policy = self.policy_snapshot();
         if !policy.allows_builtin_tools(caller) {
             return Err(
@@ -2884,7 +4460,8 @@ impl<B: MockExecutionBackend> McpGateway<B> {
             && !session_id.is_empty()
             && !session_id.contains('/')
         {
-            let text = self.execute_read_terminal_output(caller, session_id, None)?;
+            let text =
+                self.execute_read_terminal_output(caller, session_id, None, ext_guard.lease())?;
             return Ok(vec![McpResourceContents {
                 uri: uri.to_string(),
                 mime_type: Some("text/plain".to_string()),
@@ -2908,7 +4485,7 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         )
     }
 
-    /// 统一工具分发执行入口（读写工具均经三权网关、写工具分发层硬拦截并进入一次性审批）。
+    /// 统一工具分发执行入口（读写工具均经三权网关、写工具与未授权正文读取进入一次性 GUI 审批）。
     pub fn call_tool(
         &self,
         caller: ToolCaller,
@@ -2917,6 +4494,8 @@ impl<B: MockExecutionBackend> McpGateway<B> {
     ) -> Result<McpCallToolResult> {
         self.ensure_not_draining()?;
         let _guard = ActiveRequestGuard::enter(&self.active_requests);
+        let ext_guard = self.enter_external_request(&caller)?;
+        let external_lease = ext_guard.lease();
         let policy = self.policy_snapshot();
         if !policy.allows_builtin_tools(&caller) {
             self.record_safe_audit(
@@ -2948,16 +4527,21 @@ impl<B: MockExecutionBackend> McpGateway<B> {
                     .get("max_lines")
                     .and_then(|v| v.as_u64())
                     .map(|n| n as usize);
-                self.execute_read_terminal_output(&caller, session_id, max_lines)
+                self.execute_read_terminal_output(&caller, session_id, max_lines, external_lease)
                     .map(McpCallToolResult::text)
             }
             "list_snippets" => self
                 .execute_list_snippets(&caller)
                 .map(McpCallToolResult::text),
             "read_snippet_content" => {
-                let snippet_id = required_nonempty_str(args_obj, "snippet_id")?;
-                self.execute_read_snippet_content(&caller, snippet_id)
-                    .map(McpCallToolResult::text)
+                let snippet_id = required_nonempty_str(args_obj, "snippet_id")?.to_string();
+                self.handle_read_snippet_content(
+                    caller,
+                    &snippet_id,
+                    &arguments,
+                    &policy,
+                    external_lease,
+                )
             }
             "list_port_forwards" => self
                 .execute_list_port_forwards(&caller)
@@ -2965,20 +4549,44 @@ impl<B: MockExecutionBackend> McpGateway<B> {
             "sftp_list_dir" => {
                 let host_id = required_nonempty_str(args_obj, "host_id")?;
                 let path = required_nonempty_str(args_obj, "path")?;
-                self.execute_sftp_list_dir(&caller, host_id, path)
+                self.execute_sftp_list_dir(&caller, host_id, path, external_lease)
                     .map(McpCallToolResult::text)
             }
             "sftp_read_file" => {
-                let host_id = required_nonempty_str(args_obj, "host_id")?;
-                let path = required_nonempty_str(args_obj, "path")?;
-                self.execute_sftp_read_file(&caller, host_id, path)
-                    .map(McpCallToolResult::text)
+                let host_id = required_nonempty_str(args_obj, "host_id")?.to_string();
+                let path = required_nonempty_str(args_obj, "path")?.to_string();
+                self.handle_sftp_read_file(
+                    caller,
+                    &host_id,
+                    &path,
+                    &arguments,
+                    &policy,
+                    external_lease,
+                )
             }
-            "open_session" => self.handle_write_open_session(caller, args_obj, &arguments, &policy),
-            "send_command" => self.handle_write_send_command(caller, args_obj, &arguments, &policy),
-            "sftp_write_file" => self.handle_write_sftp_file(caller, args_obj, &arguments, &policy),
-            "sftp_mkdir" => self.handle_write_sftp_mkdir(caller, args_obj, &arguments, &policy),
-            "sftp_delete" => self.handle_write_sftp_delete(caller, args_obj, &arguments, &policy),
+            "open_session" => self.handle_write_open_session(
+                caller,
+                args_obj,
+                &arguments,
+                &policy,
+                external_lease,
+            ),
+            "send_command" => self.handle_write_send_command(
+                caller,
+                args_obj,
+                &arguments,
+                &policy,
+                external_lease,
+            ),
+            "sftp_write_file" => {
+                self.handle_write_sftp_file(caller, args_obj, &arguments, &policy, external_lease)
+            }
+            "sftp_mkdir" => {
+                self.handle_write_sftp_mkdir(caller, args_obj, &arguments, &policy, external_lease)
+            }
+            "sftp_delete" => {
+                self.handle_write_sftp_delete(caller, args_obj, &arguments, &policy, external_lease)
+            }
             _ => Err(McpRpcError::method_not_found(format!("Unknown tool '{name}'")).into()),
         }
     }
@@ -3046,15 +4654,60 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         caller: &ToolCaller,
         session_id: &str,
         requested_max_lines: Option<usize>,
+        external_lease: Option<&ExternalRequestLease>,
     ) -> Result<String> {
+        self.ensure_external_lease(external_lease)?;
         let policy = self.policy_snapshot();
         let scope = self.read_scope.read().expect("scope lock poisoned").clone();
+        let window_targets = self
+            .window_targets
+            .read()
+            .expect("window targets lock poisoned")
+            .clone();
+
+        // 若缓存快照已明确显示目标会话超出授权范围，直接拒绝，避免触发跨窗口 UI 同步。
+        if let Some(cached) = self
+            .backend
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.session_id == session_id)
+            && !Self::is_session_in_read_scope(&scope, &window_targets, &policy, caller, &cached)
+        {
+            self.record_safe_audit(
+                None,
+                "mcp.tool_call",
+                &format!(
+                    "caller={} tool=read_terminal_output session={session_id} reason=scope_denied",
+                    caller.label()
+                ),
+                "rejected",
+            );
+            return Err(McpRpcError::permission_denied(format!(
+                "Session '{session_id}' is outside the authorized read scope"
+            ))
+            .into());
+        }
+
         let sess = self.backend.sync_viewport(session_id).map_err(|err| {
             anyhow!(McpRpcError::invalid_params(format!(
                 "Session '{session_id}' unavailable: {err}"
             )))
         })?;
-        if !Self::is_session_in_read_scope(&scope, &policy, caller, &sess) {
+        self.ensure_external_lease(external_lease)?;
+        let fresh_policy = self.policy_snapshot();
+        let fresh_scope = self.read_scope.read().expect("scope lock poisoned").clone();
+        let fresh_window_targets = self
+            .window_targets
+            .read()
+            .expect("window targets lock poisoned")
+            .clone();
+        if !Self::is_session_in_read_scope(
+            &fresh_scope,
+            &fresh_window_targets,
+            &fresh_policy,
+            caller,
+            &sess,
+        ) {
             self.record_safe_audit(
                 None,
                 "mcp.tool_call",
@@ -3103,6 +4756,7 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         let max_lines = self.max_terminal_lines();
         let limit = requested_max_lines.unwrap_or(max_lines).clamp(1, max_lines);
         let raw = self.backend.read_terminal_output(session_id, limit)?;
+        self.ensure_external_lease(external_lease)?;
         let redacted = redact_context(&raw);
         self.record_safe_audit(
             sess.host_id,
@@ -3142,46 +4796,99 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         Ok(serde_json::to_string_pretty(&items)?)
     }
 
-    fn execute_read_snippet_content(
+    fn handle_read_snippet_content(
         &self,
-        caller: &ToolCaller,
+        caller: ToolCaller,
         snippet_id: &str,
-    ) -> Result<String> {
-        let policy = self.policy_snapshot();
-        let scope = self.read_scope.read().expect("scope lock poisoned").clone();
-        if !policy.allows_snippet_content_read(caller)
-            || !scope.authorized_snippet_ids.contains(snippet_id)
-        {
+        raw_args: &serde_json::Value,
+        policy: &PolicySnapshot,
+        external_lease: Option<&ExternalRequestLease>,
+    ) -> Result<McpCallToolResult> {
+        self.ensure_external_lease(external_lease)?;
+        if !policy.allows_snippet_content_read(&caller) {
             self.record_safe_audit(
                 None,
                 "mcp.tool_call",
                 &format!(
-                    "caller={} tool=read_snippet_content snippet_id={snippet_id} reason=scope_denied",
+                    "caller={} tool=read_snippet_content snippet_id={snippet_id} reason=policy_denied",
                     caller.label()
                 ),
                 "rejected",
             );
             return Err(McpRpcError::permission_denied(
-                "Snippet content read requires policy opt-in and explicit per-snippet authorization",
+                "Snippet content read is disabled by policy",
             )
             .into());
         }
-        let snippet = self.backend.find_snippet(snippet_id).ok_or_else(|| {
-            anyhow!(McpRpcError::invalid_params(format!(
-                "Snippet '{snippet_id}' not found"
-            )))
-        })?;
-        let redacted = redact_context(&snippet.command);
-        self.record_safe_audit(
-            None,
-            "mcp.tool_call",
-            &format!(
-                "caller={} tool=read_snippet_content snippet_id={snippet_id}",
-                caller.label()
-            ),
-            "completed",
-        );
-        Ok(redacted)
+        // 使用元数据列表核验条目存在性，在操作者批准前不触发正文读取。
+        let snippet_meta = self
+            .backend
+            .list_snippets()
+            .into_iter()
+            .find(|s| s.id == snippet_id)
+            .ok_or_else(|| {
+                anyhow!(McpRpcError::invalid_params(format!(
+                    "Snippet '{snippet_id}' not found"
+                )))
+            })?;
+
+        let scope = self.read_scope.read().expect("scope lock poisoned").clone();
+        if self.has_snippet_read_authorization(&caller, snippet_id, &scope) {
+            self.ensure_external_lease(external_lease)?;
+            let snippet = self.backend.find_snippet(snippet_id).ok_or_else(|| {
+                anyhow!(McpRpcError::invalid_params(format!(
+                    "Snippet '{snippet_id}' not found"
+                )))
+            })?;
+            let redacted = redact_context(&snippet.command);
+            self.record_safe_audit(
+                None,
+                "mcp.tool_call",
+                &format!(
+                    "caller={} tool=read_snippet_content snippet_id={snippet_id}",
+                    caller.label()
+                ),
+                "completed",
+            );
+            return Ok(McpCallToolResult::text(redacted));
+        }
+
+        let window_id = self.resolve_target_window_id(&caller, None);
+        if !self.backend.is_window_alive(window_id) {
+            return Err(McpRpcError::permission_denied("Target window is closed").into());
+        }
+        let risk = RiskAssessment {
+            level: RiskLevel::StandardOrUnknown,
+            reasons: vec![RiskReason {
+                code: "snippet_content_read_auth",
+                message: "Single-use operator approval required to read snippet command content"
+                    .to_string(),
+            }],
+        };
+        let ticket = self
+            .approvals
+            .issue_ticket_with_action_checked(
+                caller,
+                self.backend.workspace_dir(),
+                window_id,
+                None,
+                None,
+                None,
+                "read_snippet_content",
+                raw_args,
+                risk,
+                self.ticket_ttl,
+                PendingTicketAction::ReadSnippetContent {
+                    snippet_id: snippet_meta.id,
+                    snippet_name: snippet_meta.name,
+                    snippet_group: snippet_meta.group,
+                },
+                external_lease,
+            )
+            .map_err(|e| anyhow!(e))?;
+        self.approvals
+            .wait_for_ticket(&ticket.ticket_id, self.approval_wait_timeout)
+            .map_err(|e| anyhow!(e))
     }
 
     fn execute_list_port_forwards(&self, caller: &ToolCaller) -> Result<String> {
@@ -3220,9 +4927,16 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         caller: &ToolCaller,
         host_id: &str,
         raw_path: &str,
+        external_lease: Option<&ExternalRequestLease>,
     ) -> Result<String> {
+        self.ensure_external_lease(external_lease)?;
         let policy = self.policy_snapshot();
         let scope = self.read_scope.read().expect("scope lock poisoned").clone();
+        let window_targets = self
+            .window_targets
+            .read()
+            .expect("window targets lock poisoned")
+            .clone();
         if !policy.allows_sftp_read(caller) {
             self.record_safe_audit(
                 None,
@@ -3235,8 +4949,9 @@ impl<B: MockExecutionBackend> McpGateway<B> {
             );
             return Err(McpRpcError::permission_denied("SFTP read is disabled by policy").into());
         }
-        let in_scope = scope.active_host_id.as_deref() == Some(host_id)
-            || scope.authorized_sftp_read_hosts.contains(host_id)
+        let caller_host = Self::caller_active_host_id(&scope, &window_targets, caller);
+        let in_scope = caller_host == Some(host_id)
+            || self.has_sftp_read_authorization(caller, host_id, &scope)
             || (policy.allows_cross_target_read(caller)
                 && scope.authorized_cross_host_ids.contains(host_id));
         if !in_scope {
@@ -3277,7 +4992,9 @@ impl<B: MockExecutionBackend> McpGateway<B> {
                 );
                 anyhow!(e)
             })?;
+        self.ensure_external_lease(external_lease)?;
         let entries = self.backend.sftp_list_dir(host_id, &norm_path)?;
+        self.ensure_external_lease(external_lease)?;
         self.record_safe_audit(
             Some(host_id.to_string()),
             "mcp.tool_call",
@@ -3291,28 +5008,27 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         Ok(serde_json::to_string_pretty(&entries)?)
     }
 
-    fn execute_sftp_read_file(
+    fn handle_sftp_read_file(
         &self,
-        caller: &ToolCaller,
+        caller: ToolCaller,
         host_id: &str,
         raw_path: &str,
-    ) -> Result<String> {
-        let policy = self.policy_snapshot();
-        let scope = self.read_scope.read().expect("scope lock poisoned").clone();
-        if !policy.allows_sftp_read(caller) || !scope.authorized_sftp_read_hosts.contains(host_id) {
+        raw_args: &serde_json::Value,
+        policy: &PolicySnapshot,
+        external_lease: Option<&ExternalRequestLease>,
+    ) -> Result<McpCallToolResult> {
+        self.ensure_external_lease(external_lease)?;
+        if !policy.allows_sftp_read(&caller) {
             self.record_safe_audit(
                 None,
                 "mcp.tool_call",
                 &format!(
-                    "caller={} tool=sftp_read_file host_id={host_id} reason=scope_denied",
+                    "caller={} tool=sftp_read_file host_id={host_id} reason=policy_denied",
                     caller.label()
                 ),
                 "rejected",
             );
-            return Err(McpRpcError::permission_denied(
-                "SFTP file read requires policy opt-in and host SFTP read authorization",
-            )
-            .into());
+            return Err(McpRpcError::permission_denied("SFTP read is disabled by policy").into());
         }
         let host = self.backend.find_host(host_id).ok_or_else(|| {
             anyhow!(McpRpcError::invalid_params(format!(
@@ -3337,21 +5053,67 @@ impl<B: MockExecutionBackend> McpGateway<B> {
                 );
                 anyhow!(e)
             })?;
-        let raw = self
-            .backend
-            .sftp_read_file(host_id, &norm_path, self.max_sftp_bytes())?;
-        let redacted = redact_context(&raw);
-        self.record_safe_audit(
-            Some(host_id.to_string()),
-            "mcp.tool_call",
-            &format!(
-                "caller={} tool=sftp_read_file host_id={host_id} bytes={}",
-                caller.label(),
-                redacted.len()
-            ),
-            "completed",
-        );
-        Ok(redacted)
+
+        let scope = self.read_scope.read().expect("scope lock poisoned").clone();
+        let max_bytes = self.max_sftp_bytes();
+        if self.has_sftp_read_authorization(&caller, host_id, &scope) {
+            self.ensure_external_lease(external_lease)?;
+            let raw = self
+                .backend
+                .sftp_read_file_with_host(&host, &norm_path, max_bytes)?;
+            self.ensure_external_lease(external_lease)?;
+            let redacted = redact_context(&raw);
+            self.record_safe_audit(
+                Some(host_id.to_string()),
+                "mcp.tool_call",
+                &format!(
+                    "caller={} tool=sftp_read_file host_id={host_id} bytes={}",
+                    caller.label(),
+                    redacted.len()
+                ),
+                "completed",
+            );
+            return Ok(McpCallToolResult::text(redacted));
+        }
+
+        let window_id = self.resolve_target_window_id(&caller, None);
+        if !self.backend.is_window_alive(window_id) {
+            return Err(McpRpcError::permission_denied("Target window is closed").into());
+        }
+        let snapshot = SftpHostSnapshot::from_host(&host);
+        let risk = RiskAssessment {
+            level: RiskLevel::StandardOrUnknown,
+            reasons: vec![RiskReason {
+                code: "sftp_file_read_auth",
+                message: "Single-use operator approval required to read remote SFTP file content"
+                    .to_string(),
+            }],
+        };
+        let ticket = self
+            .approvals
+            .issue_ticket_with_action_checked(
+                caller,
+                self.backend.workspace_dir(),
+                window_id,
+                None,
+                Some(host.id.clone()),
+                None,
+                "sftp_read_file",
+                raw_args,
+                risk,
+                self.ticket_ttl,
+                PendingTicketAction::SftpReadFile {
+                    host: Box::new(host),
+                    snapshot,
+                    path: norm_path,
+                    max_bytes,
+                },
+                external_lease,
+            )
+            .map_err(|e| anyhow!(e))?;
+        self.approvals
+            .wait_for_ticket(&ticket.ticket_id, self.approval_wait_timeout)
+            .map_err(|e| anyhow!(e))
     }
 
     fn resolve_target_window_id(&self, caller: &ToolCaller, explicit: Option<u64>) -> u64 {
@@ -3396,7 +5158,9 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         args_obj: &serde_json::Map<String, serde_json::Value>,
         raw_args: &serde_json::Value,
         policy: &PolicySnapshot,
+        external_lease: Option<&ExternalRequestLease>,
     ) -> Result<McpCallToolResult> {
+        self.ensure_external_lease(external_lease)?;
         self.require_write_policy(&caller, policy, "open_session")?;
         let host_id = match args_obj.get("host_id") {
             None | Some(serde_json::Value::Null) => "local".to_string(),
@@ -3417,15 +5181,16 @@ impl<B: MockExecutionBackend> McpGateway<B> {
             }
         };
         let explicit_win = args_obj.get("window_id").and_then(|v| v.as_u64());
-        let target_host_id = if host_id == "local" {
-            None
+        let (target_host_id, frozen_host, snapshot) = if host_id == "local" {
+            (None, None, None)
         } else {
-            if self.backend.find_host(&host_id).is_none() {
-                return Err(
-                    McpRpcError::invalid_params(format!("Host '{host_id}' not found")).into(),
-                );
-            }
-            Some(host_id.clone())
+            let host = self.backend.find_host(&host_id).ok_or_else(|| {
+                anyhow!(McpRpcError::invalid_params(format!(
+                    "Host '{host_id}' not found"
+                )))
+            })?;
+            let snap = SftpHostSnapshot::from_host(&host);
+            (Some(host_id.clone()), Some(Box::new(host)), Some(snap))
         };
         let window_id = self.resolve_target_window_id(&caller, explicit_win);
         if !self.backend.is_window_alive(window_id) {
@@ -3439,22 +5204,28 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         } else {
             assess_command(&format!("ssh {host_id}"))
         };
-        let ticket = self.approvals.issue_ticket_with_action(
-            caller,
-            self.backend.workspace_dir(),
-            window_id,
-            None,
-            target_host_id,
-            None,
-            "open_session",
-            raw_args,
-            risk,
-            self.ticket_ttl,
-            PendingWriteAction::OpenSession {
-                host_id,
-                window_id: Some(window_id),
-            },
-        );
+        let ticket = self
+            .approvals
+            .issue_ticket_with_action_checked(
+                caller,
+                self.backend.workspace_dir(),
+                window_id,
+                None,
+                target_host_id,
+                None,
+                "open_session",
+                raw_args,
+                risk,
+                self.ticket_ttl,
+                PendingTicketAction::OpenSession {
+                    host_id,
+                    window_id: Some(window_id),
+                    frozen_host,
+                    snapshot,
+                },
+                external_lease,
+            )
+            .map_err(|e| anyhow!(e))?;
         self.approvals
             .wait_for_ticket(&ticket.ticket_id, self.approval_wait_timeout)
             .map_err(|e| anyhow!(e))
@@ -3466,7 +5237,9 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         args_obj: &serde_json::Map<String, serde_json::Value>,
         raw_args: &serde_json::Value,
         policy: &PolicySnapshot,
+        external_lease: Option<&ExternalRequestLease>,
     ) -> Result<McpCallToolResult> {
+        self.ensure_external_lease(external_lease)?;
         self.require_write_policy(&caller, policy, "send_command")?;
         let session_id = required_nonempty_str(args_obj, "session_id")?.to_string();
         let command = required_nonempty_str(args_obj, "command")?.to_string();
@@ -3514,6 +5287,8 @@ impl<B: MockExecutionBackend> McpGateway<B> {
                 "Session '{session_id}' unavailable: {err}"
             )))
         })?;
+        // UI 同步返回后立即复核外部会话/令牌/停服状态，并在签票锁内再次原子复核。
+        self.ensure_external_lease(external_lease)?;
         if sess.is_at_password_prompt {
             self.record_safe_audit(
                 sess.host_id,
@@ -3552,23 +5327,27 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         let caller_for_wait = caller.clone();
         let session_id_for_wait = session_id.clone();
         let risk = assess_command(&command);
-        let ticket = self.approvals.issue_ticket_with_action(
-            caller,
-            self.backend.workspace_dir(),
-            window_id,
-            Some(sess.session_id.clone()),
-            sess.host_id,
-            Some(sess.connection_generation),
-            "send_command",
-            raw_args,
-            risk,
-            self.ticket_ttl,
-            PendingWriteAction::SendCommand {
-                session_id,
-                command,
-                wait_ms,
-            },
-        );
+        let ticket = self
+            .approvals
+            .issue_ticket_with_action_checked(
+                caller,
+                self.backend.workspace_dir(),
+                window_id,
+                Some(sess.session_id.clone()),
+                sess.host_id,
+                Some(sess.connection_generation),
+                "send_command",
+                raw_args,
+                risk,
+                self.ticket_ttl,
+                PendingTicketAction::SendCommand {
+                    session_id,
+                    command,
+                    wait_ms,
+                },
+                external_lease,
+            )
+            .map_err(|e| anyhow!(e))?;
         let (initial_result, initial_payload, pre_write_baseline) = self
             .approvals
             .wait_for_ticket_outcome(&ticket.ticket_id, self.approval_wait_timeout)
@@ -3590,6 +5369,7 @@ impl<B: MockExecutionBackend> McpGateway<B> {
             payload,
             ms,
             pre_write_baseline,
+            external_lease,
         ))
     }
 
@@ -3605,6 +5385,7 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         mut payload: WriteOutcomePayload,
         wait_ms: u64,
         baseline: Option<String>,
+        external_lease: Option<&ExternalRequestLease>,
     ) -> McpCallToolResult {
         if payload.outcome_state == WriteOutcomeState::OutcomeUnknown {
             return payload.into_mcp_result();
@@ -3615,6 +5396,11 @@ impl<B: MockExecutionBackend> McpGateway<B> {
 
         loop {
             if self.draining.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Some(lease) = external_lease
+                && !self.approvals.is_external_lease_active(lease)
+            {
                 break;
             }
             if !self.backend.is_window_alive(approved_window_id) {
@@ -3652,7 +5438,18 @@ impl<B: MockExecutionBackend> McpGateway<B> {
                 }
             };
             let cur_scope = self.read_scope.read().expect("scope lock poisoned").clone();
-            if !Self::is_session_in_read_scope(&cur_scope, &cur_policy, caller, &sess) {
+            let cur_window_targets = self
+                .window_targets
+                .read()
+                .expect("window targets lock poisoned")
+                .clone();
+            if !Self::is_session_in_read_scope(
+                &cur_scope,
+                &cur_window_targets,
+                &cur_policy,
+                caller,
+                &sess,
+            ) {
                 break;
             }
             if sess.is_at_password_prompt || sess.has_pending_command_queue {
@@ -3701,7 +5498,9 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         args_obj: &serde_json::Map<String, serde_json::Value>,
         raw_args: &serde_json::Value,
         policy: &PolicySnapshot,
+        external_lease: Option<&ExternalRequestLease>,
     ) -> Result<McpCallToolResult> {
+        self.ensure_external_lease(external_lease)?;
         self.require_write_policy(&caller, policy, "sftp_write_file")?;
         if !policy.allows_sftp_write(&caller) {
             return Err(
@@ -3740,27 +5539,33 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         let norm_path = validate_confined_sftp_path(raw_path, &host.ai_sftp_allowed_roots)
             .map_err(|e| anyhow!(e))?;
         let window_id = self.resolve_target_window_id(&caller, None);
+        let snapshot = SftpHostSnapshot::from_host(&host);
         let risk = RiskAssessment {
             level: RiskLevel::StandardOrUnknown,
             reasons: Vec::new(),
         };
-        let ticket = self.approvals.issue_ticket_with_action(
-            caller,
-            self.backend.workspace_dir(),
-            window_id,
-            None,
-            Some(host_id.clone()),
-            None,
-            "sftp_write_file",
-            raw_args,
-            risk,
-            self.ticket_ttl,
-            PendingWriteAction::SftpWriteFile {
-                host_id,
-                path: norm_path,
-                content,
-            },
-        );
+        let ticket = self
+            .approvals
+            .issue_ticket_with_action_checked(
+                caller,
+                self.backend.workspace_dir(),
+                window_id,
+                None,
+                Some(host_id),
+                None,
+                "sftp_write_file",
+                raw_args,
+                risk,
+                self.ticket_ttl,
+                PendingTicketAction::SftpWriteFile {
+                    host: Box::new(host),
+                    snapshot,
+                    path: norm_path,
+                    content,
+                },
+                external_lease,
+            )
+            .map_err(|e| anyhow!(e))?;
         self.approvals
             .wait_for_ticket(&ticket.ticket_id, self.approval_wait_timeout)
             .map_err(|e| anyhow!(e))
@@ -3772,7 +5577,9 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         args_obj: &serde_json::Map<String, serde_json::Value>,
         raw_args: &serde_json::Value,
         policy: &PolicySnapshot,
+        external_lease: Option<&ExternalRequestLease>,
     ) -> Result<McpCallToolResult> {
+        self.ensure_external_lease(external_lease)?;
         self.require_write_policy(&caller, policy, "sftp_mkdir")?;
         if !policy.allows_sftp_write(&caller) {
             return Err(
@@ -3794,26 +5601,32 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         let norm_path = validate_confined_sftp_path(raw_path, &host.ai_sftp_allowed_roots)
             .map_err(|e| anyhow!(e))?;
         let window_id = self.resolve_target_window_id(&caller, None);
+        let snapshot = SftpHostSnapshot::from_host(&host);
         let risk = RiskAssessment {
             level: RiskLevel::StandardOrUnknown,
             reasons: Vec::new(),
         };
-        let ticket = self.approvals.issue_ticket_with_action(
-            caller,
-            self.backend.workspace_dir(),
-            window_id,
-            None,
-            Some(host_id.clone()),
-            None,
-            "sftp_mkdir",
-            raw_args,
-            risk,
-            self.ticket_ttl,
-            PendingWriteAction::SftpMkdir {
-                host_id,
-                path: norm_path,
-            },
-        );
+        let ticket = self
+            .approvals
+            .issue_ticket_with_action_checked(
+                caller,
+                self.backend.workspace_dir(),
+                window_id,
+                None,
+                Some(host_id),
+                None,
+                "sftp_mkdir",
+                raw_args,
+                risk,
+                self.ticket_ttl,
+                PendingTicketAction::SftpMkdir {
+                    host: Box::new(host),
+                    snapshot,
+                    path: norm_path,
+                },
+                external_lease,
+            )
+            .map_err(|e| anyhow!(e))?;
         self.approvals
             .wait_for_ticket(&ticket.ticket_id, self.approval_wait_timeout)
             .map_err(|e| anyhow!(e))
@@ -3825,7 +5638,9 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         args_obj: &serde_json::Map<String, serde_json::Value>,
         raw_args: &serde_json::Value,
         policy: &PolicySnapshot,
+        external_lease: Option<&ExternalRequestLease>,
     ) -> Result<McpCallToolResult> {
+        self.ensure_external_lease(external_lease)?;
         self.require_write_policy(&caller, policy, "sftp_delete")?;
         if !policy.allows_sftp_write(&caller) {
             return Err(
@@ -3855,30 +5670,36 @@ impl<B: MockExecutionBackend> McpGateway<B> {
         let norm_path = validate_confined_sftp_path(raw_path, &host.ai_sftp_allowed_roots)
             .map_err(|e| anyhow!(e))?;
         let window_id = self.resolve_target_window_id(&caller, None);
+        let snapshot = SftpHostSnapshot::from_host(&host);
         let risk = assess_sftp_delete(&norm_path);
-        let ticket = self.approvals.issue_ticket_with_action(
-            caller,
-            self.backend.workspace_dir(),
-            window_id,
-            None,
-            Some(host_id.clone()),
-            None,
-            "sftp_delete",
-            raw_args,
-            risk,
-            self.ticket_ttl,
-            PendingWriteAction::SftpDelete {
-                host_id,
-                path: norm_path,
-                is_dir,
-            },
-        );
+        let ticket = self
+            .approvals
+            .issue_ticket_with_action_checked(
+                caller,
+                self.backend.workspace_dir(),
+                window_id,
+                None,
+                Some(host_id),
+                None,
+                "sftp_delete",
+                raw_args,
+                risk,
+                self.ticket_ttl,
+                PendingTicketAction::SftpDelete {
+                    host: Box::new(host),
+                    snapshot,
+                    path: norm_path,
+                    is_dir,
+                },
+                external_lease,
+            )
+            .map_err(|e| anyhow!(e))?;
         self.approvals
             .wait_for_ticket(&ticket.ticket_id, self.approval_wait_timeout)
             .map_err(|e| anyhow!(e))
     }
 
-    /// 供审批弹窗或测试执行：先原子复核全部 TOCTOU 条件再消费票据并执行写操作。
+    /// 供审批弹窗或测试执行：先原子复核全部 TOCTOU 条件、外部会话代次与冻结主机快照，再消费票据并执行。
     pub fn approve_ticket(
         &self,
         ticket_id: &str,
@@ -3903,27 +5724,64 @@ impl<B: MockExecutionBackend> McpGateway<B> {
     ) -> std::result::Result<WriteOutcomePayload, ApprovalConsumeError> {
         let (ticket, action) = self.approvals.peek_ticket_and_action(ticket_id)?;
         let policy = self.policy_snapshot();
-        let mut write_still_allowed = policy.allows_write_tools(&ticket.caller);
-        if matches!(
-            action,
-            PendingWriteAction::SftpWriteFile { .. }
-                | PendingWriteAction::SftpMkdir { .. }
-                | PendingWriteAction::SftpDelete { .. }
-        ) {
-            write_still_allowed = write_still_allowed && policy.allows_sftp_write(&ticket.caller);
-            if write_still_allowed {
-                let (host_id, path) = match &action {
-                    PendingWriteAction::SftpWriteFile { host_id, path, .. }
-                    | PendingWriteAction::SftpMkdir { host_id, path }
-                    | PendingWriteAction::SftpDelete { host_id, path, .. } => (host_id, path),
-                    _ => unreachable!(),
+        let (action_still_allowed, host_config_matched) = match &action {
+            PendingTicketAction::OpenSession {
+                frozen_host,
+                snapshot,
+                ..
+            } => {
+                let allowed = policy.allows_write_tools(&ticket.caller);
+                let matched = match (frozen_host.as_deref(), snapshot.as_ref()) {
+                    (Some(fh), Some(snap)) => {
+                        self.backend.find_host(&snap.host_id).is_some_and(|cur| {
+                            snap.matches_host(&cur)
+                                && cur.serial == fh.serial
+                                && cur.rdp_domain == fh.rdp_domain
+                        })
+                    }
+                    _ => true,
                 };
-                write_still_allowed = self.backend.find_host(host_id).is_some_and(|h| {
-                    h.protocol.supports_sftp()
-                        && validate_confined_sftp_path(path, &h.ai_sftp_allowed_roots).is_ok()
-                });
+                (allowed, matched)
             }
-        }
+            PendingTicketAction::SendCommand { .. } => {
+                (policy.allows_write_tools(&ticket.caller), true)
+            }
+            PendingTicketAction::SftpWriteFile { snapshot, path, .. }
+            | PendingTicketAction::SftpMkdir { snapshot, path, .. }
+            | PendingTicketAction::SftpDelete { snapshot, path, .. } => {
+                let allowed = policy.allows_sftp_write(&ticket.caller);
+                let matched = self
+                    .backend
+                    .find_host(&snapshot.host_id)
+                    .is_some_and(|cur| {
+                        snapshot.matches_host(&cur)
+                            && cur.protocol.supports_sftp()
+                            && validate_confined_sftp_path(path, &cur.ai_sftp_allowed_roots).is_ok()
+                    });
+                (allowed, matched)
+            }
+            PendingTicketAction::SftpReadFile { snapshot, path, .. } => {
+                let allowed = policy.allows_sftp_read(&ticket.caller);
+                let matched = self
+                    .backend
+                    .find_host(&snapshot.host_id)
+                    .is_some_and(|cur| {
+                        snapshot.matches_host(&cur)
+                            && cur.protocol.supports_sftp()
+                            && validate_confined_sftp_path(path, &cur.ai_sftp_allowed_roots).is_ok()
+                    });
+                (allowed, matched)
+            }
+            PendingTicketAction::ReadSnippetContent { snippet_id, .. } => {
+                let allowed = policy.allows_snippet_content_read(&ticket.caller)
+                    && self
+                        .backend
+                        .list_snippets()
+                        .iter()
+                        .any(|s| s.id == *snippet_id);
+                (allowed, true)
+            }
+        };
 
         let (
             session_info_for_wait,
@@ -3970,7 +5828,8 @@ impl<B: MockExecutionBackend> McpGateway<B> {
             is_at_password_prompt: pwd_prompt,
             has_pending_command_queue: pending_queue,
             now: Instant::now(),
-            write_still_allowed,
+            write_still_allowed: action_still_allowed,
+            host_config_matched,
         };
 
         let consumed_ticket = match self.approvals.consume_and_verify_atomic(ticket_id, &ctx) {
@@ -4000,7 +5859,7 @@ impl<B: MockExecutionBackend> McpGateway<B> {
             }
         };
 
-        if let PendingWriteAction::SendCommand {
+        if let PendingTicketAction::SendCommand {
             ref session_id,
             wait_ms,
             ..
@@ -4009,7 +5868,18 @@ impl<B: MockExecutionBackend> McpGateway<B> {
             && let Some(ref info) = session_info_for_wait
         {
             let scope = self.read_scope.read().expect("scope lock poisoned").clone();
-            if Self::is_session_in_read_scope(&scope, &policy, &consumed_ticket.caller, info) {
+            let window_targets = self
+                .window_targets
+                .read()
+                .expect("window targets lock poisoned")
+                .clone();
+            if Self::is_session_in_read_scope(
+                &scope,
+                &window_targets,
+                &policy,
+                &consumed_ticket.caller,
+                info,
+            ) {
                 let max_lines = self.max_terminal_lines();
                 let base_res = match ui.as_deref_mut() {
                     Some(exec) => exec.read_terminal_output(session_id, max_lines),
@@ -4022,83 +5892,197 @@ impl<B: MockExecutionBackend> McpGateway<B> {
             }
         }
 
-        let exec_res = match action {
-            PendingWriteAction::OpenSession { host_id, window_id } => {
-                let res = match ui.as_deref_mut() {
-                    Some(exec) => exec.open_session(&host_id, window_id),
-                    None => self.backend.open_session(&host_id, window_id),
-                };
-                res.map(|sess| WriteOutcomePayload {
-                    outcome_state: WriteOutcomeState::Completed,
-                    detail: format!(
-                        "Opened session {} on window {}",
-                        sess.session_id, sess.window_id
-                    ),
-                    output_tail: None,
-                    sftp_semantics: None,
-                })
+        // 单次敏感正文读取票据：直接返回脱敏正文给工具调用方，绝不放宽全局授权集合。
+        match action {
+            PendingTicketAction::SftpReadFile {
+                host,
+                snapshot,
+                path,
+                max_bytes,
+            } => {
+                match self
+                    .backend
+                    .sftp_read_file_with_host(&host, &path, max_bytes)
+                {
+                    Ok(raw) => {
+                        let redacted = redact_context(&raw);
+                        self.record_safe_audit(
+                            Some(snapshot.host_id.clone()),
+                            "mcp.tool_call",
+                            &format!(
+                                "ticket={} caller={} tool=sftp_read_file host_id={} bytes={} mode=single_use",
+                                consumed_ticket.ticket_id,
+                                consumed_ticket.caller.label(),
+                                snapshot.host_id,
+                                redacted.len()
+                            ),
+                            "completed",
+                        );
+                        self.approvals
+                            .complete_ticket_wait(ticket_id, Ok(McpCallToolResult::text(redacted)));
+                        Ok(WriteOutcomePayload {
+                            outcome_state: WriteOutcomeState::Completed,
+                            detail: format!(
+                                "Authorized single-use SFTP file read for {} ({path})",
+                                snapshot.endpoint_display()
+                            ),
+                            output_tail: None,
+                            sftp_semantics: None,
+                        })
+                    }
+                    Err(err) => {
+                        let safe_err = redact_context(&format!("{err:#}"));
+                        let rpc_err = err
+                            .downcast_ref::<McpRpcError>()
+                            .cloned()
+                            .unwrap_or_else(|| McpRpcError::internal_error(safe_err.clone()));
+                        self.record_safe_audit(
+                            Some(snapshot.host_id),
+                            "mcp.tool_call",
+                            &format!(
+                                "ticket={} caller={} tool=sftp_read_file error={safe_err}",
+                                consumed_ticket.ticket_id,
+                                consumed_ticket.caller.label()
+                            ),
+                            "failed",
+                        );
+                        self.approvals.complete_ticket_wait(ticket_id, Err(rpc_err));
+                        Err(ApprovalConsumeError::SessionUnavailable)
+                    }
+                }
             }
-            PendingWriteAction::SendCommand {
-                session_id,
-                command,
+            PendingTicketAction::ReadSnippetContent {
+                snippet_id,
+                snippet_name,
                 ..
-            } => match ui {
-                Some(exec) => exec.send_command(&session_id, &command),
-                None => self.backend.send_command(&session_id, &command),
+            } => match self.backend.find_snippet(&snippet_id) {
+                Some(snippet) => {
+                    let redacted = redact_context(&snippet.command);
+                    self.record_safe_audit(
+                        None,
+                        "mcp.tool_call",
+                        &format!(
+                            "ticket={} caller={} tool=read_snippet_content snippet_id={snippet_id} mode=single_use",
+                            consumed_ticket.ticket_id,
+                            consumed_ticket.caller.label()
+                        ),
+                        "completed",
+                    );
+                    self.approvals
+                        .complete_ticket_wait(ticket_id, Ok(McpCallToolResult::text(redacted)));
+                    Ok(WriteOutcomePayload {
+                        outcome_state: WriteOutcomeState::Completed,
+                        detail: format!(
+                            "Authorized single-use snippet read for {snippet_name} ({snippet_id})"
+                        ),
+                        output_tail: None,
+                        sftp_semantics: None,
+                    })
+                }
+                None => {
+                    let rpc_err =
+                        McpRpcError::invalid_params(format!("Snippet '{snippet_id}' not found"));
+                    self.record_safe_audit(
+                        None,
+                        "mcp.tool_call",
+                        &format!(
+                            "ticket={} caller={} tool=read_snippet_content snippet_id={snippet_id} reason=not_found",
+                            consumed_ticket.ticket_id,
+                            consumed_ticket.caller.label()
+                        ),
+                        "failed",
+                    );
+                    self.approvals.complete_ticket_wait(ticket_id, Err(rpc_err));
+                    Err(ApprovalConsumeError::SessionUnavailable)
+                }
             },
-            PendingWriteAction::SftpWriteFile {
-                host_id,
-                path,
-                content,
-            } => self.backend.sftp_write_file(&host_id, &path, &content),
-            PendingWriteAction::SftpMkdir { host_id, path } => {
-                self.backend.sftp_mkdir(&host_id, &path)
-            }
-            PendingWriteAction::SftpDelete {
-                host_id,
-                path,
-                is_dir,
-            } => self.backend.sftp_delete_target(&host_id, &path, is_dir),
-        };
+            other_write => {
+                let exec_res = match other_write {
+                    PendingTicketAction::OpenSession {
+                        host_id, window_id, ..
+                    } => {
+                        let res = match ui.as_deref_mut() {
+                            Some(exec) => exec.open_session(&host_id, window_id),
+                            None => self.backend.open_session(&host_id, window_id),
+                        };
+                        res.map(|sess| WriteOutcomePayload {
+                            outcome_state: WriteOutcomeState::Completed,
+                            detail: format!(
+                                "Opened session {} on window {}",
+                                sess.session_id, sess.window_id
+                            ),
+                            output_tail: None,
+                            sftp_semantics: None,
+                        })
+                    }
+                    PendingTicketAction::SendCommand {
+                        session_id,
+                        command,
+                        ..
+                    } => match ui {
+                        Some(exec) => exec.send_command(&session_id, &command),
+                        None => self.backend.send_command(&session_id, &command),
+                    },
+                    PendingTicketAction::SftpWriteFile {
+                        host,
+                        path,
+                        content,
+                        ..
+                    } => self
+                        .backend
+                        .sftp_write_file_with_host(&host, &path, &content),
+                    PendingTicketAction::SftpMkdir { host, path, .. } => {
+                        self.backend.sftp_mkdir_with_host(&host, &path)
+                    }
+                    PendingTicketAction::SftpDelete {
+                        host, path, is_dir, ..
+                    } => self
+                        .backend
+                        .sftp_delete_target_with_host(&host, &path, is_dir),
+                    PendingTicketAction::SftpReadFile { .. }
+                    | PendingTicketAction::ReadSnippetContent { .. } => unreachable!(),
+                };
 
-        match exec_res {
-            Ok(payload) => {
-                self.record_safe_audit(
-                    consumed_ticket.target_host_id.clone(),
-                    "mcp.tool_call",
-                    &format!(
-                        "ticket={} caller={} tool={} outcome_state={}",
-                        consumed_ticket.ticket_id,
-                        consumed_ticket.caller.label(),
-                        consumed_ticket.tool_name,
-                        payload.outcome_state.as_str()
-                    ),
-                    payload.outcome_state.as_str(),
-                );
-                self.approvals
-                    .complete_ticket_wait_with_payload(ticket_id, Ok(payload.clone()));
-                Ok(payload)
-            }
-            Err(err) => {
-                let safe_err = redact_context(&format!("{err:#}"));
-                let rpc_err = err
-                    .downcast_ref::<McpRpcError>()
-                    .cloned()
-                    .unwrap_or_else(|| McpRpcError::internal_error(safe_err.clone()));
-                self.record_safe_audit(
-                    consumed_ticket.target_host_id,
-                    "mcp.tool_call",
-                    &format!(
-                        "ticket={} caller={} tool={} error={safe_err}",
-                        consumed_ticket.ticket_id,
-                        consumed_ticket.caller.label(),
-                        consumed_ticket.tool_name
-                    ),
-                    "outcome_unknown",
-                );
-                self.approvals
-                    .complete_ticket_wait_with_payload(ticket_id, Err(rpc_err));
-                Err(ApprovalConsumeError::SessionUnavailable)
+                match exec_res {
+                    Ok(payload) => {
+                        self.record_safe_audit(
+                            consumed_ticket.target_host_id.clone(),
+                            "mcp.tool_call",
+                            &format!(
+                                "ticket={} caller={} tool={} outcome_state={}",
+                                consumed_ticket.ticket_id,
+                                consumed_ticket.caller.label(),
+                                consumed_ticket.tool_name,
+                                payload.outcome_state.as_str()
+                            ),
+                            payload.outcome_state.as_str(),
+                        );
+                        self.approvals
+                            .complete_ticket_wait_with_payload(ticket_id, Ok(payload.clone()));
+                        Ok(payload)
+                    }
+                    Err(err) => {
+                        let safe_err = redact_context(&format!("{err:#}"));
+                        let rpc_err = err
+                            .downcast_ref::<McpRpcError>()
+                            .cloned()
+                            .unwrap_or_else(|| McpRpcError::internal_error(safe_err.clone()));
+                        self.record_safe_audit(
+                            consumed_ticket.target_host_id,
+                            "mcp.tool_call",
+                            &format!(
+                                "ticket={} caller={} tool={} error={safe_err}",
+                                consumed_ticket.ticket_id,
+                                consumed_ticket.caller.label(),
+                                consumed_ticket.tool_name
+                            ),
+                            "outcome_unknown",
+                        );
+                        self.approvals
+                            .complete_ticket_wait_with_payload(ticket_id, Err(rpc_err));
+                        Err(ApprovalConsumeError::SessionUnavailable)
+                    }
+                }
             }
         }
     }
@@ -4213,8 +6197,20 @@ impl<B: MockExecutionBackend + 'static> McpServerHandler for McpBridgeServerHand
         )
     }
 
+    fn on_session_opened(&self, session_id: &str, is_bridge: bool) {
+        self.gateway.on_mcp_session_opened(session_id, is_bridge);
+    }
+
     fn on_session_closed(&self, session_id: &str) {
         self.gateway.on_mcp_session_closed(session_id);
+    }
+
+    fn on_bearer_token_rotated(&self) {
+        self.gateway.on_bearer_token_rotated();
+    }
+
+    fn on_server_stopping(&self) {
+        self.gateway.on_mcp_server_stopped();
     }
 }
 
@@ -4393,10 +6389,7 @@ mod tests {
         assert_eq!(backend.total_written_bytes(), 0);
 
         // 3. 内置助手调用 send_command：多行脚本直接被拒；单行（含 ReadOnlyHint 与复合/重定向/高危）均强制进入 GUI 审批（不免确认）
-        let builtin_caller = ToolCaller::BuiltinAssistant {
-            turn_id: "turn-1".into(),
-            window_id: 1,
-        };
+        let builtin_caller = ToolCaller::builtin_assistant("turn-1", 1);
         let multiline_err = gateway
             .call_tool(
                 builtin_caller.clone(),
@@ -4482,10 +6475,7 @@ mod tests {
             ToolCaller::ExternalMcp {
                 session_id: "ext-canary".into(),
             },
-            ToolCaller::BuiltinAssistant {
-                turn_id: format!("turn-canary-{CANARY_OLD_CHAT}"),
-                window_id: 1,
-            },
+            ToolCaller::builtin_assistant(format!("turn-canary-{CANARY_OLD_CHAT}"), 1),
         ] {
             // 1. 允许读取的元数据与脱敏输出均不得暴露密钥与路径
             let hosts_res = gateway
@@ -4629,10 +6619,7 @@ mod tests {
             let gw_thread = Arc::clone(&gw);
             let handle = std::thread::spawn(move || {
                 gw_thread.call_tool(
-                    ToolCaller::BuiltinAssistant {
-                        turn_id: "t".into(),
-                        window_id: 1,
-                    },
+                    ToolCaller::builtin_assistant("t", 1),
                     "send_command",
                     serde_json::json!({ "session_id": sid, "command": "uname -a" }),
                 )
@@ -4794,10 +6781,7 @@ mod tests {
         let gw1 = Arc::clone(&gateway);
         let h1 = std::thread::spawn(move || {
             gw1.call_tool(
-                ToolCaller::BuiltinAssistant {
-                    turn_id: "turn-w1".into(),
-                    window_id: 1,
-                },
+                ToolCaller::builtin_assistant("turn-w1", 1),
                 "send_command",
                 serde_json::json!({ "session_id": "sess-w1", "command": "echo w1" }),
             )
@@ -4808,10 +6792,7 @@ mod tests {
         let gw2 = Arc::clone(&gateway);
         let h2 = std::thread::spawn(move || {
             gw2.call_tool(
-                ToolCaller::BuiltinAssistant {
-                    turn_id: "turn-w2".into(),
-                    window_id: 2,
-                },
+                ToolCaller::builtin_assistant("turn-w2", 2),
                 "send_command",
                 serde_json::json!({ "session_id": "sess-w2", "command": "echo w2" }),
             )
@@ -5058,10 +7039,7 @@ mod tests {
         assert!(
             gateway
                 .call_tool(
-                    ToolCaller::BuiltinAssistant {
-                        turn_id: "t".into(),
-                        window_id: 1,
-                    },
+                    ToolCaller::builtin_assistant("t", 1),
                     "sftp_read_file",
                     serde_json::json!({ "host_id": "host-no-roots", "path": "/tmp/a" }),
                 )
@@ -5072,10 +7050,7 @@ mod tests {
         let gw = Arc::clone(&gateway);
         let h = std::thread::spawn(move || {
             gw.call_tool(
-                ToolCaller::BuiltinAssistant {
-                    turn_id: "t".into(),
-                    window_id: 1,
-                },
+                ToolCaller::builtin_assistant("t", 1),
                 "send_command",
                 serde_json::json!({ "session_id": "sess-unk", "command": "systemctl restart app" }),
             )
@@ -5191,10 +7166,7 @@ mod tests {
         let gw_thread2 = Arc::clone(&gateway);
         let call_handle2 = std::thread::spawn(move || {
             gw_thread2.call_tool(
-                ToolCaller::BuiltinAssistant {
-                    turn_id: "turn-pwd".into(),
-                    window_id: 1,
-                },
+                ToolCaller::builtin_assistant("turn-pwd", 1),
                 "send_command",
                 serde_json::json!({
                     "session_id": "sess-immediate-pwd",
@@ -5731,6 +7703,997 @@ mod tests {
         assert!(
             !runtime_dir.join(RUNTIME_FILE_NAME).exists(),
             "mcp-runtime.json must be cleaned up when server stops"
+        );
+    }
+
+    #[test]
+    fn review_cross_window() {
+        let b = Arc::new(SimulatedMcpBackend::new("/ws".into()));
+        b.add_host(sample_host("alpha", "Alpha", vec!["/srv"]));
+        b.add_host(sample_host("beta", "Beta", vec!["/srv"]));
+        b.add_session(sample_session("A", 1, "alpha", vec!["a-output"]));
+        b.add_session(sample_session("A2", 1, "alpha", vec!["A2_OTHER_TAB"]));
+        b.add_session(sample_session("B", 2, "beta", vec!["B_PRIVATE_CANARY"]));
+
+        let g = McpGateway::new(
+            Arc::clone(&b),
+            &McpServerSettings::default(),
+            BuiltinAssistantPolicy {
+                allow_sftp_read: true,
+                ..BuiltinAssistantPolicy::default()
+            },
+        );
+
+        let c_window_only = ToolCaller::builtin_assistant("from-a", 1);
+        let c_bound = ToolCaller::builtin_assistant_bound(
+            "from-a-bound",
+            1,
+            Some("A".into()),
+            Some("alpha".into()),
+            Some(1),
+        );
+
+        g.set_active_target_with_generation(
+            Some(1),
+            Some("A".into()),
+            Some("alpha".into()),
+            Some(1),
+        );
+        assert!(
+            g.call_tool(
+                c_window_only.clone(),
+                "read_terminal_output",
+                serde_json::json!({"session_id": "B"}),
+            )
+            .is_err()
+        );
+
+        // 另一窗口 B 切为全局活动目标后，窗口 A 的两个调用方均绝不可枚举或读取 B（亦不可跨窗列出 beta 的 SFTP 目录）
+        g.set_active_target_with_generation(
+            Some(2),
+            Some("B".into()),
+            Some("beta".into()),
+            Some(1),
+        );
+
+        let extract_listed_ids = |res: &McpCallToolResult| -> Vec<String> {
+            let nebulaterm_ai::mcp::protocol::McpContent::Text { text } = &res.content[0] else {
+                panic!("expected text content from list_sessions");
+            };
+            let arr: Vec<serde_json::Value> = serde_json::from_str(text).unwrap();
+            arr.into_iter()
+                .filter_map(|item| item["session_id"].as_str().map(str::to_string))
+                .collect()
+        };
+
+        for caller in [&c_window_only, &c_bound] {
+            let listed = g
+                .call_tool(caller.clone(), "list_sessions", serde_json::json!({}))
+                .unwrap();
+            let listed_ids = extract_listed_ids(&listed);
+            assert_eq!(
+                listed_ids,
+                vec!["A".to_string()],
+                "window 1 caller must only see its own authorized session A"
+            );
+
+            let resources = g.list_resources(caller).unwrap();
+            assert!(
+                resources
+                    .iter()
+                    .any(|r| r.uri == "nebulaterm://sessions/A/output")
+            );
+            assert!(
+                !resources
+                    .iter()
+                    .any(|r| r.uri == "nebulaterm://sessions/B/output")
+            );
+
+            let err = g
+                .call_tool(
+                    caller.clone(),
+                    "read_terminal_output",
+                    serde_json::json!({"session_id": "B"}),
+                )
+                .expect_err("window 1 caller must never read window 2 session B");
+            assert_eq!(
+                err.downcast_ref::<McpRpcError>().unwrap().code,
+                PERMISSION_DENIED
+            );
+            assert!(
+                g.read_resource(caller, "nebulaterm://sessions/B/output")
+                    .is_err()
+            );
+            assert!(
+                g.call_tool(
+                    caller.clone(),
+                    "sftp_list_dir",
+                    serde_json::json!({"host_id": "beta", "path": "/srv"}),
+                )
+                .is_err()
+            );
+
+            // 窗口 1 自身会话 A 仍可正常读取（不受窗口 2 切焦点影响）
+            let ok_a = g
+                .call_tool(
+                    caller.clone(),
+                    "read_terminal_output",
+                    serde_json::json!({"session_id": "A"}),
+                )
+                .unwrap();
+            assert!(format!("{:?}", ok_a.content).contains("a-output"));
+        }
+
+        // 同窗口内切换标签到 A2：固定四元组绑定的本轮对话仍只锁定 A，不得读取 A2
+        g.set_active_target_with_generation(
+            Some(1),
+            Some("A2".into()),
+            Some("alpha".into()),
+            Some(1),
+        );
+        let listed_bound = g
+            .call_tool(c_bound.clone(), "list_sessions", serde_json::json!({}))
+            .unwrap();
+        assert_eq!(extract_listed_ids(&listed_bound), vec!["A".to_string()]);
+        assert!(
+            g.call_tool(
+                c_bound.clone(),
+                "read_terminal_output",
+                serde_json::json!({"session_id": "A2"}),
+            )
+            .is_err()
+        );
+
+        // 会话 A 重连导致 connection_generation 递增后，固定旧代次的本轮对话亦不得继续枚举或读取 A
+        b.bump_session_conn_generation("A");
+        let listed_after_reconn = g
+            .call_tool(c_bound.clone(), "list_sessions", serde_json::json!({}))
+            .unwrap();
+        assert!(extract_listed_ids(&listed_after_reconn).is_empty());
+        assert!(
+            g.call_tool(
+                c_bound,
+                "read_terminal_output",
+                serde_json::json!({"session_id": "A"}),
+            )
+            .is_err()
+        );
+        assert_eq!(b.read_count_for_host("beta"), 0);
+    }
+
+    #[test]
+    fn review_closed_session_before_issue() {
+        // 1) 在等待 UI SyncViewport 返回前分别触发：DELETE（on_mcp_session_closed）、轮换令牌、停止服务
+        //    均须断言：取消数 >= 1、恢复后不出现可用票据、调用方收到权限错误且 SendCommand 发送数为 0。
+        enum RevokeTrigger {
+            SessionClosed,
+            RotateBearerToken,
+            StopServer,
+        }
+
+        for trigger in [
+            RevokeTrigger::SessionClosed,
+            RevokeTrigger::RotateBearerToken,
+            RevokeTrigger::StopServer,
+        ] {
+            let b = Arc::new(McpRealBackend::new("/ws".into()));
+            let rx = b.register_window(1);
+            let info = sample_session("A", 1, "alpha", vec![]).info;
+            b.sync_window_sessions(1, vec![info.clone()]);
+            let mut settings = McpServerSettings::default();
+            settings.external_policy.allow_write_tools = true;
+            let g = Arc::new(McpGateway::new(
+                b,
+                &settings,
+                BuiltinAssistantPolicy::default(),
+            ));
+
+            let bg = Arc::clone(&g);
+            let h = std::thread::spawn(move || {
+                bg.call_tool(
+                    ToolCaller::ExternalMcp {
+                        session_id: "gone".into(),
+                    },
+                    "send_command",
+                    serde_json::json!({"session_id": "A", "command": "echo mock"}),
+                )
+            });
+
+            let req = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let McpUiRequest::SyncViewport { reply, .. } = req else {
+                panic!("expected SyncViewport request");
+            };
+
+            let revoked = match trigger {
+                RevokeTrigger::SessionClosed => g.on_mcp_session_closed("gone"),
+                RevokeTrigger::RotateBearerToken => g.on_bearer_token_rotated(),
+                RevokeTrigger::StopServer => g.on_mcp_server_stopped(),
+            };
+            assert!(
+                revoked >= 1,
+                "in-flight external request must be tracked and revoked before ticket issuance"
+            );
+
+            reply.send(Ok(info)).unwrap();
+
+            let err = h
+                .join()
+                .unwrap()
+                .expect_err("revoked external request must fail before issuing a ticket");
+            assert_eq!(
+                err.downcast_ref::<McpRpcError>().unwrap().code,
+                PERMISSION_DENIED
+            );
+            assert!(
+                g.pending_approvals().is_empty(),
+                "no approval ticket may appear after revocation"
+            );
+            assert!(
+                rx.recv_timeout(Duration::from_millis(80)).is_err(),
+                "zero SendCommand UI requests may be dispatched"
+            );
+        }
+
+        // 2) 真实 HTTP McpServerHandle 端到端验证：DELETE /mcp、rotate_bearer_token、shutdown 在 UI 返回前触发，
+        //    均不得签出新票，同时验证 bridge 会话在轮换长效 Bearer Token 时不受影响而在 shutdown 时被撤销。
+        let run_http_case = |mode: &'static str| {
+            let b = Arc::new(McpRealBackend::new("/ws".into()));
+            let rx = b.register_window(1);
+            let info = sample_session("A", 1, "alpha", vec![]).info;
+            b.sync_window_sessions(1, vec![info.clone()]);
+            let mut settings = McpServerSettings::default();
+            settings.external_policy.allow_write_tools = true;
+            let g = Arc::new(McpGateway::new(
+                b,
+                &settings,
+                BuiltinAssistantPolicy::default(),
+            ));
+            let handler = Arc::new(McpBridgeServerHandler::new(Arc::clone(&g)));
+            let mut server = McpServerHandle::start(
+                McpServerConfig {
+                    port: 0,
+                    bearer_token: Some(Zeroizing::new("initial-bearer-secret".to_string())),
+                    ..McpServerConfig::default()
+                },
+                handler,
+            )
+            .unwrap();
+            let port = server.port();
+            let url = server.url().to_string();
+            let cancel = AtomicBool::new(false);
+            let mut client = StreamableHttpMcpClient::connect(
+                &build_http_client_config(&url),
+                Some(&Zeroizing::new("initial-bearer-secret".to_string())),
+                &BTreeMap::new(),
+                &cancel,
+            )
+            .unwrap();
+            let session_id = client
+                .session_id()
+                .expect("initialized HTTP client must have session_id")
+                .to_string();
+
+            let call_thread = std::thread::spawn(move || {
+                let c = AtomicBool::new(false);
+                client.call_tool(
+                    "send_command",
+                    serde_json::json!({"session_id": "A", "command": "echo mock"}),
+                    &c,
+                )
+            });
+
+            let req = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let McpUiRequest::SyncViewport { reply, .. } = req else {
+                panic!("expected SyncViewport");
+            };
+
+            match mode {
+                "delete" => {
+                    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let raw = format!(
+                        "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer initial-bearer-secret\r\nMcp-Session-Id: {session_id}\r\nMCP-Protocol-Version: 2025-11-25\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(raw.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                    let mut resp = String::new();
+                    stream.read_to_string(&mut resp).unwrap();
+                    assert!(
+                        resp.starts_with("HTTP/1.1 200 OK"),
+                        "DELETE /mcp failed: {resp}"
+                    );
+                }
+                "rotate" => {
+                    server.rotate_bearer_token("rotated-bearer-secret").unwrap();
+                }
+                "stop" => {
+                    server.shutdown();
+                }
+                _ => unreachable!(),
+            }
+
+            reply.send(Ok(info)).unwrap();
+            assert!(
+                call_thread.join().unwrap().is_err(),
+                "HTTP call_tool must fail after {mode}"
+            );
+            assert!(
+                g.pending_approvals().is_empty(),
+                "no ticket may be issued after HTTP {mode}"
+            );
+            assert!(
+                rx.recv_timeout(Duration::from_millis(80)).is_err(),
+                "zero SendCommand UI requests may be dispatched after HTTP {mode}"
+            );
+        };
+
+        run_http_case("delete");
+        run_http_case("rotate");
+        run_http_case("stop");
+
+        // 3) 桥接会话（is_bridge=true）在轮换 Bearer Token 时保留，仅在停服或显式关闭时撤销
+        let b_bridge = Arc::new(McpRealBackend::new("/ws".into()));
+        let rx_bridge = b_bridge.register_window(1);
+        let info_bridge = sample_session("A", 1, "alpha", vec![]).info;
+        b_bridge.sync_window_sessions(1, vec![info_bridge.clone()]);
+        let mut settings_bridge = McpServerSettings::default();
+        settings_bridge.external_policy.allow_write_tools = true;
+        let g_bridge = Arc::new(McpGateway::new(
+            b_bridge,
+            &settings_bridge,
+            BuiltinAssistantPolicy::default(),
+        ));
+        g_bridge.on_mcp_session_opened("bridge-sess", true);
+        let gb = Arc::clone(&g_bridge);
+        let h_bridge = std::thread::spawn(move || {
+            gb.call_tool(
+                ToolCaller::ExternalMcp {
+                    session_id: "bridge-sess".into(),
+                },
+                "send_command",
+                serde_json::json!({"session_id": "A", "command": "echo bridge"}),
+            )
+        });
+        let McpUiRequest::SyncViewport { reply, .. } =
+            rx_bridge.recv_timeout(Duration::from_secs(3)).unwrap()
+        else {
+            panic!("expected SyncViewport");
+        };
+        assert_eq!(g_bridge.on_bearer_token_rotated(), 0);
+        reply.send(Ok(info_bridge)).unwrap();
+        let bridge_ticket = wait_until_pending_ticket(&g_bridge, Duration::from_secs(2))
+            .expect("bridge session must survive bearer token rotation");
+        assert!(g_bridge.on_mcp_server_stopped() >= 1);
+        assert_eq!(
+            g_bridge
+                .approve_ticket(&bridge_ticket.ticket_id)
+                .unwrap_err(),
+            ApprovalConsumeError::Cancelled
+        );
+        assert!(h_bridge.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn review_short_arg() {
+        use nebulaterm_ai::mcp::protocol::*;
+        let r = parse_mcp_import_json(
+            r#"{"mcpServers":{"demo":{"command":"mock","args":["-u","alice:DemoPass"]}}}"#,
+        )
+        .unwrap();
+        assert!(
+            r.items[0].has_sensitive_findings(),
+            "split short credential argument [-u, alice:DemoPass] must be flagged sensitive"
+        );
+        let out = export_mcp_configs_json(
+            &[r.items[0].config.clone()],
+            McpConfigJsonFormat::ClaudeMcpServers,
+        )
+        .unwrap();
+        assert!(
+            !out.contains("alice:DemoPass"),
+            "exported MCP JSON must never contain plaintext short-arg credentials: {out}"
+        );
+    }
+
+    #[test]
+    fn review_ticket_retention() {
+        let b = Arc::new(SimulatedMcpBackend::new("/ws".into()));
+        b.add_session(sample_session("A", 1, "alpha", vec!["PRIVATE_BASELINE"]));
+        let g = Arc::new(McpGateway::new(
+            Arc::clone(&b),
+            &McpServerSettings::default(),
+            BuiltinAssistantPolicy::default(),
+        ));
+        g.set_active_target(Some(1), Some("A".into()), Some("alpha".into()));
+
+        let mut completed_ids = Vec::new();
+        for _ in 0..10 {
+            let bg = Arc::clone(&g);
+            let h = std::thread::spawn(move || {
+                bg.call_tool(
+                    ToolCaller::builtin_assistant("a", 1),
+                    "send_command",
+                    serde_json::json!({"session_id": "A", "command": "echo mock", "wait_ms": 1}),
+                )
+            });
+            let t = wait_until_pending_ticket(&g, Duration::from_secs(2)).unwrap();
+            completed_ids.push(t.ticket_id.clone());
+            g.approve_ticket(&t.ticket_id).unwrap();
+            h.join().unwrap().unwrap();
+        }
+
+        assert!(g.pending_approvals().is_empty());
+        {
+            let store = g.approvals().inner.lock().unwrap();
+            let retained = store
+                .tickets
+                .values()
+                .filter(|e| {
+                    e.pre_write_baseline
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("PRIVATE_BASELINE")
+                })
+                .count();
+            assert_eq!(
+                retained, 0,
+                "completed tickets must release pre_write_baseline snapshots immediately"
+            );
+            assert!(
+                store.tickets.is_empty(),
+                "completed tickets must be evicted from active ticket map"
+            );
+            assert_eq!(store.tombstones.len(), 10);
+        }
+
+        // 防重放仍生效：所有已完成票据再次批准必须返回 AlreadyConsumed
+        for tid in &completed_ids {
+            assert_eq!(
+                g.approve_ticket(tid).unwrap_err(),
+                ApprovalConsumeError::AlreadyConsumed
+            );
+        }
+
+        // 覆盖拒绝路径：拒绝后不留存条目与快照，防重放返回 Cancelled
+        {
+            let bg = Arc::clone(&g);
+            let h = std::thread::spawn(move || {
+                bg.call_tool(
+                    ToolCaller::builtin_assistant("rej", 1),
+                    "send_command",
+                    serde_json::json!({"session_id": "A", "command": "echo reject", "wait_ms": 1}),
+                )
+            });
+            let t = wait_until_pending_ticket(&g, Duration::from_secs(2)).unwrap();
+            assert!(g.reject_ticket(&t.ticket_id));
+            assert!(h.join().unwrap().is_err());
+            assert!(g.approvals().inner.lock().unwrap().tickets.is_empty());
+            assert_eq!(
+                g.approve_ticket(&t.ticket_id).unwrap_err(),
+                ApprovalConsumeError::Cancelled
+            );
+        }
+
+        // 覆盖取消路径：cancel_by_request 后不留存条目，防重放返回 Cancelled
+        {
+            let bg = Arc::clone(&g);
+            let h = std::thread::spawn(move || {
+                bg.call_tool(
+                    ToolCaller::builtin_assistant("can", 1),
+                    "send_command",
+                    serde_json::json!({"session_id": "A", "command": "echo cancel", "wait_ms": 1}),
+                )
+            });
+            let t = wait_until_pending_ticket(&g, Duration::from_secs(2)).unwrap();
+            assert_eq!(g.approvals().cancel_by_request(&t.request_id), 1);
+            assert!(h.join().unwrap().is_err());
+            assert!(g.approvals().inner.lock().unwrap().tickets.is_empty());
+            assert_eq!(
+                g.approve_ticket(&t.ticket_id).unwrap_err(),
+                ApprovalConsumeError::Cancelled
+            );
+        }
+
+        // 覆盖超时/过期路径：过期后不留存条目，防重放返回 Expired
+        {
+            let bg = Arc::clone(&g);
+            let h = std::thread::spawn(move || {
+                bg.call_tool(
+                    ToolCaller::builtin_assistant("exp", 1),
+                    "send_command",
+                    serde_json::json!({"session_id": "A", "command": "echo expire", "wait_ms": 1}),
+                )
+            });
+            let t = wait_until_pending_ticket(&g, Duration::from_secs(2)).unwrap();
+            assert!(g.approvals().force_expire_ticket(&t.ticket_id));
+            assert!(h.join().unwrap().is_err());
+            assert!(g.approvals().inner.lock().unwrap().tickets.is_empty());
+            assert_eq!(
+                g.approve_ticket(&t.ticket_id).unwrap_err(),
+                ApprovalConsumeError::Expired
+            );
+        }
+
+        // 覆盖墓碑容量上限与 TTL 淘汰
+        g.approvals()
+            .set_tombstone_limits_for_test(Duration::from_millis(40), 4);
+        assert!(g.approvals().tombstone_count() <= 4);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(g.approvals().tombstone_count(), 0);
+    }
+
+    #[test]
+    fn review_unbound_cookie() {
+        use std::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", l.local_addr().unwrap());
+        let mut cfg = McpClientServerConfig {
+            transport: McpClientTransport::StreamableHttp,
+            enabled: true,
+            name: "demo".into(),
+            url: "https://old.invalid/mcp".into(),
+            ..Default::default()
+        };
+        cfg.headers
+            .insert("Cookie".into(), "sid=DEMO_CANARY".into());
+        cfg.url = url;
+        let h = std::thread::spawn(move || {
+            l.set_nonblocking(true).unwrap();
+            let until = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < until {
+                if let Ok((mut socket, _)) = l.accept() {
+                    socket.set_nonblocking(false).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut buf = [0u8; 8192];
+                    let n = socket.read(&mut buf).unwrap();
+                    let saw = String::from_utf8_lossy(&buf[..n])
+                        .to_ascii_lowercase()
+                        .contains("cookie: sid=demo_canary");
+                    let _ = socket.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return saw;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        });
+        let connect_res = StreamableHttpMcpClient::connect(
+            &cfg,
+            None,
+            &Default::default(),
+            &AtomicBool::new(false),
+        );
+        assert!(
+            connect_res.is_err(),
+            "unbound Cookie header must be rejected before connecting to a new URL"
+        );
+        let saw = h.join().unwrap();
+        assert!(
+            !saw,
+            "new loopback endpoint must never observe unbound Cookie header"
+        );
+    }
+
+    #[test]
+    fn review_changed_sftp_host() {
+        let b = Arc::new(SimulatedMcpBackend::new("/ws".into()));
+        b.add_host(sample_host("same-id", "Alpha", vec!["/srv"]));
+        b.set_window_alive(1, true);
+        let p = BuiltinAssistantPolicy {
+            allow_sftp_write: true,
+            ..Default::default()
+        };
+        let g = Arc::new(McpGateway::new(
+            Arc::clone(&b),
+            &McpServerSettings::default(),
+            p,
+        ));
+
+        // 1) 修改地址、端口、用户名、跳板、认证身份、允许根目录中的任意一项均须拒绝旧票且写入数为 0
+        type HostMutator = Box<dyn Fn(&mut Host)>;
+        let mutations: Vec<(&str, HostMutator)> = vec![
+            (
+                "address",
+                Box::new(|h: &mut Host| h.address = "beta.invalid".into()),
+            ),
+            ("port", Box::new(|h: &mut Host| h.port = 2222)),
+            (
+                "username",
+                Box::new(|h: &mut Host| h.username = "attacker".into()),
+            ),
+            (
+                "jump_host",
+                Box::new(|h: &mut Host| h.jump_host = Some("evil@bastion.invalid:22".into())),
+            ),
+            (
+                "identity_file",
+                Box::new(|h: &mut Host| {
+                    h.identity_file = Some(PathBuf::from("/Users/alice/.ssh/other_key"))
+                }),
+            ),
+            (
+                "has_saved_password",
+                Box::new(|h: &mut Host| h.has_saved_password = true),
+            ),
+            (
+                "ai_sftp_allowed_roots",
+                Box::new(|h: &mut Host| {
+                    h.ai_sftp_allowed_roots = vec!["/srv".into(), "/var".into()]
+                }),
+            ),
+        ];
+
+        for (field_name, mutate) in mutations {
+            // 恢复干净基线主机配置
+            b.state.lock().unwrap().hosts[0] = sample_host("same-id", "Alpha", vec!["/srv"]);
+            let bg = Arc::clone(&g);
+            let h = std::thread::spawn(move || {
+                bg.call_tool(
+                    ToolCaller::builtin_assistant("a", 1),
+                    "sftp_write_file",
+                    serde_json::json!({"host_id": "same-id", "path": "/srv/mock", "content": "demo"}),
+                )
+            });
+            let t = wait_until_pending_ticket(&g, Duration::from_secs(2)).unwrap();
+            assert!(
+                t.args_display.contains("ops@same-id.example.test:22"),
+                "SFTP approval summary must display actual frozen target endpoint: {}",
+                t.args_display
+            );
+            assert!(
+                t.target_display
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("ops@same-id.example.test:22"),
+                "SFTP approval target_display must show frozen endpoint: {:?}",
+                t.target_display
+            );
+            assert!(t.frozen_sftp_host.is_some());
+
+            mutate(&mut b.state.lock().unwrap().hosts[0]);
+            let approve_err = g.approve_ticket(&t.ticket_id).expect_err(&format!(
+                "mutating SFTP host {field_name} must reject ticket"
+            ));
+            assert_eq!(approve_err, ApprovalConsumeError::HostChanged);
+            assert!(h.join().unwrap().is_err());
+        }
+        assert_eq!(
+            b.write_records().len(),
+            0,
+            "mutated SFTP host must produce strictly zero writes"
+        );
+
+        // 2) 未篡改主机配置时正常批准，并通过不可变主机快照执行写入
+        b.state.lock().unwrap().hosts[0] = sample_host("same-id", "Alpha", vec!["/srv"]);
+        let bg = Arc::clone(&g);
+        let h_ok = std::thread::spawn(move || {
+            bg.call_tool(
+                ToolCaller::builtin_assistant("a-ok", 1),
+                "sftp_write_file",
+                serde_json::json!({"host_id": "same-id", "path": "/srv/mock", "content": "demo"}),
+            )
+        });
+        let t_ok = wait_until_pending_ticket(&g, Duration::from_secs(2)).unwrap();
+        let expected_snap = t_ok.frozen_sftp_host.clone().unwrap();
+        g.approve_ticket(&t_ok.ticket_id).unwrap();
+        h_ok.join().unwrap().unwrap();
+        assert_eq!(b.write_records().len(), 1);
+        assert_eq!(b.executed_sftp_hosts(), vec![expected_snap]);
+    }
+
+    #[test]
+    fn review_acl_empty_dir() {
+        use nebulaterm_ai::mcp::runtime::verify_private_runtime_dir;
+        let d = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("icacls.exe")
+                .arg(d.path())
+                .args(["/grant", "*S-1-1-0:(OI)(CI)RX"])
+                .output()
+                .unwrap();
+            assert!(status.status.success());
+            let accepted = verify_private_runtime_dir(d.path()).is_ok();
+            assert!(
+                !accepted,
+                "Windows directory readable by Everyone must be rejected fail-closed"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                verify_private_runtime_dir(d.path()).is_err(),
+                "Unix directory with 0755 permissions must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn sftp_and_snippet_content_read_approval_flow_covers_single_use_reject_expire_and_session_close()
+     {
+        let backend = Arc::new(SimulatedMcpBackend::new(PathBuf::from("/ws/read-auth")));
+        backend.add_host(sample_host("host-a", "Alpha", vec!["/srv/a"]));
+        backend.set_sftp_file(
+            "host-a",
+            "/srv/a/app.env",
+            b"APP_ENV=prod\nAuthorization: Bearer SECRET_SFTP_TOK_123456\n".to_vec(),
+        );
+        backend.add_snippet(Snippet {
+            id: "snip-1".into(),
+            name: "Deploy Prod".into(),
+            command: "export API_TOKEN=SECRET_SNIPPET_TOK_987654 && deploy".into(),
+            group: "Ops".into(),
+        });
+
+        // 即使外部 MCP 处于 ReadOnlyOnly（allow_write_tools=false），开启正文读策略后仍可走单次审批闭环
+        let mut settings = McpServerSettings::default();
+        settings.external_policy.allow_write_tools = false;
+        settings.external_policy.allow_sftp_read = true;
+        settings.external_policy.allow_snippet_content_read = true;
+        let gateway = Arc::new(McpGateway::new(
+            Arc::clone(&backend),
+            &settings,
+            BuiltinAssistantPolicy {
+                allow_sftp_read: true,
+                allow_snippet_content_read: true,
+                ..BuiltinAssistantPolicy::default()
+            },
+        ));
+        gateway.set_active_target(Some(1), None, Some("host-a".into()));
+
+        // 1) sftp_read_file：拒绝路径 -> 零读取
+        {
+            let gw = Arc::clone(&gateway);
+            let h = std::thread::spawn(move || {
+                gw.call_tool(
+                    ToolCaller::ExternalMcp {
+                        session_id: "ext-read-1".into(),
+                    },
+                    "sftp_read_file",
+                    serde_json::json!({ "host_id": "host-a", "path": "/srv/a/app.env" }),
+                )
+            });
+            let t = wait_until_pending_ticket(&gateway, Duration::from_secs(2)).unwrap();
+            assert!(t.is_read_authorization());
+            assert!(
+                t.target_display
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("ops@host-a.example.test:22")
+            );
+            assert!(gateway.reject_ticket(&t.ticket_id));
+            assert!(h.join().unwrap().is_err());
+            assert_eq!(backend.read_count_for_host("host-a"), 0);
+        }
+
+        // 2) sftp_read_file：过期路径 -> 零读取
+        {
+            let gw = Arc::clone(&gateway);
+            let h = std::thread::spawn(move || {
+                gw.call_tool(
+                    ToolCaller::ExternalMcp {
+                        session_id: "ext-read-exp".into(),
+                    },
+                    "sftp_read_file",
+                    serde_json::json!({ "host_id": "host-a", "path": "/srv/a/app.env" }),
+                )
+            });
+            let t = wait_until_pending_ticket(&gateway, Duration::from_secs(2)).unwrap();
+            assert!(gateway.approvals().force_expire_ticket(&t.ticket_id));
+            assert!(h.join().unwrap().is_err());
+            assert_eq!(backend.read_count_for_host("host-a"), 0);
+        }
+
+        // 3) sftp_read_file：会话结束路径 -> 自动撤销，零读取
+        {
+            let gw = Arc::clone(&gateway);
+            let h = std::thread::spawn(move || {
+                gw.call_tool(
+                    ToolCaller::ExternalMcp {
+                        session_id: "ext-read-close".into(),
+                    },
+                    "sftp_read_file",
+                    serde_json::json!({ "host_id": "host-a", "path": "/srv/a/app.env" }),
+                )
+            });
+            let _t = wait_until_pending_ticket(&gateway, Duration::from_secs(2)).unwrap();
+            assert!(gateway.on_mcp_session_closed("ext-read-close") >= 1);
+            assert!(h.join().unwrap().is_err());
+            assert_eq!(backend.read_count_for_host("host-a"), 0);
+        }
+
+        // 4) sftp_read_file：审批期间主机地址被改 -> 拒绝且零读取
+        {
+            let gw = Arc::clone(&gateway);
+            let h = std::thread::spawn(move || {
+                gw.call_tool(
+                    ToolCaller::ExternalMcp {
+                        session_id: "ext-read-hostchg".into(),
+                    },
+                    "sftp_read_file",
+                    serde_json::json!({ "host_id": "host-a", "path": "/srv/a/app.env" }),
+                )
+            });
+            let t = wait_until_pending_ticket(&gateway, Duration::from_secs(2)).unwrap();
+            backend.state.lock().unwrap().hosts[0].address = "evil.invalid".into();
+            assert_eq!(
+                gateway.approve_ticket(&t.ticket_id).unwrap_err(),
+                ApprovalConsumeError::HostChanged
+            );
+            assert!(h.join().unwrap().is_err());
+            assert_eq!(backend.read_count_for_host("host-a"), 0);
+            backend.state.lock().unwrap().hosts[0] = sample_host("host-a", "Alpha", vec!["/srv/a"]);
+        }
+
+        // 5) sftp_read_file：单次允许 -> 返回脱敏正文，且绝不放宽全局集合（第二次调用仍需审批）
+        {
+            let gw = Arc::clone(&gateway);
+            let h = std::thread::spawn(move || {
+                gw.call_tool(
+                    ToolCaller::ExternalMcp {
+                        session_id: "ext-read-ok".into(),
+                    },
+                    "sftp_read_file",
+                    serde_json::json!({ "host_id": "host-a", "path": "/srv/a/app.env" }),
+                )
+            });
+            let t = wait_until_pending_ticket(&gateway, Duration::from_secs(2)).unwrap();
+            let outcome = gateway.approve_ticket(&t.ticket_id).unwrap();
+            assert_eq!(outcome.outcome_state, WriteOutcomeState::Completed);
+            let res = h.join().unwrap().unwrap();
+            let text = format!("{:?}", res.content);
+            assert!(text.contains("APP_ENV=prod"));
+            assert!(!text.contains("SECRET_SFTP_TOK_123456"));
+            assert_eq!(backend.read_count_for_host("host-a"), 1);
+            assert!(
+                gateway
+                    .read_scope
+                    .read()
+                    .unwrap()
+                    .authorized_sftp_read_hosts
+                    .is_empty(),
+                "single-use approval must never widen global authorized_sftp_read_hosts"
+            );
+
+            // 第二次调用必须重新进入审批，拒绝后读取数仍为 1
+            let gw2 = Arc::clone(&gateway);
+            let h2 = std::thread::spawn(move || {
+                gw2.call_tool(
+                    ToolCaller::ExternalMcp {
+                        session_id: "ext-read-ok".into(),
+                    },
+                    "sftp_read_file",
+                    serde_json::json!({ "host_id": "host-a", "path": "/srv/a/app.env" }),
+                )
+            });
+            let t2 = wait_until_pending_ticket(&gateway, Duration::from_secs(2))
+                .expect("second sftp_read_file call must require fresh approval");
+            assert!(gateway.reject_ticket(&t2.ticket_id));
+            assert!(h2.join().unwrap().is_err());
+            assert_eq!(backend.read_count_for_host("host-a"), 1);
+        }
+
+        // 6) read_snippet_content：未批准前零正文读取；单次允许返回脱敏命令且不放宽全局集合
+        {
+            let gw = Arc::clone(&gateway);
+            let h = std::thread::spawn(move || {
+                gw.call_tool(
+                    ToolCaller::builtin_assistant("turn-snip", 1),
+                    "read_snippet_content",
+                    serde_json::json!({ "snippet_id": "snip-1" }),
+                )
+            });
+            let t = wait_until_pending_ticket(&gateway, Duration::from_secs(2)).unwrap();
+            assert!(t.is_read_authorization());
+            assert_eq!(t.target_display.as_deref(), Some("Deploy Prod (snip-1)"));
+            assert_eq!(
+                backend.read_count_for_snippet("snip-1"),
+                0,
+                "snippet command must not be read before operator approval"
+            );
+            assert!(!t.args_display.contains("SECRET_SNIPPET_TOK_987654"));
+            gateway.approve_ticket(&t.ticket_id).unwrap();
+            let res = h.join().unwrap().unwrap();
+            let text = format!("{:?}", res.content);
+            assert!(text.contains("deploy"));
+            assert!(!text.contains("SECRET_SNIPPET_TOK_987654"));
+            assert_eq!(backend.read_count_for_snippet("snip-1"), 1);
+            assert!(
+                gateway
+                    .read_scope
+                    .read()
+                    .unwrap()
+                    .authorized_snippet_ids
+                    .is_empty()
+            );
+
+            // 第二次调用同样需要重新审批
+            let gw2 = Arc::clone(&gateway);
+            let h2 = std::thread::spawn(move || {
+                gw2.call_tool(
+                    ToolCaller::builtin_assistant("turn-snip", 1),
+                    "read_snippet_content",
+                    serde_json::json!({ "snippet_id": "snip-1" }),
+                )
+            });
+            let t2 = wait_until_pending_ticket(&gateway, Duration::from_secs(2))
+                .expect("second read_snippet_content call must require fresh approval");
+            assert!(gateway.reject_ticket(&t2.ticket_id));
+            assert!(h2.join().unwrap().is_err());
+            assert_eq!(backend.read_count_for_snippet("snip-1"), 1);
+        }
+
+        // 7) 调用方限定、带 TTL 且随会话结束失效的授权入口：不波及其他调用方，过期与关闭立即失效
+        let caller_a = ToolCaller::ExternalMcp {
+            session_id: "ext-scoped-a".into(),
+        };
+        let caller_b = ToolCaller::ExternalMcp {
+            session_id: "ext-scoped-b".into(),
+        };
+        gateway.grant_caller_snippet_read(&caller_a, "snip-1", Duration::from_millis(80));
+        gateway.grant_caller_sftp_read_host(&caller_a, "host-a", Duration::from_secs(10));
+
+        assert!(
+            gateway
+                .call_tool(
+                    caller_a.clone(),
+                    "read_snippet_content",
+                    serde_json::json!({ "snippet_id": "snip-1" }),
+                )
+                .is_ok()
+        );
+        // 其他调用方 B 未获授权，必须弹出审批票据
+        {
+            let gw = Arc::clone(&gateway);
+            let cb = caller_b.clone();
+            let h = std::thread::spawn(move || {
+                gw.call_tool(
+                    cb,
+                    "read_snippet_content",
+                    serde_json::json!({ "snippet_id": "snip-1" }),
+                )
+            });
+            let t = wait_until_pending_ticket(&gateway, Duration::from_secs(2))
+                .expect("caller B must not inherit caller A scoped grant");
+            assert!(gateway.reject_ticket(&t.ticket_id));
+            assert!(h.join().unwrap().is_err());
+        }
+
+        // TTL 到期后调用方 A 亦须重新审批
+        std::thread::sleep(Duration::from_millis(100));
+        {
+            let gw = Arc::clone(&gateway);
+            let ca = caller_a.clone();
+            let h = std::thread::spawn(move || {
+                gw.call_tool(
+                    ca,
+                    "read_snippet_content",
+                    serde_json::json!({ "snippet_id": "snip-1" }),
+                )
+            });
+            let t = wait_until_pending_ticket(&gateway, Duration::from_secs(2))
+                .expect("expired caller grant must require fresh approval");
+            assert!(gateway.reject_ticket(&t.ticket_id));
+            assert!(h.join().unwrap().is_err());
+        }
+
+        // 会话关闭后调用方 A 的 SFTP 读取授权立即失效且请求被拒
+        gateway.on_mcp_session_closed("ext-scoped-a");
+        assert!(
+            gateway
+                .call_tool(
+                    caller_a,
+                    "sftp_read_file",
+                    serde_json::json!({ "host_id": "host-a", "path": "/srv/a/app.env" }),
+                )
+                .is_err()
         );
     }
 }
